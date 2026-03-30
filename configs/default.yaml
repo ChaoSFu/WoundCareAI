@@ -1,0 +1,13 @@
+# Default configuration for the platform
+project:
+  name: "AI-Enabled Digital Wound Assessment and Care Support Platform"
+  version: "0.1.0"
+
+runtime:
+  device: "cpu"
+  seed: 42
+
+paths:
+  data_root: "data"
+  logs_root: "logs"
+  outputs_root: "outputs"

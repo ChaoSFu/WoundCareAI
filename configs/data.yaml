@@ -1,0 +1,10 @@
+# Data configuration placeholder
+raw:
+  image_dir: "data/raw"
+processed:
+  output_dir: "data/processed"
+annotations:
+  annotation_dir: "data/annotations"
+
+schema:
+  version: "0.1.0"
