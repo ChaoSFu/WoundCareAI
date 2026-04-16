@@ -1,9 +1,1 @@
-# Placeholder requirements for future development
-# numpy
-# pandas
-# pydantic
-# torch
-# torchvision
-# opencv-python
-# fastapi
-# uvicorn
+-r requirements/base.txt

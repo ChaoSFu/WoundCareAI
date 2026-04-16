@@ -1,0 +1,11 @@
+# Annotation review and validation configuration
+validation:
+  output_csv: "data/processed/segmentation/reports/refined_validation.csv"
+  output_json: "data/processed/segmentation/reports/refined_validation.json"
+
+comparison:
+  output_csv: "data/processed/segmentation/reports/preannotation_comparison.csv"
+  output_json: "data/processed/segmentation/reports/preannotation_comparison.json"
+
+visualization:
+  output_dir: "data/processed/segmentation/review_panels"

@@ -1,0 +1,21 @@
+# MedSAM2 primary pre-annotation configuration
+model:
+  name: "medsam2"
+  checkpoint_path: ""
+  model_config_path: ""
+  device: "auto"
+  use_half_precision: false
+
+prompts:
+  source: "json"
+  prompt_types:
+    - "bounding_box"
+    - "points"
+
+outputs:
+  mask_dir: "data/processed/segmentation/preannotations/medsam2"
+  metadata_dir: "data/processed/segmentation/preannotations/medsam2_metadata"
+  results_json: "data/processed/segmentation/preannotations/medsam2_results.json"
+
+notes:
+  todo: "On Mac, use auto or mps for workflow validation. On Linux with NVIDIA, prefer cuda."

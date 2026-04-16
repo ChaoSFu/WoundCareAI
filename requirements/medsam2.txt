@@ -1,0 +1,11 @@
+-r base.txt
+
+# Install a torch build suitable for the target machine separately when needed.
+# Examples:
+#   Mac (MPS): pip install torch torchvision
+#   Linux + CUDA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+torch
+torchvision
+
+# Install the actual MedSAM2 package or editable source in this environment.
+# medsam2

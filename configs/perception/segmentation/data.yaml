@@ -1,0 +1,14 @@
+# Stage 1 and Stage 2 segmentation dataset configuration
+seed: 42
+
+data:
+  image_root: "data/raw/wound_images"
+  manifest_path: "data/processed/segmentation/manifest.csv"
+  medsam2_mask_dir: "data/processed/segmentation/preannotations/medsam2"
+  sam2_mask_dir: "data/processed/segmentation/preannotations/sam2"
+  refined_mask_dir: "data/processed/segmentation/refined_masks"
+
+patient_split:
+  train_ratio: 0.7
+  val_ratio: 0.15
+  test_ratio: 0.15

@@ -1,0 +1,8 @@
+-r base.txt
+
+# Future formal training environment. Keep isolated from SAM2 / MedSAM2.
+torch
+torchvision
+# nnunetv2
+# batchgenerators
+# SimpleITK
