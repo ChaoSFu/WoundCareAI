@@ -2,13 +2,23 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-PYTHON_BIN="${SAM2_PYTHON_BIN:-$ROOT_DIR/.venvs/sam2/bin/python}"
+CONDA_EXE_BIN="${CONDA_EXE:-$(command -v conda || true)}"
+CONDA_ENV_NAME="${SAM2_CONDA_ENV:-wound-sam2}"
+PYTHON_BIN="${SAM2_PYTHON_BIN:-}"
 
-if [[ ! -x "$PYTHON_BIN" ]]; then
-  echo "SAM2 environment python not found: $PYTHON_BIN" >&2
-  echo "Set SAM2_PYTHON_BIN or create .venvs/sam2 first." >&2
+cd "$ROOT_DIR"
+
+if [[ -n "$PYTHON_BIN" ]]; then
+  if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "SAM2 environment python not found: $PYTHON_BIN" >&2
+    exit 1
+  fi
+  exec "$PYTHON_BIN" "$@"
+fi
+
+if [[ -z "$CONDA_EXE_BIN" ]]; then
+  echo "conda command not found. Please load conda first or set SAM2_PYTHON_BIN." >&2
   exit 1
 fi
 
-cd "$ROOT_DIR"
-exec "$PYTHON_BIN" "$@"
+exec "$CONDA_EXE_BIN" run --no-capture-output -n "$CONDA_ENV_NAME" python "$@"

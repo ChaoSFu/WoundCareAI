@@ -32,8 +32,8 @@
 2. 安装依赖。
 
 ```bash
-python -m venv .venvs/base
-source .venvs/base/bin/activate
+conda create -n wound-base python=3.11 -y
+conda activate wound-base
 pip install -r requirements.txt
 ```
 
@@ -48,25 +48,31 @@ pip install -r requirements.txt
 推荐初始化方式：
 
 ```bash
-python -m venv .venvs/base
-source .venvs/base/bin/activate
+conda create -n wound-base python=3.11 -y
+conda activate wound-base
 pip install -r requirements/base.txt
 
-python -m venv .venvs/sam2
-source .venvs/sam2/bin/activate
+conda create -n wound-sam2 python=3.11 -y
+conda activate wound-sam2
 pip install -r requirements/sam2.txt
 
-python -m venv .venvs/medsam2
-source .venvs/medsam2/bin/activate
+conda create -n wound-medsam2 python=3.11 -y
+conda activate wound-medsam2
 pip install -r requirements/medsam2.txt
 ```
 
-[scripts/perception/segmentation](/Users/chao/code/codex/WoundCareAI/scripts/perception/segmentation) 下的启动脚本默认使用以下解释器路径：
-- `.venvs/base/bin/python`
-- `.venvs/sam2/bin/python`
-- `.venvs/medsam2/bin/python`
+[scripts/perception/segmentation](/Users/chao/code/codex/WoundCareAI/scripts/perception/segmentation) 下的启动脚本默认使用以下 conda 环境名：
+- `wound-base`
+- `wound-sam2`
+- `wound-medsam2`
 
 也可以通过以下环境变量覆盖：
+- `BASE_CONDA_ENV`
+- `SAM2_CONDA_ENV`
+- `MEDSAM2_CONDA_ENV`
+- `CONDA_EXE`
+
+如果你不想走 conda，也可以继续显式指定 Python 路径：
 - `BASE_PYTHON_BIN`
 - `SAM2_PYTHON_BIN`
 - `MEDSAM2_PYTHON_BIN`

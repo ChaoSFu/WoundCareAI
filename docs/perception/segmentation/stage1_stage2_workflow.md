@@ -31,6 +31,13 @@
 - 使用独立的 `medsam2` 环境运行 MedSAM2 推理。
 - 未来的 nnU-Net 训练建议继续单独放在自己的环境里，不要直接并入标注工作流环境。
 
+推荐 conda 环境名：
+- `wound-base`
+- `wound-sam2`
+- `wound-medsam2`
+
+当前启动脚本默认通过 `conda run -n <env>` 执行对应命令，因此更适合在共享服务器上使用。
+
 推荐直接使用以下启动脚本：
 - `scripts/perception/segmentation/build_manifest.sh`
 - `scripts/perception/segmentation/split_manifest.sh`
