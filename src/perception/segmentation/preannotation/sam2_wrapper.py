@@ -281,7 +281,7 @@ class SAM2Wrapper(LazyTorchWrapper):
         roi_box, center_point, score_summary = self._detect_auto_roi(image)
         prompt = PromptBundle(
             bounding_box=roi_box,
-            points=self._build_auto_points(roi_box, center_point, image.shape[:2]),
+            points=self._build_auto_points(roi_box, center_point, image.shape[:2], score_summary),
         )
         return (
             prompt,
@@ -311,7 +311,9 @@ class SAM2Wrapper(LazyTorchWrapper):
 
         redness = np.clip(red - 0.82 * green - 0.65 * blue, 0.0, None)
         yellowness = np.clip(0.5 * (red + green) - 0.72 * blue, 0.0, None)
-        score = redness * 1.35 + yellowness * 0.85 + saturation * 0.35
+        darkness = np.clip(0.62 - brightness, 0.0, None)
+        color_abnormality = np.maximum(redness, yellowness)
+        score = redness * 1.25 + yellowness * 0.80 + saturation * 0.30 + darkness * (0.45 + 0.80 * color_abnormality)
 
         bright_flat = (brightness > 0.78) & (saturation < 0.10)
         score[bright_flat] *= 0.15
@@ -334,8 +336,8 @@ class SAM2Wrapper(LazyTorchWrapper):
         y1 = max(0, small_box[1] * step)
         x2 = min(width - 1, (small_box[2] + 1) * step - 1)
         y2 = min(height - 1, (small_box[3] + 1) * step - 1)
-        margin_x = max(24, int((x2 - x1 + 1) * 0.35))
-        margin_y = max(24, int((y2 - y1 + 1) * 0.35))
+        margin_x = max(18, int((x2 - x1 + 1) * 0.20))
+        margin_y = max(18, int((y2 - y1 + 1) * 0.20))
         roi_box = [
             max(0, x1 - margin_x),
             max(0, y1 - margin_y),
@@ -436,21 +438,41 @@ class SAM2Wrapper(LazyTorchWrapper):
         roi_box: list[int],
         center_point: tuple[int, int],
         image_shape: tuple[int, int],
+        score_summary: dict[str, float],
     ) -> list[PointPrompt]:
-        """Create one positive point and several negative guard points around the ROI."""
+        """Create multiple positive points and several negative guard points around the ROI."""
 
         height, width = image_shape
         x1, y1, x2, y2 = roi_box
-        positive = PointPrompt(x=center_point[0], y=center_point[1], is_positive=True)
-        margin_x = max(12, int((x2 - x1 + 1) * 0.12))
-        margin_y = max(12, int((y2 - y1 + 1) * 0.12))
+        box_width = max(1, x2 - x1 + 1)
+        box_height = max(1, y2 - y1 + 1)
+
+        positive_points = [PointPrompt(x=center_point[0], y=center_point[1], is_positive=True)]
+        offsets = [
+            (-0.18, 0.0),
+            (0.18, 0.0),
+            (0.0, -0.18),
+            (0.0, 0.18),
+        ]
+        for dx_ratio, dy_ratio in offsets:
+            px = int(round(center_point[0] + dx_ratio * box_width))
+            py = int(round(center_point[1] + dy_ratio * box_height))
+            px = min(width - 1, max(0, px))
+            py = min(height - 1, max(0, py))
+            if x1 <= px <= x2 and y1 <= py <= y2:
+                positive_points.append(PointPrompt(x=px, y=py, is_positive=True))
+
+        margin_x = max(14, int(box_width * 0.14))
+        margin_y = max(14, int(box_height * 0.14))
         negatives = [
             PointPrompt(x=max(0, x1 - margin_x), y=max(0, y1 - margin_y), is_positive=False),
             PointPrompt(x=min(width - 1, x2 + margin_x), y=max(0, y1 - margin_y), is_positive=False),
             PointPrompt(x=max(0, x1 - margin_x), y=min(height - 1, y2 + margin_y), is_positive=False),
             PointPrompt(x=min(width - 1, x2 + margin_x), y=min(height - 1, y2 + margin_y), is_positive=False),
+            PointPrompt(x=min(width - 1, max(0, center_point[0])), y=max(0, y1 - margin_y), is_positive=False),
+            PointPrompt(x=min(width - 1, max(0, center_point[0])), y=min(height - 1, y2 + margin_y), is_positive=False),
         ]
-        return [positive, *negatives]
+        return [*positive_points, *negatives]
 
     def _refine_crop_mask(
         self,
@@ -491,8 +513,18 @@ class SAM2Wrapper(LazyTorchWrapper):
         if prompt.bounding_box:
             x1, y1, x2, y2 = prompt.bounding_box
             guard = np.zeros_like(component, dtype=np.uint8)
-            guard[max(0, y1): min(component.shape[0], y2 + 1), max(0, x1): min(component.shape[1], x2 + 1)] = 1
+            inset_x = max(6, int((x2 - x1 + 1) * 0.03))
+            inset_y = max(6, int((y2 - y1 + 1) * 0.03))
+            guard[max(0, y1 - inset_y): min(component.shape[0], y2 + inset_y + 1), max(0, x1 - inset_x): min(component.shape[1], x2 + inset_x + 1)] = 1
             component = component * guard
+
+        for point in prompt.points:
+            if point.is_positive:
+                continue
+            px = int(np.clip(point.x, 0, component.shape[1] - 1))
+            py = int(np.clip(point.y, 0, component.shape[0] - 1))
+            self._erase_component_at(component, px, py)
+
         return component
 
     def _build_crop_box(self, prompt: PromptBundle, image_shape: tuple[int, int]) -> list[int]:
@@ -511,8 +543,8 @@ class SAM2Wrapper(LazyTorchWrapper):
         else:
             return [0, 0, width - 1, height - 1]
 
-        margin_x = max(32, int((x2 - x1 + 1) * 0.25))
-        margin_y = max(32, int((y2 - y1 + 1) * 0.25))
+        margin_x = max(18, int((x2 - x1 + 1) * 0.12))
+        margin_y = max(18, int((y2 - y1 + 1) * 0.12))
         return [
             max(0, x1 - margin_x),
             max(0, y1 - margin_y),
@@ -556,6 +588,20 @@ class SAM2Wrapper(LazyTorchWrapper):
         x1, y1, x2, y2 = crop_box
         full_mask[y1 : y2 + 1, x1 : x2 + 1] = crop_mask[: y2 - y1 + 1, : x2 - x1 + 1]
         return full_mask
+
+    def _erase_component_at(self, mask: np.ndarray, x: int, y: int) -> None:
+        """Remove the connected component touching a negative prompt point."""
+
+        if mask[y, x] == 0:
+            return
+        queue: deque[tuple[int, int]] = deque([(x, y)])
+        mask[y, x] = 0
+        while queue:
+            px, py = queue.popleft()
+            for nx, ny in ((px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1)):
+                if 0 <= nx < mask.shape[1] and 0 <= ny < mask.shape[0] and mask[ny, nx] > 0:
+                    mask[ny, nx] = 0
+                    queue.append((nx, ny))
 
     def _prepare_image(self, image: np.ndarray) -> np.ndarray:
         """Convert input images into RGB arrays expected by the official SAM2 predictor."""
