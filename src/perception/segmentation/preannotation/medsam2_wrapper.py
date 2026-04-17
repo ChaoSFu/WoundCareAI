@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from ..mask_io import load_image_array
 from ..prompts import PromptBundle
 from .base import LazyTorchWrapper, PreannotationPrediction, RuntimeBackendStatus
@@ -42,16 +44,39 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         return ["sam2", "medsam2", "MedSAM2", "medsam"]
 
     def load_model(self, status: RuntimeBackendStatus) -> object:
-        """Load a backend handle for future MedSAM2 inference.
+        """Load the official SAM2 image predictor used by MedSAM2.
 
-        TODO: Replace this lightweight handle with the real MedSAM2 predictor.
-        For the official repository, the backend is imported from the ``sam2``
-        package even though the project name is MedSAM2.
+        This path aims to support the official bowang-lab/MedSAM2 repository,
+        which exposes the underlying package as ``sam2``.
         """
 
+        torch = self._safe_import("torch")
+        if torch is None:
+            raise RuntimeError("torch is required for MedSAM2 inference.")
+
+        config_path = self._resolve_model_config_path()
+        if config_path is None:
+            raise RuntimeError(
+                "Unable to resolve a MedSAM2 model config. Pass --model-config explicitly."
+            )
+
+        try:
+            from sam2.build_sam import build_sam2
+            from sam2.sam2_image_predictor import SAM2ImagePredictor
+        except Exception as exc:
+            raise RuntimeError(f"Failed to import official sam2 predictor APIs: {exc}") from exc
+
+        model = build_sam2(
+            str(config_path),
+            str(self.checkpoint_path),
+            device=status.resolved_device,
+        )
+        predictor = SAM2ImagePredictor(model)
         return {
+            "predictor": predictor,
+            "torch": torch,
             "checkpoint_path": str(self.checkpoint_path) if self.checkpoint_path else "",
-            "model_config_path": str(self.model_config_path) if self.model_config_path else "",
+            "model_config_path": str(config_path),
             "device": status.resolved_device,
             "use_half_precision": self.use_half_precision and status.resolved_device == "cuda",
             "backend_module_candidates": self.backend_module_candidates(),
@@ -64,23 +89,55 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         prompt: PromptBundle,
         status: RuntimeBackendStatus,
     ) -> PreannotationPrediction | None:
-        """Run placeholder-friendly native inference once a concrete backend is added.
+        """Run MedSAM2 via the official SAM2 image predictor when available."""
 
-        TODO: Replace prompt-seeded fallback with real MedSAM2 predictor inference.
-        """
+        predictor = model["predictor"]
+        torch = model["torch"]
+        image = load_image_array(image_path)
 
-        image_shape = load_image_array(image_path).shape[:2]
-        mask = build_prompt_seed_mask(image_shape, prompt)
+        point_coords, point_labels = self._prepare_points(prompt)
+        box = self._prepare_box(prompt, image.shape[:2])
+
+        autocast_enabled = status.resolved_device == "cuda"
+        autocast_dtype = torch.bfloat16 if autocast_enabled else None
+
+        context = (
+            torch.autocast(device_type="cuda", dtype=autocast_dtype)
+            if autocast_enabled
+            else torch.no_grad()
+        )
+
+        with torch.inference_mode():
+            with context:
+                predictor.set_image(image)
+                masks, scores, _ = predictor.predict(
+                    point_coords=point_coords,
+                    point_labels=point_labels,
+                    box=box,
+                    multimask_output=False,
+                )
+
+        if masks is None or len(masks) == 0:
+            return None
+
+        best_mask = (masks[0] > 0).astype(np.uint8)
+        best_score = float(scores[0]) if scores is not None and len(scores) > 0 else 0.0
         return PreannotationPrediction(
-            mask=mask,
-            confidence=0.65,
+            mask=best_mask,
+            confidence=best_score,
             metadata={
                 "model_name": self.model_name,
                 "backend_package": "sam2-compatible",
                 "runtime": status.to_metadata(),
                 "native_backend_loaded": True,
-                "backend_handle": model,
-                "status": "native_loader_placeholder",
+                "backend_handle": {
+                    "checkpoint_path": model["checkpoint_path"],
+                    "model_config_path": model["model_config_path"],
+                    "device": model["device"],
+                    "use_half_precision": model["use_half_precision"],
+                    "backend_module_candidates": model["backend_module_candidates"],
+                },
+                "status": "native_image_predictor",
             },
         )
 
@@ -92,9 +149,16 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         if self._model is None:
             self._model = self.maybe_load_model(status)
         if self._model is not None and status.dependency_ready:
-            prediction = self.predict_with_loaded_model(self._model, image_path, prompt, status)
-            if prediction is not None:
-                return prediction
+            try:
+                prediction = self.predict_with_loaded_model(self._model, image_path, prompt, status)
+                if prediction is not None:
+                    return prediction
+            except Exception as exc:
+                LOGGER.warning(
+                    "MedSAM2 native inference failed for %s, falling back to placeholder: %s",
+                    image_path,
+                    exc,
+                )
 
         LOGGER.warning("Using placeholder MedSAM2 behavior for %s (%s).", image_path, ", ".join(status.reasons))
         mask = build_prompt_seed_mask(image_shape, prompt)
@@ -110,3 +174,45 @@ class MedSAM2Wrapper(LazyTorchWrapper):
                 "status": "placeholder_prompt_seed",
             },
         )
+
+    def _resolve_model_config_path(self) -> Path | None:
+        """Resolve an explicit or guessed model config path for official MedSAM2."""
+
+        if self.model_config_path and self.model_config_path.exists():
+            return self.model_config_path
+        if self.checkpoint_path is None:
+            return None
+
+        repo_root = self.checkpoint_path.resolve().parent.parent
+        candidate_paths = [
+            repo_root / "sam2" / "configs" / "sam2.1_hiera_tiny512_FLARE_RECIST.yaml",
+            repo_root / "sam2" / "configs" / "sam2.1_hiera_tiny_finetune512.yaml",
+            repo_root / "sam2" / "configs" / "sam2.1" / "sam2.1_hiera_t.yaml",
+            repo_root / "sam2" / "configs" / "sam2.1" / "sam2.1_hiera_tiny.yaml",
+        ]
+        for candidate in candidate_paths:
+            if candidate.exists():
+                return candidate
+        return None
+
+    def _prepare_points(self, prompt: PromptBundle) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Convert prompt points into SAM2 predictor inputs."""
+
+        if not prompt.points:
+            return None, None
+        point_coords = np.array([[point.x, point.y] for point in prompt.points], dtype=np.float32)
+        point_labels = np.array([1 if point.is_positive else 0 for point in prompt.points], dtype=np.int32)
+        return point_coords, point_labels
+
+    def _prepare_box(self, prompt: PromptBundle, image_shape: tuple[int, int]) -> np.ndarray:
+        """Convert prompt box or fall back to a central default ROI."""
+
+        if prompt.bounding_box:
+            return np.array(prompt.bounding_box, dtype=np.float32)
+
+        height, width = image_shape
+        x1 = width // 5
+        x2 = width - x1 - 1
+        y1 = height // 5
+        y2 = height - y1 - 1
+        return np.array([x1, y1, x2, y2], dtype=np.float32)
