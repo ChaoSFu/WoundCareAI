@@ -98,6 +98,7 @@ class SAM2Wrapper(LazyTorchWrapper):
 
         point_coords, point_labels = self._prepare_points(crop_prompt)
         box = self._prepare_box(crop_prompt, crop_image.shape[:2])
+        crop_score_map = self._compute_abnormality_score(crop_image)
 
         autocast_enabled = status.resolved_device == "cuda"
         autocast_dtype = torch.bfloat16 if autocast_enabled else None
@@ -114,16 +115,21 @@ class SAM2Wrapper(LazyTorchWrapper):
                     point_coords=point_coords,
                     point_labels=point_labels,
                     box=box,
-                    multimask_output=False,
+                    multimask_output=True,
                 )
 
         if masks is None or len(masks) == 0:
             return None
 
-        crop_mask = (masks[0] > 0).astype(np.uint8)
+        crop_mask, best_score = self._select_best_mask_candidate(
+            masks,
+            scores,
+            crop_prompt,
+            crop_score_map,
+            crop_image.shape[:2],
+        )
         crop_mask = self._refine_crop_mask(crop_mask, crop_prompt, crop_image.shape[:2])
         best_mask = self._restore_mask_to_full_image(crop_mask, crop_box, full_image.shape[:2])
-        best_score = float(scores[0]) if scores is not None and len(scores) > 0 else 0.0
         metadata: dict[str, object] = {
             "model_name": self.model_name,
             "backend_package": "sam2",
@@ -301,29 +307,14 @@ class SAM2Wrapper(LazyTorchWrapper):
         height, width = image.shape[:2]
         long_side = max(height, width)
         step = max(1, int(np.ceil(long_side / 512)))
-        reduced = image[::step, ::step].astype(np.float32) / 255.0
-
-        red = reduced[:, :, 0]
-        green = reduced[:, :, 1]
-        blue = reduced[:, :, 2]
-        saturation = reduced.max(axis=2) - reduced.min(axis=2)
-        brightness = reduced.mean(axis=2)
-
-        redness = np.clip(red - 0.82 * green - 0.65 * blue, 0.0, None)
-        yellowness = np.clip(0.5 * (red + green) - 0.72 * blue, 0.0, None)
-        darkness = np.clip(0.62 - brightness, 0.0, None)
-        color_abnormality = np.maximum(redness, yellowness)
-        score = redness * 1.25 + yellowness * 0.80 + saturation * 0.30 + darkness * (0.45 + 0.80 * color_abnormality)
-
-        bright_flat = (brightness > 0.78) & (saturation < 0.10)
-        score[bright_flat] *= 0.15
-        score = self._smooth_score_map(score)
+        reduced = image[::step, ::step]
+        score = self._compute_abnormality_score(reduced)
 
         positive_scores = score[score > 0]
         if positive_scores.size == 0:
             return self._fallback_roi(width, height)
 
-        threshold = float(np.percentile(positive_scores, 98.5))
+        threshold = float(np.percentile(positive_scores, 97.5))
         candidate_mask = score >= threshold
         if not np.any(candidate_mask):
             return self._fallback_roi(width, height)
@@ -332,12 +323,15 @@ class SAM2Wrapper(LazyTorchWrapper):
         if small_box is None or small_center is None:
             return self._fallback_roi(width, height)
 
-        x1 = max(0, small_box[0] * step)
-        y1 = max(0, small_box[1] * step)
-        x2 = min(width - 1, (small_box[2] + 1) * step - 1)
-        y2 = min(height - 1, (small_box[3] + 1) * step - 1)
-        margin_x = max(18, int((x2 - x1 + 1) * 0.20))
-        margin_y = max(18, int((y2 - y1 + 1) * 0.20))
+        grown_box = self._grow_component_box(score, small_center, threshold * 0.45)
+        source_box = grown_box if grown_box is not None else small_box
+
+        x1 = max(0, source_box[0] * step)
+        y1 = max(0, source_box[1] * step)
+        x2 = min(width - 1, (source_box[2] + 1) * step - 1)
+        y2 = min(height - 1, (source_box[3] + 1) * step - 1)
+        margin_x = max(20, int((x2 - x1 + 1) * 0.18))
+        margin_y = max(20, int((y2 - y1 + 1) * 0.18))
         roi_box = [
             max(0, x1 - margin_x),
             max(0, y1 - margin_y),
@@ -361,6 +355,122 @@ class SAM2Wrapper(LazyTorchWrapper):
         for axis, shift in ((0, 1), (0, -1), (1, 1), (1, -1)):
             smoothed += np.roll(score, shift=shift, axis=axis)
         return smoothed / 5.0
+
+    def _compute_abnormality_score(self, image: np.ndarray) -> np.ndarray:
+        """Compute a wound-likelihood score map from RGB appearance cues."""
+
+        reduced = image.astype(np.float32) / 255.0
+        red = reduced[:, :, 0]
+        green = reduced[:, :, 1]
+        blue = reduced[:, :, 2]
+        saturation = reduced.max(axis=2) - reduced.min(axis=2)
+        brightness = reduced.mean(axis=2)
+
+        redness = np.clip(red - 0.82 * green - 0.65 * blue, 0.0, None)
+        yellowness = np.clip(0.5 * (red + green) - 0.72 * blue, 0.0, None)
+        darkness = np.clip(0.62 - brightness, 0.0, None)
+        local_contrast = np.abs(red - green) + np.abs(red - blue)
+        color_abnormality = np.maximum(redness, yellowness)
+        score = (
+            redness * 1.20
+            + yellowness * 0.75
+            + saturation * 0.28
+            + local_contrast * 0.18
+            + darkness * (0.35 + 0.85 * color_abnormality)
+        )
+
+        bright_flat = (brightness > 0.78) & (saturation < 0.10)
+        score[bright_flat] *= 0.12
+        return self._smooth_score_map(score)
+
+    def _grow_component_box(
+        self,
+        score: np.ndarray,
+        seed: tuple[int, int],
+        threshold: float,
+    ) -> list[int] | None:
+        """Grow a broader ROI around the seed using a lower score threshold."""
+
+        seed_x, seed_y = seed
+        if not (0 <= seed_x < score.shape[1] and 0 <= seed_y < score.shape[0]):
+            return None
+        if score[seed_y, seed_x] < threshold:
+            return None
+
+        visited = np.zeros(score.shape, dtype=bool)
+        queue: deque[tuple[int, int]] = deque([(seed_x, seed_y)])
+        visited[seed_y, seed_x] = True
+        min_x = max_x = seed_x
+        min_y = max_y = seed_y
+
+        while queue:
+            x, y = queue.popleft()
+            min_x = min(min_x, x)
+            min_y = min(min_y, y)
+            max_x = max(max_x, x)
+            max_y = max(max_y, y)
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if 0 <= nx < score.shape[1] and 0 <= ny < score.shape[0] and not visited[ny, nx]:
+                    if score[ny, nx] >= threshold:
+                        visited[ny, nx] = True
+                        queue.append((nx, ny))
+        return [min_x, min_y, max_x, max_y]
+
+    def _select_best_mask_candidate(
+        self,
+        masks: np.ndarray,
+        scores: np.ndarray | None,
+        prompt: PromptBundle,
+        score_map: np.ndarray,
+        image_shape: tuple[int, int],
+    ) -> tuple[np.ndarray, float]:
+        """Select the most wound-like SAM2 proposal using prompts and image cues."""
+
+        best_mask: np.ndarray | None = None
+        best_score = float('-inf')
+        best_model_score = 0.0
+        box_area = 1.0
+        if prompt.bounding_box:
+            x1, y1, x2, y2 = prompt.bounding_box
+            box_area = float(max(1, x2 - x1 + 1) * max(1, y2 - y1 + 1))
+
+        for idx, mask in enumerate(masks):
+            binary = (mask > 0).astype(np.uint8)
+            area = float(binary.sum())
+            if area == 0:
+                continue
+            prompt_value = 0.0
+            for point in prompt.points:
+                px = int(np.clip(point.x, 0, binary.shape[1] - 1))
+                py = int(np.clip(point.y, 0, binary.shape[0] - 1))
+                inside = binary[py, px] > 0
+                prompt_value += 2.5 if (point.is_positive and inside) else 0.0
+                prompt_value -= 3.0 if (point.is_positive and not inside) else 0.0
+                prompt_value -= 2.0 if ((not point.is_positive) and inside) else 0.0
+
+            abnormality_value = float((score_map * binary).sum() / area)
+            area_ratio = area / box_area
+            area_penalty = 0.0
+            if area_ratio < 0.10:
+                area_penalty -= 1.5
+            elif area_ratio > 1.10:
+                area_penalty -= 2.0 * (area_ratio - 1.10)
+
+            ys, xs = np.where(binary > 0)
+            border_touch = float(
+                np.mean((xs == 0) | (xs == binary.shape[1] - 1) | (ys == 0) | (ys == binary.shape[0] - 1))
+            )
+            border_penalty = 1.2 * border_touch
+            model_score = float(scores[idx]) if scores is not None and len(scores) > idx else 0.0
+            candidate_value = prompt_value + abnormality_value * 4.0 + model_score * 1.5 + area_penalty - border_penalty
+            if candidate_value > best_score:
+                best_score = candidate_value
+                best_mask = binary
+                best_model_score = model_score
+
+        if best_mask is None:
+            return (masks[0] > 0).astype(np.uint8), float(scores[0]) if scores is not None and len(scores) > 0 else 0.0
+        return best_mask, best_model_score
 
     def _select_best_component(
         self,
