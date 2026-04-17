@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from omegaconf import OmegaConf
 from ..mask_io import load_image_array
 from ..prompts import PromptBundle
 from .base import LazyTorchWrapper, PreannotationPrediction, RuntimeBackendStatus
@@ -53,6 +54,8 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         torch = self._safe_import("torch")
         if torch is None:
             raise RuntimeError("torch is required for MedSAM2 inference.")
+
+        self._register_omegaconf_resolvers()
 
         config_spec, resolved_config_path = self._resolve_model_config_spec()
         if config_spec is None:
@@ -219,6 +222,47 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             if relative_parts:
                 return "/".join(relative_parts)
         return str(path)
+
+    def _register_omegaconf_resolvers(self) -> None:
+        """Register custom OmegaConf resolvers used by MedSAM2 configs."""
+
+        if not OmegaConf.has_resolver("times"):
+            OmegaConf.register_new_resolver("times", self._resolver_times)
+        if not OmegaConf.has_resolver("divide"):
+            OmegaConf.register_new_resolver("divide", self._resolver_divide)
+
+    def _resolver_times(self, left: Any, right: Any) -> Any:
+        """Multiply two config values while preserving ints when possible."""
+
+        left_value = self._coerce_number(left)
+        right_value = self._coerce_number(right)
+        result = left_value * right_value
+        if isinstance(left_value, int) and isinstance(right_value, int):
+            return int(result)
+        return result
+
+    def _resolver_divide(self, left: Any, right: Any) -> Any:
+        """Divide two config values for MedSAM2 scheduler expressions."""
+
+        left_value = self._coerce_number(left)
+        right_value = self._coerce_number(right)
+        if right_value == 0:
+            raise ValueError("OmegaConf divide resolver received zero as divisor.")
+        result = left_value / right_value
+        if isinstance(left_value, int) and isinstance(right_value, int) and left_value % right_value == 0:
+            return int(result)
+        return result
+
+    def _coerce_number(self, value: Any) -> int | float:
+        """Convert config resolver inputs to numeric values."""
+
+        if isinstance(value, (int, float)):
+            return value
+        value_str = str(value)
+        try:
+            return int(value_str)
+        except ValueError:
+            return float(value_str)
 
     def _prepare_points(self, prompt: PromptBundle) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Convert prompt points into SAM2 predictor inputs."""
