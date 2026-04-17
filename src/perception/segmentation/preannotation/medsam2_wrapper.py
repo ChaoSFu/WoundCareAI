@@ -54,8 +54,8 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         if torch is None:
             raise RuntimeError("torch is required for MedSAM2 inference.")
 
-        config_path = self._resolve_model_config_path()
-        if config_path is None:
+        config_spec, resolved_config_path = self._resolve_model_config_spec()
+        if config_spec is None:
             raise RuntimeError(
                 "Unable to resolve a MedSAM2 model config. Pass --model-config explicitly."
             )
@@ -67,7 +67,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             raise RuntimeError(f"Failed to import official sam2 predictor APIs: {exc}") from exc
 
         model = build_sam2(
-            str(config_path),
+            config_spec,
             str(self.checkpoint_path),
             device=status.resolved_device,
         )
@@ -76,7 +76,8 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             "predictor": predictor,
             "torch": torch,
             "checkpoint_path": str(self.checkpoint_path) if self.checkpoint_path else "",
-            "model_config_path": str(config_path),
+            "model_config_path": str(resolved_config_path) if resolved_config_path else config_spec,
+            "model_config_spec": config_spec,
             "device": status.resolved_device,
             "use_half_precision": self.use_half_precision and status.resolved_device == "cuda",
             "backend_module_candidates": self.backend_module_candidates(),
@@ -133,6 +134,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
                 "backend_handle": {
                     "checkpoint_path": model["checkpoint_path"],
                     "model_config_path": model["model_config_path"],
+                    "model_config_spec": model["model_config_spec"],
                     "device": model["device"],
                     "use_half_precision": model["use_half_precision"],
                     "backend_module_candidates": model["backend_module_candidates"],
@@ -175,25 +177,48 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             },
         )
 
-    def _resolve_model_config_path(self) -> Path | None:
-        """Resolve an explicit or guessed model config path for official MedSAM2."""
+    def _resolve_model_config_spec(self) -> tuple[str | None, Path | None]:
+        """Resolve a Hydra-friendly config spec for official MedSAM2.
 
-        if self.model_config_path and self.model_config_path.exists():
-            return self.model_config_path
+        The official `build_sam2` loader expects a config name relative to the
+        installed `sam2` package search path rather than an absolute filesystem
+        path. We therefore return both the config spec and the resolved local
+        file for metadata.
+        """
+
+        explicit = self.model_config_path
+        if explicit:
+            explicit_path = explicit.expanduser()
+            if explicit_path.exists():
+                config_spec = self._path_to_hydra_spec(explicit_path)
+                return config_spec, explicit_path
+            return str(explicit), explicit_path
         if self.checkpoint_path is None:
-            return None
+            return None, None
 
         repo_root = self.checkpoint_path.resolve().parent.parent
-        candidate_paths = [
-            repo_root / "sam2" / "configs" / "sam2.1_hiera_tiny512_FLARE_RECIST.yaml",
-            repo_root / "sam2" / "configs" / "sam2.1_hiera_tiny_finetune512.yaml",
-            repo_root / "sam2" / "configs" / "sam2.1" / "sam2.1_hiera_t.yaml",
-            repo_root / "sam2" / "configs" / "sam2.1" / "sam2.1_hiera_tiny.yaml",
+        candidate_specs = [
+            "configs/sam2.1_hiera_tiny512_FLARE_RECIST.yaml",
+            "configs/sam2.1_hiera_tiny_finetune512.yaml",
+            "configs/sam2.1/sam2.1_hiera_t.yaml",
+            "configs/sam2.1/sam2.1_hiera_tiny.yaml",
         ]
-        for candidate in candidate_paths:
+        for config_spec in candidate_specs:
+            candidate = repo_root / "sam2" / config_spec
             if candidate.exists():
-                return candidate
-        return None
+                return config_spec, candidate
+        return None, None
+
+    def _path_to_hydra_spec(self, path: Path) -> str:
+        """Convert a config file path under the `sam2` package into a Hydra spec."""
+
+        parts = path.resolve().parts
+        if "sam2" in parts:
+            sam2_index = parts.index("sam2")
+            relative_parts = parts[sam2_index + 1 :]
+            if relative_parts:
+                return "/".join(relative_parts)
+        return str(path)
 
     def _prepare_points(self, prompt: PromptBundle) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Convert prompt points into SAM2 predictor inputs."""
