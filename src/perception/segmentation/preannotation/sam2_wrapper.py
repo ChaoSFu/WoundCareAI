@@ -128,7 +128,7 @@ class SAM2Wrapper(LazyTorchWrapper):
             crop_score_map,
             crop_image.shape[:2],
         )
-        crop_mask = self._refine_crop_mask(crop_mask, crop_prompt, crop_image.shape[:2])
+        crop_mask = self._refine_crop_mask(crop_mask, crop_prompt, crop_score_map, crop_image.shape[:2])
         best_mask = self._restore_mask_to_full_image(crop_mask, crop_box, full_image.shape[:2])
         metadata: dict[str, object] = {
             "model_name": self.model_name,
@@ -330,8 +330,8 @@ class SAM2Wrapper(LazyTorchWrapper):
         y1 = max(0, source_box[1] * step)
         x2 = min(width - 1, (source_box[2] + 1) * step - 1)
         y2 = min(height - 1, (source_box[3] + 1) * step - 1)
-        margin_x = max(20, int((x2 - x1 + 1) * 0.18))
-        margin_y = max(20, int((y2 - y1 + 1) * 0.18))
+        margin_x = max(14, int((x2 - x1 + 1) * 0.10))
+        margin_y = max(14, int((y2 - y1 + 1) * 0.10))
         roi_box = [
             max(0, x1 - margin_x),
             max(0, y1 - margin_y),
@@ -588,9 +588,10 @@ class SAM2Wrapper(LazyTorchWrapper):
         self,
         crop_mask: np.ndarray,
         prompt: PromptBundle,
+        score_map: np.ndarray,
         image_shape: tuple[int, int],
     ) -> np.ndarray:
-        """Keep the component anchored to the positive prompt and prune obvious spillover."""
+        """Keep the wound-like component anchored to positive prompts and prune spillover."""
 
         if not np.any(crop_mask):
             return crop_mask
@@ -623,10 +624,18 @@ class SAM2Wrapper(LazyTorchWrapper):
         if prompt.bounding_box:
             x1, y1, x2, y2 = prompt.bounding_box
             guard = np.zeros_like(component, dtype=np.uint8)
-            inset_x = max(6, int((x2 - x1 + 1) * 0.03))
-            inset_y = max(6, int((y2 - y1 + 1) * 0.03))
-            guard[max(0, y1 - inset_y): min(component.shape[0], y2 + inset_y + 1), max(0, x1 - inset_x): min(component.shape[1], x2 + inset_x + 1)] = 1
+            guard[max(0, y1): min(component.shape[0], y2 + 1), max(0, x1): min(component.shape[1], x2 + 1)] = 1
             component = component * guard
+
+            support = self._build_score_support(score_map, prompt.bounding_box)
+            constrained = component * support
+            retained = self._retain_components_touching_positive_points(constrained, prompt.points)
+            if np.any(retained):
+                component = retained
+            else:
+                component = self._retain_components_touching_positive_points(component, prompt.points)
+        else:
+            component = self._retain_components_touching_positive_points(component, prompt.points)
 
         for point in prompt.points:
             if point.is_positive:
@@ -653,8 +662,8 @@ class SAM2Wrapper(LazyTorchWrapper):
         else:
             return [0, 0, width - 1, height - 1]
 
-        margin_x = max(18, int((x2 - x1 + 1) * 0.12))
-        margin_y = max(18, int((y2 - y1 + 1) * 0.12))
+        margin_x = max(12, int((x2 - x1 + 1) * 0.08))
+        margin_y = max(12, int((y2 - y1 + 1) * 0.08))
         return [
             max(0, x1 - margin_x),
             max(0, y1 - margin_y),
@@ -712,6 +721,55 @@ class SAM2Wrapper(LazyTorchWrapper):
                 if 0 <= nx < mask.shape[1] and 0 <= ny < mask.shape[0] and mask[ny, nx] > 0:
                     mask[ny, nx] = 0
                     queue.append((nx, ny))
+
+    def _build_score_support(self, score_map: np.ndarray, bounding_box: list[int]) -> np.ndarray:
+        """Build a tighter support mask from abnormality scores inside the prompt box."""
+
+        x1, y1, x2, y2 = bounding_box
+        x1 = max(0, x1)
+        y1 = max(0, y1)
+        x2 = min(score_map.shape[1] - 1, x2)
+        y2 = min(score_map.shape[0] - 1, y2)
+        focus = score_map[y1 : y2 + 1, x1 : x2 + 1]
+        support = np.zeros_like(score_map, dtype=np.uint8)
+        positive = focus[focus > 0]
+        if positive.size == 0:
+            support[y1 : y2 + 1, x1 : x2 + 1] = 1
+            return support
+
+        threshold = float(np.percentile(positive, 60))
+        local_support = (focus >= threshold).astype(np.uint8)
+        if not np.any(local_support):
+            local_support = (focus >= float(np.percentile(positive, 45))).astype(np.uint8)
+        support[y1 : y2 + 1, x1 : x2 + 1] = local_support
+        return support
+
+    def _retain_components_touching_positive_points(
+        self,
+        mask: np.ndarray,
+        points: list[PointPrompt],
+    ) -> np.ndarray:
+        """Keep only the connected components that contain at least one positive point."""
+
+        retained = np.zeros_like(mask, dtype=np.uint8)
+        for point in points:
+            if not point.is_positive:
+                continue
+            px = int(np.clip(point.x, 0, mask.shape[1] - 1))
+            py = int(np.clip(point.y, 0, mask.shape[0] - 1))
+            if mask[py, px] == 0:
+                continue
+            queue: deque[tuple[int, int]] = deque([(px, py)])
+            visited: set[tuple[int, int]] = {(px, py)}
+            while queue:
+                x, y = queue.popleft()
+                retained[y, x] = 1
+                for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                    if 0 <= nx < mask.shape[1] and 0 <= ny < mask.shape[0] and mask[ny, nx] > 0:
+                        if (nx, ny) not in visited:
+                            visited.add((nx, ny))
+                            queue.append((nx, ny))
+        return retained
 
     def _prepare_image(self, image: np.ndarray) -> np.ndarray:
         """Convert input images into RGB arrays expected by the official SAM2 predictor."""
