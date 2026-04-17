@@ -84,7 +84,7 @@ class SAM2Wrapper(LazyTorchWrapper):
 
         predictor = model["predictor"]
         torch = model["torch"]
-        image = load_image_array(image_path)
+        image = self._prepare_image(load_image_array(image_path))
 
         point_coords, point_labels = self._prepare_points(prompt)
         box = self._prepare_box(prompt, image.shape[:2])
@@ -256,6 +256,23 @@ class SAM2Wrapper(LazyTorchWrapper):
             if relative_parts:
                 return "/".join(relative_parts)
         return str(path)
+
+    def _prepare_image(self, image: np.ndarray) -> np.ndarray:
+        """Convert input images into RGB arrays expected by the official SAM2 predictor."""
+
+        if image.ndim == 2:
+            return np.stack([image, image, image], axis=-1)
+        if image.ndim != 3:
+            raise ValueError(f"Expected image with 2 or 3 dimensions, got shape {image.shape}.")
+        channels = image.shape[2]
+        if channels == 3:
+            return image
+        if channels == 4:
+            LOGGER.info("Dropping alpha channel for SAM2 input image with shape %s", image.shape)
+            return image[:, :, :3]
+        if channels == 1:
+            return np.repeat(image, 3, axis=2)
+        raise ValueError(f"Unsupported channel count for SAM2 input: {channels}")
 
     def _prepare_points(self, prompt: PromptBundle) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Convert prompt points into SAM2 predictor inputs."""
