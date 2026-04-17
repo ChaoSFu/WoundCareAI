@@ -31,14 +31,22 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         return ["torch"]
 
     def backend_module_candidates(self) -> list[str]:
-        """Return likely MedSAM2 import names used by different installations."""
+        """Return likely MedSAM2 backend module names.
 
-        return ["medsam2", "MedSAM2", "medsam"]
+        The official bowang-lab/MedSAM2 repository currently installs a Python
+        package named ``sam2`` rather than ``medsam2``. Keep the legacy names as
+        fallbacks so this wrapper can work with both official and community
+        distributions.
+        """
+
+        return ["sam2", "medsam2", "MedSAM2", "medsam"]
 
     def load_model(self, status: RuntimeBackendStatus) -> object:
         """Load a backend handle for future MedSAM2 inference.
 
         TODO: Replace this lightweight handle with the real MedSAM2 predictor.
+        For the official repository, the backend is imported from the ``sam2``
+        package even though the project name is MedSAM2.
         """
 
         return {
@@ -46,6 +54,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             "model_config_path": str(self.model_config_path) if self.model_config_path else "",
             "device": status.resolved_device,
             "use_half_precision": self.use_half_precision and status.resolved_device == "cuda",
+            "backend_module_candidates": self.backend_module_candidates(),
         }
 
     def predict_with_loaded_model(
@@ -67,6 +76,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             confidence=0.65,
             metadata={
                 "model_name": self.model_name,
+                "backend_package": "sam2-compatible",
                 "runtime": status.to_metadata(),
                 "native_backend_loaded": True,
                 "backend_handle": model,
@@ -93,6 +103,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             confidence=0.5,
             metadata={
                 "model_name": self.model_name,
+                "backend_package": "sam2-compatible",
                 "runtime": status.to_metadata(),
                 "checkpoint_path": str(self.checkpoint_path) if self.checkpoint_path else "",
                 "model_config_path": str(self.model_config_path) if self.model_config_path else "",
