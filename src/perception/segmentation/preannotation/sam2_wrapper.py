@@ -121,6 +121,7 @@ class SAM2Wrapper(LazyTorchWrapper):
             return None
 
         crop_mask = (masks[0] > 0).astype(np.uint8)
+        crop_mask = self._refine_crop_mask(crop_mask, crop_prompt, crop_image.shape[:2])
         best_mask = self._restore_mask_to_full_image(crop_mask, crop_box, full_image.shape[:2])
         best_score = float(scores[0]) if scores is not None and len(scores) > 0 else 0.0
         metadata: dict[str, object] = {
@@ -280,7 +281,7 @@ class SAM2Wrapper(LazyTorchWrapper):
         roi_box, center_point, score_summary = self._detect_auto_roi(image)
         prompt = PromptBundle(
             bounding_box=roi_box,
-            points=[PointPrompt(x=center_point[0], y=center_point[1], is_positive=True)],
+            points=self._build_auto_points(roi_box, center_point, image.shape[:2]),
         )
         return (
             prompt,
@@ -429,6 +430,70 @@ class SAM2Wrapper(LazyTorchWrapper):
             "component_score": 0.0,
             "downsample_step": 1.0,
         }
+
+    def _build_auto_points(
+        self,
+        roi_box: list[int],
+        center_point: tuple[int, int],
+        image_shape: tuple[int, int],
+    ) -> list[PointPrompt]:
+        """Create one positive point and several negative guard points around the ROI."""
+
+        height, width = image_shape
+        x1, y1, x2, y2 = roi_box
+        positive = PointPrompt(x=center_point[0], y=center_point[1], is_positive=True)
+        margin_x = max(12, int((x2 - x1 + 1) * 0.12))
+        margin_y = max(12, int((y2 - y1 + 1) * 0.12))
+        negatives = [
+            PointPrompt(x=max(0, x1 - margin_x), y=max(0, y1 - margin_y), is_positive=False),
+            PointPrompt(x=min(width - 1, x2 + margin_x), y=max(0, y1 - margin_y), is_positive=False),
+            PointPrompt(x=max(0, x1 - margin_x), y=min(height - 1, y2 + margin_y), is_positive=False),
+            PointPrompt(x=min(width - 1, x2 + margin_x), y=min(height - 1, y2 + margin_y), is_positive=False),
+        ]
+        return [positive, *negatives]
+
+    def _refine_crop_mask(
+        self,
+        crop_mask: np.ndarray,
+        prompt: PromptBundle,
+        image_shape: tuple[int, int],
+    ) -> np.ndarray:
+        """Keep the component anchored to the positive prompt and prune obvious spillover."""
+
+        if not np.any(crop_mask):
+            return crop_mask
+        if not prompt.points:
+            return crop_mask
+
+        positive_points = [point for point in prompt.points if point.is_positive]
+        if not positive_points:
+            return crop_mask
+        anchor = positive_points[0]
+        anchor_x = int(np.clip(anchor.x, 0, crop_mask.shape[1] - 1))
+        anchor_y = int(np.clip(anchor.y, 0, crop_mask.shape[0] - 1))
+        if crop_mask[anchor_y, anchor_x] == 0:
+            return crop_mask
+
+        visited = np.zeros_like(crop_mask, dtype=bool)
+        queue: deque[tuple[int, int]] = deque([(anchor_x, anchor_y)])
+        visited[anchor_y, anchor_x] = True
+        component = np.zeros_like(crop_mask, dtype=np.uint8)
+
+        while queue:
+            x, y = queue.popleft()
+            component[y, x] = 1
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if 0 <= nx < crop_mask.shape[1] and 0 <= ny < crop_mask.shape[0]:
+                    if crop_mask[ny, nx] > 0 and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        queue.append((nx, ny))
+
+        if prompt.bounding_box:
+            x1, y1, x2, y2 = prompt.bounding_box
+            guard = np.zeros_like(component, dtype=np.uint8)
+            guard[max(0, y1): min(component.shape[0], y2 + 1), max(0, x1): min(component.shape[1], x2 + 1)] = 1
+            component = component * guard
+        return component
 
     def _build_crop_box(self, prompt: PromptBundle, image_shape: tuple[int, int]) -> list[int]:
         """Expand the effective prompt into a crop region for local SAM2 inference."""

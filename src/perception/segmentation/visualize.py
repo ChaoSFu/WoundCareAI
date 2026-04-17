@@ -10,7 +10,7 @@ from PIL import Image, ImageColor
 from .mask_io import load_image_array, load_mask_any
 
 
-def create_overlay(image: np.ndarray, mask: np.ndarray, *, color: str = "#ff4d4f", alpha: float = 0.35) -> Image.Image:
+def create_overlay(image: np.ndarray, mask: np.ndarray, *, color: str = "#00b8d4", alpha: float = 0.28) -> Image.Image:
     """Create an RGB overlay for one mask on top of an image."""
 
     base = Image.fromarray(image).convert("RGBA")
@@ -22,7 +22,7 @@ def create_overlay(image: np.ndarray, mask: np.ndarray, *, color: str = "#ff4d4f
     return Image.alpha_composite(base, overlay).convert("RGB")
 
 
-def save_overlay(image_path: Path, mask_path: Path, destination: Path, *, color: str = "#ff4d4f") -> Path:
+def save_overlay(image_path: Path, mask_path: Path, destination: Path, *, color: str = "#00b8d4") -> Path:
     """Save a simple image plus mask overlay panel."""
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +46,7 @@ def save_annotation_review_panel(
     if medsam2_mask_path and medsam2_mask_path.exists():
         panels.append(create_overlay(image, load_mask_any(medsam2_mask_path), color="#ffb703"))
     if sam2_mask_path and sam2_mask_path.exists():
-        panels.append(create_overlay(image, load_mask_any(sam2_mask_path), color="#d62828"))
+        panels.append(create_overlay(image, load_mask_any(sam2_mask_path), color="#00b8d4"))
     if refined_mask_path and refined_mask_path.exists():
         panels.append(create_overlay(image, load_mask_any(refined_mask_path), color="#2a9d8f"))
 
