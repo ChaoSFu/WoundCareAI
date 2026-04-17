@@ -201,10 +201,10 @@ class MedSAM2Wrapper(LazyTorchWrapper):
 
         repo_root = self.checkpoint_path.resolve().parent.parent
         candidate_specs = [
+            "configs/sam2.1_hiera_tiny512_FLARE_RECIST.yaml",
+            "configs/sam2.1_hiera_tiny_finetune512.yaml",
             "configs/sam2.1/sam2.1_hiera_t.yaml",
             "configs/sam2.1/sam2.1_hiera_tiny.yaml",
-            "configs/sam2.1_hiera_tiny_finetune512.yaml",
-            "configs/sam2.1_hiera_tiny512_FLARE_RECIST.yaml",
         ]
         for config_spec in candidate_specs:
             candidate = repo_root / "sam2" / config_spec
