@@ -483,6 +483,8 @@ HTML_PAGE = r"""<!doctype html>
     let prompt = { bounding_box: null, points: [] };
     let boxStart = null;
     let draftBox = null;
+    let dragMode = null;
+    let activeHandle = null;
     let zoomScale = 1;
     let fitScale = 1;
 
@@ -515,6 +517,63 @@ HTML_PAGE = r"""<!doctype html>
         x: Math.round((event.clientX - rect.left) * scaleX),
         y: Math.round((event.clientY - rect.top) * scaleY),
       };
+    }
+
+    function normalizeBox(box) {
+      if (!box) return null;
+      const [x1, y1, x2, y2] = box;
+      return [
+        Math.max(0, Math.min(x1, x2)),
+        Math.max(0, Math.min(y1, y2)),
+        Math.min(naturalWidth, Math.max(x1, x2)),
+        Math.min(naturalHeight, Math.max(y1, y2)),
+      ];
+    }
+
+    function boxHitTarget(point) {
+      const box = normalizeBox(prompt.bounding_box);
+      if (!box) return null;
+      const [x1, y1, x2, y2] = box;
+      const tolerance = Math.max(8, Math.round(10 / Math.max(zoomScale, 0.2)));
+      const nearLeft = Math.abs(point.x - x1) <= tolerance && point.y >= y1 - tolerance && point.y <= y2 + tolerance;
+      const nearRight = Math.abs(point.x - x2) <= tolerance && point.y >= y1 - tolerance && point.y <= y2 + tolerance;
+      const nearTop = Math.abs(point.y - y1) <= tolerance && point.x >= x1 - tolerance && point.x <= x2 + tolerance;
+      const nearBottom = Math.abs(point.y - y2) <= tolerance && point.x >= x1 - tolerance && point.x <= x2 + tolerance;
+      if (nearLeft && nearTop) return "nw";
+      if (nearRight && nearTop) return "ne";
+      if (nearLeft && nearBottom) return "sw";
+      if (nearRight && nearBottom) return "se";
+      if (nearLeft) return "w";
+      if (nearRight) return "e";
+      if (nearTop) return "n";
+      if (nearBottom) return "s";
+      return null;
+    }
+
+    function updateBoxByHandle(handle, point) {
+      const box = normalizeBox(prompt.bounding_box);
+      if (!box) return;
+      let [x1, y1, x2, y2] = box;
+      const minSize = 6;
+      if (handle.includes("w")) x1 = Math.min(point.x, x2 - minSize);
+      if (handle.includes("e")) x2 = Math.max(point.x, x1 + minSize);
+      if (handle.includes("n")) y1 = Math.min(point.y, y2 - minSize);
+      if (handle.includes("s")) y2 = Math.max(point.y, y1 + minSize);
+      prompt.bounding_box = normalizeBox([x1, y1, x2, y2]);
+    }
+
+    function cursorForHandle(handle) {
+      const cursors = {
+        n: "ns-resize",
+        s: "ns-resize",
+        e: "ew-resize",
+        w: "ew-resize",
+        ne: "nesw-resize",
+        sw: "nesw-resize",
+        nw: "nwse-resize",
+        se: "nwse-resize",
+      };
+      return cursors[handle] || "crosshair";
     }
 
     function setZoom(scale, { keepCenter = true } = {}) {
@@ -566,6 +625,7 @@ HTML_PAGE = r"""<!doctype html>
       ctx.lineWidth = Math.max(3, Math.round(Math.min(naturalWidth, naturalHeight) / 250));
       ctx.setLineDash([]);
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      drawBoxHandles(x1, y1, x2, y2, color);
       ctx.fillStyle = color;
       ctx.globalAlpha = 0.86;
       ctx.fillRect(x1, Math.max(0, y1 - 24), ctx.measureText(label).width + 18, 22);
@@ -573,6 +633,24 @@ HTML_PAGE = r"""<!doctype html>
       ctx.fillStyle = "#fff";
       ctx.font = "18px sans-serif";
       ctx.fillText(label, x1 + 8, Math.max(18, y1 - 7));
+      ctx.restore();
+    }
+
+    function drawBoxHandles(x1, y1, x2, y2, color) {
+      const size = Math.max(8, Math.round(Math.min(naturalWidth, naturalHeight) / 130));
+      const points = [
+        [x1, y1], [(x1 + x2) / 2, y1], [x2, y1],
+        [x1, (y1 + y2) / 2], [x2, (y1 + y2) / 2],
+        [x1, y2], [(x1 + x2) / 2, y2], [x2, y2],
+      ];
+      ctx.save();
+      ctx.fillStyle = "#fffaf0";
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      points.forEach(([x, y]) => {
+        ctx.fillRect(x - size / 2, y - size / 2, size, size);
+        ctx.strokeRect(x - size / 2, y - size / 2, size, size);
+      });
       ctx.restore();
     }
 
@@ -639,38 +717,61 @@ HTML_PAGE = r"""<!doctype html>
     canvas.addEventListener("mousedown", (event) => {
       const point = canvasPoint(event);
       if (mode === "box") {
-        boxStart = point;
-        draftBox = [point.x, point.y, point.x, point.y];
+        const handle = boxHitTarget(point);
+        if (handle) {
+          dragMode = "resize";
+          activeHandle = handle;
+          canvas.style.cursor = cursorForHandle(handle);
+        } else {
+          dragMode = "draw";
+          boxStart = point;
+          draftBox = [point.x, point.y, point.x, point.y];
+        }
       }
     });
 
     canvas.addEventListener("mousemove", (event) => {
-      if (!boxStart || mode !== "box") return;
       const point = canvasPoint(event);
-      draftBox = [
-        Math.min(boxStart.x, point.x),
-        Math.min(boxStart.y, point.y),
-        Math.max(boxStart.x, point.x),
-        Math.max(boxStart.y, point.y),
-      ];
+      if (mode === "box" && !dragMode) {
+        const handle = boxHitTarget(point);
+        canvas.style.cursor = cursorForHandle(handle);
+        return;
+      }
+      if (mode === "box" && dragMode === "resize" && activeHandle) {
+        updateBoxByHandle(activeHandle, point);
+        draw();
+        return;
+      }
+      if (!boxStart || mode !== "box" || dragMode !== "draw") return;
+      draftBox = normalizeBox([boxStart.x, boxStart.y, point.x, point.y]);
       draw();
     });
 
     canvas.addEventListener("mouseup", (event) => {
       const point = canvasPoint(event);
-      if (mode === "box" && boxStart) {
-        prompt.bounding_box = [
-          Math.min(boxStart.x, point.x),
-          Math.min(boxStart.y, point.y),
-          Math.max(boxStart.x, point.x),
-          Math.max(boxStart.y, point.y),
-        ];
+      if (mode === "box" && dragMode === "resize") {
+        updateBoxByHandle(activeHandle, point);
+        dragMode = null;
+        activeHandle = null;
+      } else if (mode === "box" && boxStart && dragMode === "draw") {
+        prompt.bounding_box = normalizeBox([boxStart.x, boxStart.y, point.x, point.y]);
         boxStart = null;
         draftBox = null;
+        dragMode = null;
       } else if (mode === "pos" || mode === "neg") {
         prompt.points.push({ x: point.x, y: point.y, is_positive: mode === "pos" });
       }
       draw();
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      if (dragMode === "draw") {
+        boxStart = null;
+        draftBox = null;
+        dragMode = null;
+        draw();
+      }
+      if (!dragMode) canvas.style.cursor = "crosshair";
     });
 
     document.getElementById("boxBtn").onclick = () => setMode("box");
