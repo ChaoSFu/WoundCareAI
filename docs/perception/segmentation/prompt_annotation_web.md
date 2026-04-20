@@ -1,0 +1,197 @@
+# Prompt 标注 Web 工具
+
+该工具用于 Stage 1–2 的轻量级伤口定位标注。它不是精细 mask 标注工具，而是用来生成 SAM2 / MedSAM2 预标注所需的提示信息：
+
+- `bounding_box`：限定伤口大致位置。
+- 正点：确认属于伤口的点。
+- 负点：确认不属于伤口的点。
+
+这些提示会保存为 JSON 文件，并可直接传给 `run_sam2.sh --prompts-json`。
+
+## 适用场景
+
+当自动 ROI + SAM2 出现以下问题时，建议使用该工具：
+
+- 分割区域明显过大。
+- mask 扩展到正常皮肤、尺子、手套或背景布。
+- 自动 ROI 找到错误区域。
+- 伤口能被覆盖，但边界不够集中。
+
+## 启动方式
+
+在基础工作流环境中启动：
+
+```bash
+scripts/perception/segmentation/launch_prompt_annotator.sh \
+  --manifest data/processed/segmentation/manifest.csv \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --host 127.0.0.1 \
+  --port 7861
+```
+
+本机浏览器打开：
+
+```text
+http://127.0.0.1:7861
+```
+
+如果在服务器上运行，并希望从本地电脑访问，推荐使用 SSH 端口转发：
+
+```bash
+ssh -L 7861:127.0.0.1:7861 fuchao@SERVER_HOST
+```
+
+然后在本地浏览器打开：
+
+```text
+http://127.0.0.1:7861
+```
+
+## 标注操作
+
+页面提供三种标注模式：
+
+- `Box`：拖拽矩形框，限定完整伤口位置。
+- `正点`：点击确定属于伤口的位置。
+- `负点`：点击确定不属于伤口的位置。
+
+推荐每张图至少标：
+
+- 1 个紧框。
+- 1 到 3 个正点。
+- 2 到 5 个负点。
+
+快捷键：
+
+- `b`：切换到 Box。
+- `p`：切换到 正点。
+- `n`：切换到 负点。
+- `Ctrl+S` / `Cmd+S`：保存当前图 prompt。
+- 左右方向键：切换上一张 / 下一张。
+
+## Box 标注建议
+
+Box 应该框住完整伤口，但不要大面积包含正常皮肤。
+
+推荐：
+
+- 边界比伤口外缘稍微多留一点空间。
+- 对大面积创面，覆盖所有明显开放创面和坏死区域。
+- 对小伤口，box 尽量贴近伤口，避免把尺子和背景一起框进去。
+
+不推荐：
+
+- box 覆盖整条腿或大块正常皮肤。
+- box 包含大面积尺子、手套、敷料或背景布。
+- 多个远距离独立伤口放在同一个 box 中。
+
+## 正点标注建议
+
+正点应放在最确定属于伤口的位置。
+
+可选择：
+
+- 红色肉芽组织。
+- 黄色腐肉 / 渗出区域。
+- 黑色坏死组织。
+- 清楚的开放创面内部。
+- 边界清晰的大伤口可放多个正点覆盖不同组织区域。
+
+避免：
+
+- 只点在模糊边缘。
+- 点在正常皮肤发红区域。
+- 点在尺子色块、文字或背景布上。
+
+## 负点标注建议
+
+负点用来告诉模型“不要扩到这里”。
+
+优先点在：
+
+- 正常皮肤。
+- 尺子。
+- 手套。
+- 敷料。
+- 背景布。
+- 模型上次错误扩张的方向。
+
+如果 mask 总是过大，应在扩张方向加负点。例如 mask 向右扩到正常皮肤，就在伤口右侧正常皮肤上放 1 到 2 个负点。
+
+## 完整区域原则
+
+当前阶段希望每次预标注得到“一块完整伤口区域”。因此：
+
+- 一个主要伤口对应一个 box。
+- 如果一个图中有多个独立伤口，优先标主伤口。
+- 如果后续需要多伤口实例分割，应扩展 manifest 或 prompt 格式，而不是强行用一个 box 处理多个远距离伤口。
+
+## 输出 JSON 格式
+
+保存后的 prompt 文件示例：
+
+```json
+{
+  "08-02": {
+    "bounding_box": [210, 285, 345, 380],
+    "points": [
+      {"x": 260, "y": 330, "is_positive": true},
+      {"x": 390, "y": 340, "is_positive": false},
+      {"x": 245, "y": 420, "is_positive": false}
+    ]
+  }
+}
+```
+
+字段说明：
+
+- `bounding_box`：`[x1, y1, x2, y2]`，原图坐标。
+- `x1, y1`：左上角。
+- `x2, y2`：右下角。
+- `is_positive: true`：正点。
+- `is_positive: false`：负点。
+
+## 用 Prompt 运行 SAM2
+
+```bash
+SAM2_CONDA_ENV=wound-sam2-official \
+scripts/perception/segmentation/run_sam2.sh \
+  --manifest data/processed/segmentation/manifest.csv \
+  --output-manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --output-dir data/processed/segmentation/preannotations/sam2_prompted \
+  --metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
+  --results-json data/processed/segmentation/preannotations/sam2_prompted_results.json \
+  --device cuda \
+  --checkpoint /home/fuchao/code/external/sam2/checkpoints/sam2.1_hiera_tiny.pt \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --overwrite
+```
+
+## 生成 Review Panel
+
+```bash
+scripts/perception/segmentation/visualize_review.sh \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --output-dir data/processed/segmentation/review_panels_sam2_prompted \
+  --sam2-metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json
+```
+
+Review panel 会显示：
+
+- box。
+- 正点。
+- 负点。
+- SAM2 实际使用的 effective prompt。
+- 自动 ROI / crop 信息。
+
+## 与精修 Mask 的关系
+
+Prompt 标注只用于提高自动预标注质量，不等同于最终真值。
+
+最终训练 nnU-Net 前，仍需要：
+
+- 人工精修 mask。
+- 导入 refined mask。
+- 校验 mask 是否二值、非空、尺寸一致。
+- 形成高质量 ground truth 数据集。
