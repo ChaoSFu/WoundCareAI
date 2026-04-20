@@ -80,6 +80,12 @@ class AnnotationServerState:
                 "patient_id": record.patient_id,
                 "visit_id": record.visit_id,
                 "image_path": record.image_path,
+                "medsam2_mask_path": record.medsam2_mask_path,
+                "sam2_mask_path": record.sam2_mask_path,
+                "refined_mask_path": record.refined_mask_path,
+                "has_medsam2_mask": bool(record.medsam2_mask_path and Path(record.medsam2_mask_path).exists()),
+                "has_sam2_mask": bool(record.sam2_mask_path and Path(record.sam2_mask_path).exists()),
+                "has_refined_mask": bool(record.refined_mask_path and Path(record.refined_mask_path).exists()),
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
             }
             for record in self.records
@@ -92,6 +98,22 @@ class AnnotationServerState:
         if record is None:
             raise KeyError(image_id)
         return Path(record.image_path)
+
+    def mask_path_for(self, image_id: str, kind: str) -> Path:
+        """Resolve a known image_id and mask kind to its mask path."""
+
+        record = self.record_by_image_id.get(image_id)
+        if record is None:
+            raise KeyError(image_id)
+        field_by_kind = {
+            "sam2": record.sam2_mask_path,
+            "medsam2": record.medsam2_mask_path,
+            "refined": record.refined_mask_path,
+        }
+        mask_path = field_by_kind.get(kind, "")
+        if not mask_path:
+            raise FileNotFoundError(f"No {kind} mask for {image_id}")
+        return Path(mask_path)
 
 
 class PromptAnnotationHandler(BaseHTTPRequestHandler):
@@ -115,6 +137,12 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
         if parsed.path == "/image":
             image_id = parse_qs(parsed.query).get("image_id", [""])[0]
             self._send_image(image_id)
+            return
+        if parsed.path == "/mask":
+            query = parse_qs(parsed.query)
+            image_id = query.get("image_id", [""])[0]
+            kind = query.get("kind", ["sam2"])[0]
+            self._send_mask(image_id, kind)
             return
         self._send_error(HTTPStatus.NOT_FOUND, "Not found")
 
@@ -160,6 +188,19 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             data = image_path.read_bytes()
         except Exception:
             self._send_error(HTTPStatus.NOT_FOUND, f"Image not found: {image_id}")
+            return
+
+        self._send_bytes(data, content_type=content_type)
+
+    def _send_mask(self, image_id: str, kind: str) -> None:
+        """Send a manifest mask by image_id and mask kind."""
+
+        try:
+            mask_path = self.server.state.mask_path_for(image_id, kind)
+            content_type = mimetypes.guess_type(mask_path.name)[0] or "application/octet-stream"
+            data = mask_path.read_bytes()
+        except Exception:
+            self._send_error(HTTPStatus.NOT_FOUND, f"{kind} mask not found: {image_id}")
             return
 
         self._send_bytes(data, content_type=content_type)
@@ -440,6 +481,9 @@ HTML_PAGE = r"""<!doctype html>
           <button id="boxBtn" class="active">Box：拖拽矩形</button>
           <button id="posBtn">正点：伤口内</button>
           <button id="negBtn">负点：非伤口</button>
+          <button id="annotViewBtn" class="active">标注展示</button>
+          <button id="resultViewBtn">预标注结果</button>
+          <button id="mergedViewBtn">合并展示</button>
           <button id="fitBtn">适配窗口</button>
           <button id="zoomOutBtn">缩小</button>
           <button id="zoomInBtn">放大</button>
@@ -473,11 +517,18 @@ HTML_PAGE = r"""<!doctype html>
       pos: document.getElementById("posBtn"),
       neg: document.getElementById("negBtn"),
     };
+    const viewButtons = {
+      annotate: document.getElementById("annotViewBtn"),
+      result: document.getElementById("resultViewBtn"),
+      merged: document.getElementById("mergedViewBtn"),
+    };
 
     let records = [];
     let currentIndex = 0;
     let mode = "box";
+    let viewMode = "annotate";
     let image = new Image();
+    let sam2Mask = null;
     let naturalWidth = 0;
     let naturalHeight = 0;
     let prompt = { bounding_box: null, points: [] };
@@ -492,6 +543,14 @@ HTML_PAGE = r"""<!doctype html>
       mode = nextMode;
       Object.entries(buttons).forEach(([key, button]) => button.classList.toggle("active", key === mode));
       status(`当前模式：${mode === "box" ? "拖拽 box" : mode === "pos" ? "点击正点" : "点击负点"}`);
+    }
+
+    function setViewMode(nextViewMode) {
+      viewMode = nextViewMode;
+      Object.entries(viewButtons).forEach(([key, button]) => button.classList.toggle("active", key === viewMode));
+      resetCanvasSize();
+      draw();
+      requestAnimationFrame(fitToWindow);
     }
 
     function status(message) {
@@ -511,10 +570,11 @@ HTML_PAGE = r"""<!doctype html>
 
     function canvasPoint(event) {
       const rect = canvas.getBoundingClientRect();
-      const scaleX = naturalWidth / rect.width;
+      const activeWidth = viewMode === "merged" ? naturalWidth * 2 : naturalWidth;
+      const scaleX = activeWidth / rect.width;
       const scaleY = naturalHeight / rect.height;
       return {
-        x: Math.round((event.clientX - rect.left) * scaleX),
+        x: Math.round(((event.clientX - rect.left) * scaleX) % naturalWidth),
         y: Math.round((event.clientY - rect.top) * scaleY),
       };
     }
@@ -579,6 +639,8 @@ HTML_PAGE = r"""<!doctype html>
     function setZoom(scale, { keepCenter = true } = {}) {
       if (!naturalWidth || !naturalHeight) return;
       const wrap = canvas.parentElement;
+      const displayWidth = canvas.width;
+      const displayHeight = canvas.height;
       const oldWidth = canvas.getBoundingClientRect().width;
       const oldHeight = canvas.getBoundingClientRect().height;
       const centerX = wrap.scrollLeft + wrap.clientWidth / 2;
@@ -586,13 +648,13 @@ HTML_PAGE = r"""<!doctype html>
       const ratioX = oldWidth ? centerX / oldWidth : 0.5;
       const ratioY = oldHeight ? centerY / oldHeight : 0.5;
       zoomScale = Math.max(0.08, Math.min(4, scale));
-      canvas.style.width = `${Math.round(naturalWidth * zoomScale)}px`;
-      canvas.style.height = `${Math.round(naturalHeight * zoomScale)}px`;
+      canvas.style.width = `${Math.round(displayWidth * zoomScale)}px`;
+      canvas.style.height = `${Math.round(displayHeight * zoomScale)}px`;
       if (keepCenter) {
-        wrap.scrollLeft = Math.max(0, naturalWidth * zoomScale * ratioX - wrap.clientWidth / 2);
-        wrap.scrollTop = Math.max(0, naturalHeight * zoomScale * ratioY - wrap.clientHeight / 2);
+        wrap.scrollLeft = Math.max(0, displayWidth * zoomScale * ratioX - wrap.clientWidth / 2);
+        wrap.scrollTop = Math.max(0, displayHeight * zoomScale * ratioY - wrap.clientHeight / 2);
       }
-      status(`正在标注：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
+      status(`${viewLabel()}：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
     }
 
     function fitToWindow() {
@@ -601,38 +663,126 @@ HTML_PAGE = r"""<!doctype html>
       const padding = 8;
       const availableWidth = Math.max(160, wrap.clientWidth - padding);
       const availableHeight = Math.max(160, wrap.clientHeight - padding);
-      fitScale = Math.min(availableWidth / naturalWidth, availableHeight / naturalHeight, 1);
+      fitScale = Math.min(availableWidth / canvas.width, availableHeight / canvas.height, 1);
       setZoom(fitScale, { keepCenter: false });
       wrap.scrollLeft = 0;
       wrap.scrollTop = 0;
     }
 
+    function viewLabel() {
+      if (viewMode === "result") return "预标注结果";
+      if (viewMode === "merged") return "合并展示";
+      return "正在标注";
+    }
+
+    function resetCanvasSize() {
+      if (!naturalWidth || !naturalHeight) return;
+      canvas.width = viewMode === "merged" ? naturalWidth * 2 : naturalWidth;
+      canvas.height = naturalHeight;
+    }
+
     function draw() {
       if (!image.complete || !naturalWidth || !naturalHeight) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(image, 0, 0);
-      drawBox(prompt.bounding_box, "#f59f00", "Box");
-      if (draftBox) drawBox(draftBox, "#ffdd57", "Draft");
-      prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive));
+      if (viewMode === "merged") {
+        drawAnnotationScene(0);
+        drawResultScene(naturalWidth);
+        drawPanelTitle("标注信息", 0);
+        drawPanelTitle("SAM2 预标注 + 标注", naturalWidth);
+      } else if (viewMode === "result") {
+        drawResultScene(0);
+      } else {
+        drawAnnotationScene(0);
+      }
       jsonBox.value = JSON.stringify(prompt, null, 2);
     }
 
-    function drawBox(box, color, label) {
+    function drawAnnotationScene(offsetX) {
+      ctx.drawImage(image, offsetX, 0);
+      drawBox(prompt.bounding_box, "#f59f00", "Box", offsetX);
+      if (draftBox) drawBox(draftBox, "#ffdd57", "Draft", offsetX);
+      prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
+    }
+
+    function drawResultScene(offsetX) {
+      ctx.drawImage(image, offsetX, 0);
+      if (sam2Mask?.complete && sam2Mask.naturalWidth > 0) {
+        drawMaskOverlay(sam2Mask, offsetX, "#00b8d4", 0.36);
+      } else {
+        drawNoMaskNotice(offsetX);
+      }
+      drawBox(prompt.bounding_box, "#f59f00", "Box", offsetX);
+      prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
+    }
+
+    function drawMaskOverlay(maskImage, offsetX, color, alpha) {
+      const temp = document.createElement("canvas");
+      temp.width = naturalWidth;
+      temp.height = naturalHeight;
+      const tempCtx = temp.getContext("2d");
+      tempCtx.drawImage(maskImage, 0, 0, naturalWidth, naturalHeight);
+      const imageData = tempCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const [r, g, b] = hexToRgb(color);
+      for (let i = 0; i < imageData.data.length; i += 4) {
+        const value = imageData.data[i];
+        if (value > 0) {
+          imageData.data[i] = r;
+          imageData.data[i + 1] = g;
+          imageData.data[i + 2] = b;
+          imageData.data[i + 3] = Math.round(alpha * 255);
+        } else {
+          imageData.data[i + 3] = 0;
+        }
+      }
+      tempCtx.putImageData(imageData, 0, 0);
+      ctx.drawImage(temp, offsetX, 0);
+    }
+
+    function hexToRgb(hex) {
+      const value = hex.replace("#", "");
+      return [
+        parseInt(value.slice(0, 2), 16),
+        parseInt(value.slice(2, 4), 16),
+        parseInt(value.slice(4, 6), 16),
+      ];
+    }
+
+    function drawNoMaskNotice(offsetX) {
+      ctx.save();
+      ctx.fillStyle = "rgba(31, 41, 55, 0.72)";
+      ctx.fillRect(offsetX + 18, 18, 260, 42);
+      ctx.fillStyle = "#fff";
+      ctx.font = "20px sans-serif";
+      ctx.fillText("当前 manifest 未找到 SAM2 mask", offsetX + 30, 46);
+      ctx.restore();
+    }
+
+    function drawPanelTitle(label, offsetX) {
+      ctx.save();
+      ctx.fillStyle = "rgba(31, 41, 55, 0.76)";
+      ctx.fillRect(offsetX + 12, 12, ctx.measureText(label).width + 28, 36);
+      ctx.fillStyle = "#fff";
+      ctx.font = "22px sans-serif";
+      ctx.fillText(label, offsetX + 26, 38);
+      ctx.restore();
+    }
+
+    function drawBox(box, color, label, offsetX = 0) {
       if (!box) return;
       const [x1, y1, x2, y2] = box;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = Math.max(3, Math.round(Math.min(naturalWidth, naturalHeight) / 250));
       ctx.setLineDash([]);
-      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-      drawBoxHandles(x1, y1, x2, y2, color);
+      ctx.strokeRect(offsetX + x1, y1, x2 - x1, y2 - y1);
+      if (viewMode === "annotate") drawBoxHandles(offsetX + x1, y1, offsetX + x2, y2, color);
       ctx.fillStyle = color;
       ctx.globalAlpha = 0.86;
-      ctx.fillRect(x1, Math.max(0, y1 - 24), ctx.measureText(label).width + 18, 22);
+      ctx.fillRect(offsetX + x1, Math.max(0, y1 - 24), ctx.measureText(label).width + 18, 22);
       ctx.globalAlpha = 1;
       ctx.fillStyle = "#fff";
       ctx.font = "18px sans-serif";
-      ctx.fillText(label, x1 + 8, Math.max(18, y1 - 7));
+      ctx.fillText(label, offsetX + x1 + 8, Math.max(18, y1 - 7));
       ctx.restore();
     }
 
@@ -654,8 +804,9 @@ HTML_PAGE = r"""<!doctype html>
       ctx.restore();
     }
 
-    function drawPoint(x, y, isPositive) {
+    function drawPoint(x, y, isPositive, offsetX = 0) {
       const radius = Math.max(8, Math.round(Math.min(naturalWidth, naturalHeight) / 90));
+      x = x + offsetX;
       ctx.save();
       ctx.beginPath();
       ctx.fillStyle = isPositive ? "#00a152" : "#2962ff";
@@ -688,7 +839,8 @@ HTML_PAGE = r"""<!doctype html>
         const item = document.createElement("div");
         item.className = `record ${index === currentIndex ? "active" : ""}`;
         const marked = record.prompt && (record.prompt.bounding_box || record.prompt.points?.length) ? "已标" : "未标";
-        item.innerHTML = `<b>${record.image_id}</b> · ${marked}<small>${record.image_path}</small>`;
+        const result = record.has_sam2_mask ? "有结果" : "无结果";
+        item.innerHTML = `<b>${record.image_id}</b> · ${marked} · ${result}<small>${record.image_path}</small>`;
         item.onclick = () => loadRecord(index);
         recordList.appendChild(item);
       });
@@ -704,17 +856,26 @@ HTML_PAGE = r"""<!doctype html>
       image.onload = () => {
         naturalWidth = image.naturalWidth;
         naturalHeight = image.naturalHeight;
-        canvas.width = naturalWidth;
-        canvas.height = naturalHeight;
+        resetCanvasSize();
         draw();
         requestAnimationFrame(fitToWindow);
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
+      sam2Mask = new Image();
+      if (record.has_sam2_mask) {
+        sam2Mask.onload = () => draw();
+        sam2Mask.onerror = () => {
+          sam2Mask = null;
+          draw();
+        };
+        sam2Mask.src = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
+      }
       renderRecordList();
       status(`正在标注：${record.image_id}`);
     }
 
     canvas.addEventListener("mousedown", (event) => {
+      if (viewMode !== "annotate") return;
       const point = canvasPoint(event);
       if (mode === "box") {
         const handle = boxHitTarget(point);
@@ -731,6 +892,10 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     canvas.addEventListener("mousemove", (event) => {
+      if (viewMode !== "annotate") {
+        canvas.style.cursor = "default";
+        return;
+      }
       const point = canvasPoint(event);
       if (mode === "box" && !dragMode) {
         const handle = boxHitTarget(point);
@@ -748,6 +913,7 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     canvas.addEventListener("mouseup", (event) => {
+      if (viewMode !== "annotate") return;
       const point = canvasPoint(event);
       if (mode === "box" && dragMode === "resize") {
         updateBoxByHandle(activeHandle, point);
@@ -777,6 +943,9 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("boxBtn").onclick = () => setMode("box");
     document.getElementById("posBtn").onclick = () => setMode("pos");
     document.getElementById("negBtn").onclick = () => setMode("neg");
+    document.getElementById("annotViewBtn").onclick = () => setViewMode("annotate");
+    document.getElementById("resultViewBtn").onclick = () => setViewMode("result");
+    document.getElementById("mergedViewBtn").onclick = () => setViewMode("merged");
     document.getElementById("undoBtn").onclick = () => {
       prompt.points.pop();
       draw();

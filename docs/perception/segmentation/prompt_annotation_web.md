@@ -55,6 +55,24 @@ http://127.0.0.1:7861
 - `正点`：点击确定属于伤口的位置。
 - `负点`：点击确定不属于伤口的位置。
 
+页面也提供三种展示模式：
+
+- `标注展示`：只显示原图、box、正点、负点，适合继续修改 prompt。
+- `预标注结果`：显示 SAM2 mask overlay，同时叠加当前标注信息，适合检查结果是否被 prompt 正确约束。
+- `合并展示`：左侧为标注信息，右侧为 SAM2 预标注结果 + 标注信息，适合截图发给协作者讨论下一步优化。
+
+如果需要展示预标注结果，启动 Web 工具时建议使用带 `sam2_mask_path` 的 manifest，例如：
+
+```bash
+scripts/perception/segmentation/launch_prompt_annotator.sh \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --host 127.0.0.1 \
+  --port 7861
+```
+
+如果仍使用原始 `manifest.csv`，页面可以继续标注 prompt，但无法显示 SAM2 预标注 mask。
+
 Box 标好后可以继续微调：
 
 - 鼠标移动到 box 的边或角时，光标会变成调整形状。
