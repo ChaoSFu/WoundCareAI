@@ -447,6 +447,11 @@ HTML_PAGE = r"""<!doctype html>
       pointer-events: none;
       cursor: not-allowed;
     }
+    a.primary-entry {
+      background: var(--green);
+      border-color: var(--green);
+      color: white;
+    }
     .entry-grid {
       display: flex;
       flex-wrap: wrap;
@@ -554,10 +559,10 @@ HTML_PAGE = r"""<!doctype html>
       <section class="card">
         <h2>展示入口</h2>
         <div class="entry-grid">
+          <a class="action-link primary-entry" href="/refine" target="_blank" rel="noreferrer">预标注 Mask 人工修正</a>
           <button id="entryAnnotBtn">标注展示</button>
           <button id="entryResultBtn">预标注结果</button>
           <button id="entryMergedBtn">合并展示</button>
-          <a class="action-link" href="/refine" target="_blank" rel="noreferrer">人工修正页面</a>
           <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
           <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
         </div>
@@ -1307,6 +1312,15 @@ REFINE_PAGE = r"""<!doctype html>
       vertical-align: -2px;
       margin-right: 4px;
     }
+    .tool-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px;
+      border: 1px solid rgba(212, 199, 176, 0.8);
+      border-radius: 999px;
+      background: rgba(255, 250, 240, 0.68);
+    }
     .footer-note {
       margin: 0;
       font-size: 12px;
@@ -1333,6 +1347,7 @@ REFINE_PAGE = r"""<!doctype html>
           <li>默认载入已保存的人工修正 mask；如果没有，则载入 SAM2 预标注 mask。</li>
           <li>选择 <b>添加区域</b>，补上漏掉的伤口部分。</li>
           <li>选择 <b>擦除区域</b>，去掉正常皮肤、尺子、手套、背景布等误分区域。</li>
+          <li>选择 <b>多边形</b>，点击围出伤口边界；拖动顶点微调后，再应用为 mask。</li>
           <li>尽量保持伤口为一块完整区域；多个独立伤口建议后续分实例处理。</li>
           <li>保存后会写入 <code>--refined-output-dir</code>，不会覆盖原始 SAM2 mask。</li>
         </ol>
@@ -1351,6 +1366,13 @@ REFINE_PAGE = r"""<!doctype html>
       <section class="card toolbar">
         <button id="paintBtn" class="active">添加区域</button>
         <button id="eraseBtn">擦除区域</button>
+        <span class="tool-group">
+          <button id="polygonBtn">多边形</button>
+          <button id="applyPolyAddBtn">多边形加入 Mask</button>
+          <button id="applyPolyEraseBtn">多边形擦除 Mask</button>
+          <button id="undoPolyBtn">撤销顶点</button>
+          <button id="clearPolyBtn">清空多边形</button>
+        </span>
         <label class="field">画笔 <input id="brushSize" type="range" min="4" max="120" value="28" /> <span id="brushLabel">28px</span></label>
         <label class="field">透明度 <input id="opacity" type="range" min="10" max="85" value="42" /> <span id="opacityLabel">42%</span></label>
         <button id="fitBtn">适配窗口</button>
@@ -1367,7 +1389,7 @@ REFINE_PAGE = r"""<!doctype html>
       </section>
       <section>
         <div id="status" class="status"></div>
-        <p class="footer-note">快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+        <p class="footer-note">快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形加入 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
       </section>
     </main>
   </div>
@@ -1382,6 +1404,7 @@ REFINE_PAGE = r"""<!doctype html>
     const opacityLabel = document.getElementById("opacityLabel");
     const paintBtn = document.getElementById("paintBtn");
     const eraseBtn = document.getElementById("eraseBtn");
+    const polygonBtn = document.getElementById("polygonBtn");
 
     const maskCanvas = document.createElement("canvas");
     const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
@@ -1399,6 +1422,8 @@ REFINE_PAGE = r"""<!doctype html>
     let isDrawing = false;
     let lastPoint = null;
     let cursorPoint = null;
+    let polygonPoints = [];
+    let draggingPolygonIndex = null;
 
     function currentRecord() { return records[currentIndex]; }
     function status(message) { statusEl.textContent = message; }
@@ -1407,6 +1432,7 @@ REFINE_PAGE = r"""<!doctype html>
       mode = nextMode;
       paintBtn.classList.toggle("active", mode === "paint");
       eraseBtn.classList.toggle("active", mode === "erase");
+      polygonBtn.classList.toggle("active", mode === "polygon");
       draw();
     }
 
@@ -1457,6 +1483,62 @@ REFINE_PAGE = r"""<!doctype html>
       draw();
     }
 
+    function nearestPolygonVertex(point) {
+      const threshold = Math.max(9 / zoomScale, 5);
+      for (let i = polygonPoints.length - 1; i >= 0; i -= 1) {
+        const vertex = polygonPoints[i];
+        if (Math.hypot(vertex.x - point.x, vertex.y - point.y) <= threshold) {
+          return i;
+        }
+      }
+      return null;
+    }
+
+    function applyPolygonToMask(operation) {
+      if (polygonPoints.length < 3) {
+        status("多边形至少需要 3 个点。");
+        return;
+      }
+      maskCtx.save();
+      maskCtx.fillStyle = operation === "erase" ? "#000000" : "#ffffff";
+      maskCtx.beginPath();
+      maskCtx.moveTo(polygonPoints[0].x, polygonPoints[0].y);
+      for (const point of polygonPoints.slice(1)) {
+        maskCtx.lineTo(point.x, point.y);
+      }
+      maskCtx.closePath();
+      maskCtx.fill();
+      maskCtx.restore();
+      status(operation === "erase" ? "已用多边形擦除 mask，可继续微调或保存。" : "已将多边形区域加入 mask，可继续微调或保存。");
+      draw();
+    }
+
+    function drawPolygonEditor() {
+      if (!polygonPoints.length) return;
+      ctx.save();
+      ctx.lineWidth = Math.max(2, 2 / zoomScale);
+      ctx.strokeStyle = "#ffb000";
+      ctx.fillStyle = "rgba(255, 176, 0, 0.16)";
+      ctx.beginPath();
+      ctx.moveTo(polygonPoints[0].x, polygonPoints[0].y);
+      for (const point of polygonPoints.slice(1)) {
+        ctx.lineTo(point.x, point.y);
+      }
+      if (polygonPoints.length >= 3) ctx.closePath();
+      ctx.stroke();
+      if (polygonPoints.length >= 3) ctx.fill();
+
+      polygonPoints.forEach((point, index) => {
+        ctx.beginPath();
+        ctx.fillStyle = index === draggingPolygonIndex ? "#ffffff" : "#ffb000";
+        ctx.strokeStyle = "#1f2937";
+        ctx.arc(point.x, point.y, Math.max(5 / zoomScale, 4), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+
     function draw() {
       if (!naturalWidth || !naturalHeight) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1476,7 +1558,21 @@ REFINE_PAGE = r"""<!doctype html>
       overlayCtx.putImageData(overlay, 0, 0);
       ctx.drawImage(overlayCanvas, 0, 0);
 
-      if (cursorPoint) {
+      drawPolygonEditor();
+
+      if (cursorPoint && mode === "polygon") {
+        ctx.save();
+        ctx.strokeStyle = "#ffb000";
+        ctx.lineWidth = Math.max(2, 2 / zoomScale);
+        ctx.beginPath();
+        ctx.arc(cursorPoint.x, cursorPoint.y, Math.max(5 / zoomScale, 4), 0, Math.PI * 2);
+        ctx.moveTo(cursorPoint.x - Math.max(10 / zoomScale, 7), cursorPoint.y);
+        ctx.lineTo(cursorPoint.x + Math.max(10 / zoomScale, 7), cursorPoint.y);
+        ctx.moveTo(cursorPoint.x, cursorPoint.y - Math.max(10 / zoomScale, 7));
+        ctx.lineTo(cursorPoint.x, cursorPoint.y + Math.max(10 / zoomScale, 7));
+        ctx.stroke();
+        ctx.restore();
+      } else if (cursorPoint) {
         const radius = Number(brushSizeEl.value) / 2;
         ctx.save();
         ctx.strokeStyle = mode === "paint" ? "#00b8d4" : "#ffcc00";
@@ -1552,6 +1648,8 @@ REFINE_PAGE = r"""<!doctype html>
       maskCanvas.height = naturalHeight;
       overlayCanvas.width = naturalWidth;
       overlayCanvas.height = naturalHeight;
+      polygonPoints = [];
+      draggingPolygonIndex = null;
       const sourceLabel = await loadMaskIntoCanvas(record, true);
       renderRecordList();
       draw();
@@ -1591,14 +1689,33 @@ REFINE_PAGE = r"""<!doctype html>
     canvas.addEventListener("pointerdown", (event) => {
       event.preventDefault();
       canvas.setPointerCapture(event.pointerId);
-      isDrawing = true;
       const point = imagePointFromEvent(event);
       cursorPoint = point;
+      if (mode === "polygon") {
+        const vertexIndex = nearestPolygonVertex(point);
+        if (vertexIndex !== null) {
+          draggingPolygonIndex = vertexIndex;
+          polygonPoints[vertexIndex] = point;
+        } else {
+          polygonPoints.push(point);
+          draggingPolygonIndex = polygonPoints.length - 1;
+        }
+        draw();
+        return;
+      }
+      isDrawing = true;
       lastPoint = point;
       drawBrushLine(null, point);
     });
     canvas.addEventListener("pointermove", (event) => {
       cursorPoint = imagePointFromEvent(event);
+      if (mode === "polygon") {
+        if (draggingPolygonIndex !== null) {
+          polygonPoints[draggingPolygonIndex] = cursorPoint;
+        }
+        draw();
+        return;
+      }
       if (isDrawing) {
         drawBrushLine(lastPoint, cursorPoint);
         lastPoint = cursorPoint;
@@ -1606,11 +1723,32 @@ REFINE_PAGE = r"""<!doctype html>
         draw();
       }
     });
-    canvas.addEventListener("pointerup", () => { isDrawing = false; lastPoint = null; });
-    canvas.addEventListener("pointerleave", () => { cursorPoint = null; isDrawing = false; draw(); });
+    canvas.addEventListener("pointerup", () => {
+      isDrawing = false;
+      lastPoint = null;
+      draggingPolygonIndex = null;
+    });
+    canvas.addEventListener("pointerleave", () => {
+      cursorPoint = null;
+      isDrawing = false;
+      draggingPolygonIndex = null;
+      draw();
+    });
 
     paintBtn.onclick = () => setMode("paint");
     eraseBtn.onclick = () => setMode("erase");
+    polygonBtn.onclick = () => setMode("polygon");
+    document.getElementById("applyPolyAddBtn").onclick = () => applyPolygonToMask("paint");
+    document.getElementById("applyPolyEraseBtn").onclick = () => applyPolygonToMask("erase");
+    document.getElementById("undoPolyBtn").onclick = () => {
+      polygonPoints.pop();
+      draw();
+    };
+    document.getElementById("clearPolyBtn").onclick = () => {
+      polygonPoints = [];
+      draggingPolygonIndex = null;
+      draw();
+    };
     document.getElementById("fitBtn").onclick = () => fitToWindow();
     document.getElementById("actualBtn").onclick = () => setZoom(1);
     document.getElementById("zoomOutBtn").onclick = () => setZoom(zoomScale / 1.25);
@@ -1635,6 +1773,16 @@ REFINE_PAGE = r"""<!doctype html>
     window.addEventListener("keydown", (event) => {
       if (event.key === "a") setMode("paint");
       if (event.key === "e") setMode("erase");
+      if (event.key === "g") setMode("polygon");
+      if (event.key === "Enter" && mode === "polygon") {
+        event.preventDefault();
+        applyPolygonToMask("paint");
+      }
+      if (event.key === "Backspace" && mode === "polygon") {
+        event.preventDefault();
+        polygonPoints.pop();
+        draw();
+      }
       if (event.key === "f") fitToWindow();
       if (event.key === "0") setZoom(1);
       if (event.key === "=" || event.key === "+") setZoom(zoomScale * 1.25);
