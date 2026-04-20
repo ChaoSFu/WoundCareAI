@@ -363,7 +363,7 @@ HTML_PAGE = r"""<!doctype html>
       align-items: center;
       margin-bottom: 8px;
     }
-    button, select {
+    button, select, a.action-link {
       border: 1px solid var(--line);
       background: #fffdf6;
       color: var(--ink);
@@ -372,11 +372,29 @@ HTML_PAGE = r"""<!doctype html>
       cursor: pointer;
       font-weight: 650;
       font-size: 13px;
+      text-decoration: none;
+      display: inline-block;
     }
     button.active { background: var(--dark); color: white; border-color: var(--dark); }
     button.primary { background: var(--green); color: white; border-color: var(--green); }
     button.warn { background: #fff3cd; border-color: #f3c76b; }
     button.danger { background: #ffe8e8; border-color: #ffb4b4; }
+    a.action-link.disabled {
+      opacity: 0.46;
+      pointer-events: none;
+      cursor: not-allowed;
+    }
+    .entry-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .entry-note {
+      margin: 8px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.42;
+    }
     .record-list {
       display: grid;
       gap: 6px;
@@ -471,6 +489,17 @@ HTML_PAGE = r"""<!doctype html>
         </div>
       </section>
       <section class="card">
+        <h2>展示入口</h2>
+        <div class="entry-grid">
+          <button id="entryAnnotBtn">标注展示</button>
+          <button id="entryResultBtn">预标注结果</button>
+          <button id="entryMergedBtn">合并展示</button>
+          <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
+          <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
+        </div>
+        <p id="entryNote" class="entry-note">选择图片后可在这里查看标注、预标注结果和合并展示。</p>
+      </section>
+      <section class="card">
         <h2>图像列表</h2>
         <div id="recordList" class="record-list"></div>
       </section>
@@ -512,6 +541,9 @@ HTML_PAGE = r"""<!doctype html>
     const statusEl = document.getElementById("status");
     const jsonBox = document.getElementById("jsonBox");
     const recordList = document.getElementById("recordList");
+    const openImageLink = document.getElementById("openImageLink");
+    const openSam2MaskLink = document.getElementById("openSam2MaskLink");
+    const entryNote = document.getElementById("entryNote");
     const buttons = {
       box: document.getElementById("boxBtn"),
       pos: document.getElementById("posBtn"),
@@ -551,6 +583,20 @@ HTML_PAGE = r"""<!doctype html>
       resetCanvasSize();
       draw();
       requestAnimationFrame(fitToWindow);
+    }
+
+    function updateDisplayEntrances(record) {
+      if (!record) return;
+      openImageLink.href = `/image?image_id=${encodeURIComponent(record.image_id)}`;
+      if (record.has_sam2_mask) {
+        openSam2MaskLink.href = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}`;
+        openSam2MaskLink.classList.remove("disabled");
+        entryNote.textContent = `当前图片：${record.image_id}，可查看原图、SAM2 mask、预标注 overlay 和合并展示。`;
+      } else {
+        openSam2MaskLink.href = "#";
+        openSam2MaskLink.classList.add("disabled");
+        entryNote.textContent = `当前图片：${record.image_id}，当前 manifest 没有 SAM2 mask 路径；请用 manifest_sam2_prompted.csv 启动后查看结果。`;
+      }
     }
 
     function status(message) {
@@ -870,6 +916,7 @@ HTML_PAGE = r"""<!doctype html>
         };
         sam2Mask.src = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
       }
+      updateDisplayEntrances(record);
       renderRecordList();
       status(`正在标注：${record.image_id}`);
     }
@@ -946,6 +993,9 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("annotViewBtn").onclick = () => setViewMode("annotate");
     document.getElementById("resultViewBtn").onclick = () => setViewMode("result");
     document.getElementById("mergedViewBtn").onclick = () => setViewMode("merged");
+    document.getElementById("entryAnnotBtn").onclick = () => setViewMode("annotate");
+    document.getElementById("entryResultBtn").onclick = () => setViewMode("result");
+    document.getElementById("entryMergedBtn").onclick = () => setViewMode("merged");
     document.getElementById("undoBtn").onclick = () => {
       prompt.points.pop();
       draw();
