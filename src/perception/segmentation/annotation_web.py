@@ -1347,7 +1347,7 @@ REFINE_PAGE = r"""<!doctype html>
           <li>默认载入已保存的人工修正 mask；如果没有，则载入 SAM2 预标注 mask。</li>
           <li>选择 <b>添加区域</b>，补上漏掉的伤口部分。</li>
           <li>选择 <b>擦除区域</b>，去掉正常皮肤、尺子、手套、背景布等误分区域。</li>
-          <li>选择 <b>多边形</b>，点击围出伤口边界；拖动顶点微调后，再应用为 mask。</li>
+          <li><b>多边形</b> 会从当前 mask 自动生成；拖动顶点会同步更新 mask。</li>
           <li>尽量保持伤口为一块完整区域；多个独立伤口建议后续分实例处理。</li>
           <li>保存后会写入 <code>--refined-output-dir</code>，不会覆盖原始 SAM2 mask。</li>
         </ol>
@@ -1368,10 +1368,10 @@ REFINE_PAGE = r"""<!doctype html>
         <button id="eraseBtn">擦除区域</button>
         <span class="tool-group">
           <button id="polygonBtn">多边形</button>
-          <button id="applyPolyAddBtn">多边形加入 Mask</button>
+          <button id="applyPolyAddBtn">多边形覆盖 Mask</button>
           <button id="applyPolyEraseBtn">多边形擦除 Mask</button>
           <button id="undoPolyBtn">撤销顶点</button>
-          <button id="clearPolyBtn">清空多边形</button>
+          <button id="clearPolyBtn">从 Mask 重建多边形</button>
         </span>
         <label class="field">修正区域大小 <input id="brushSize" type="range" min="4" max="120" value="28" /> <span id="brushLabel">28px</span></label>
         <label class="field">透明度 <input id="opacity" type="range" min="10" max="85" value="42" /> <span id="opacityLabel">42%</span></label>
@@ -1389,7 +1389,7 @@ REFINE_PAGE = r"""<!doctype html>
       </section>
       <section>
         <div id="status" class="status"></div>
-        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；放大后可更精细地修边。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形加入 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；画笔修改后会自动同步多边形。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形覆盖 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
       </section>
     </main>
   </div>
@@ -1489,6 +1489,123 @@ REFINE_PAGE = r"""<!doctype html>
       draw();
     }
 
+    function replaceMaskWithPolygon() {
+      if (polygonPoints.length < 3) return;
+      maskCtx.save();
+      maskCtx.clearRect(0, 0, naturalWidth, naturalHeight);
+      maskCtx.fillStyle = "#ffffff";
+      maskCtx.beginPath();
+      maskCtx.moveTo(polygonPoints[0].x, polygonPoints[0].y);
+      for (const point of polygonPoints.slice(1)) {
+        maskCtx.lineTo(point.x, point.y);
+      }
+      maskCtx.closePath();
+      maskCtx.fill();
+      maskCtx.restore();
+    }
+
+    function syncPolygonFromMask() {
+      if (!naturalWidth || !naturalHeight) return;
+      const step = Math.max(1, Math.floor(Math.max(naturalWidth, naturalHeight) / 900));
+      const gridWidth = Math.ceil(naturalWidth / step);
+      const gridHeight = Math.ceil(naturalHeight / step);
+      const imageData = maskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const foreground = new Uint8Array(gridWidth * gridHeight);
+      for (let gy = 0; gy < gridHeight; gy += 1) {
+        const y = Math.min(naturalHeight - 1, Math.floor((gy + 0.5) * step));
+        for (let gx = 0; gx < gridWidth; gx += 1) {
+          const x = Math.min(naturalWidth - 1, Math.floor((gx + 0.5) * step));
+          const offset = (y * naturalWidth + x) * 4;
+          foreground[gy * gridWidth + gx] = imageData.data[offset] > 127 ? 1 : 0;
+        }
+      }
+
+      const visited = new Uint8Array(gridWidth * gridHeight);
+      let bestComponent = [];
+      const queue = [];
+      for (let i = 0; i < foreground.length; i += 1) {
+        if (!foreground[i] || visited[i]) continue;
+        const component = [];
+        visited[i] = 1;
+        queue.length = 0;
+        queue.push(i);
+        for (let head = 0; head < queue.length; head += 1) {
+          const current = queue[head];
+          component.push(current);
+          const x = current % gridWidth;
+          const y = Math.floor(current / gridWidth);
+          const neighbors = [
+            x > 0 ? current - 1 : -1,
+            x + 1 < gridWidth ? current + 1 : -1,
+            y > 0 ? current - gridWidth : -1,
+            y + 1 < gridHeight ? current + gridWidth : -1,
+          ];
+          for (const neighbor of neighbors) {
+            if (neighbor >= 0 && foreground[neighbor] && !visited[neighbor]) {
+              visited[neighbor] = 1;
+              queue.push(neighbor);
+            }
+          }
+        }
+        if (component.length > bestComponent.length) bestComponent = component;
+      }
+
+      if (!bestComponent.length) {
+        polygonPoints = [];
+        draggingPolygonIndex = null;
+        draw();
+        return;
+      }
+
+      let cx = 0;
+      let cy = 0;
+      const componentSet = new Set(bestComponent);
+      const boundary = [];
+      for (const index of bestComponent) {
+        const gx = index % gridWidth;
+        const gy = Math.floor(index / gridWidth);
+        const px = Math.min(naturalWidth - 1, (gx + 0.5) * step);
+        const py = Math.min(naturalHeight - 1, (gy + 0.5) * step);
+        cx += px;
+        cy += py;
+        const touchesBackground =
+          gx === 0 || gy === 0 || gx + 1 >= gridWidth || gy + 1 >= gridHeight ||
+          !componentSet.has(index - 1) ||
+          !componentSet.has(index + 1) ||
+          !componentSet.has(index - gridWidth) ||
+          !componentSet.has(index + gridWidth);
+        if (touchesBackground) boundary.push({ x: px, y: py });
+      }
+      cx /= bestComponent.length;
+      cy /= bestComponent.length;
+
+      const binCount = Math.max(16, Math.min(96, Math.round(Math.sqrt(bestComponent.length) * 1.6)));
+      const bins = new Array(binCount).fill(null);
+      for (const point of boundary) {
+        const angle = Math.atan2(point.y - cy, point.x - cx);
+        const normalized = (angle + Math.PI) / (Math.PI * 2);
+        const bin = Math.min(binCount - 1, Math.floor(normalized * binCount));
+        const distance = Math.hypot(point.x - cx, point.y - cy);
+        if (!bins[bin] || distance > bins[bin].distance) {
+          bins[bin] = { x: point.x, y: point.y, angle, distance };
+        }
+      }
+
+      const minSpacing = Math.max(step * 2, Math.max(naturalWidth, naturalHeight) / 160);
+      const points = bins
+        .filter(Boolean)
+        .sort((a, b) => a.angle - b.angle)
+        .map((point) => ({ x: point.x, y: point.y }))
+        .filter((point, index, all) => {
+          if (all.length <= 18 || index === 0) return true;
+          const previous = all[index - 1];
+          return Math.hypot(point.x - previous.x, point.y - previous.y) >= minSpacing;
+        });
+      polygonPoints = points.length >= 3 ? points : [];
+      draggingPolygonIndex = null;
+      draw();
+    }
+
     function nearestPolygonVertex(point) {
       const threshold = Math.max(9 / zoomScale, 5);
       for (let i = polygonPoints.length - 1; i >= 0; i -= 1) {
@@ -1506,6 +1623,9 @@ REFINE_PAGE = r"""<!doctype html>
         return;
       }
       maskCtx.save();
+      if (operation === "replace") {
+        maskCtx.clearRect(0, 0, naturalWidth, naturalHeight);
+      }
       maskCtx.fillStyle = operation === "erase" ? "#000000" : "#ffffff";
       maskCtx.beginPath();
       maskCtx.moveTo(polygonPoints[0].x, polygonPoints[0].y);
@@ -1515,8 +1635,16 @@ REFINE_PAGE = r"""<!doctype html>
       maskCtx.closePath();
       maskCtx.fill();
       maskCtx.restore();
-      status(operation === "erase" ? "已用多边形擦除 mask，可继续微调或保存。" : "已将多边形区域加入 mask，可继续微调或保存。");
-      draw();
+      if (operation === "erase") {
+        syncPolygonFromMask();
+        status("已用多边形擦除 mask，并同步更新多边形。");
+      } else if (operation === "replace") {
+        status("已用多边形覆盖 mask。");
+        draw();
+      } else {
+        syncPolygonFromMask();
+        status("已将多边形区域加入 mask，并同步更新多边形。");
+      }
     }
 
     function drawPolygonEditor() {
@@ -1657,6 +1785,7 @@ REFINE_PAGE = r"""<!doctype html>
       polygonPoints = [];
       draggingPolygonIndex = null;
       const sourceLabel = await loadMaskIntoCanvas(record, true);
+      syncPolygonFromMask();
       renderRecordList();
       draw();
       requestAnimationFrame(fitToWindow);
@@ -1718,6 +1847,7 @@ REFINE_PAGE = r"""<!doctype html>
       if (mode === "polygon") {
         if (draggingPolygonIndex !== null) {
           polygonPoints[draggingPolygonIndex] = cursorPoint;
+          replaceMaskWithPolygon();
         }
         draw();
         return;
@@ -1730,30 +1860,51 @@ REFINE_PAGE = r"""<!doctype html>
       }
     });
     canvas.addEventListener("pointerup", () => {
+      const shouldSyncPolygon = isDrawing && mode !== "polygon";
       isDrawing = false;
       lastPoint = null;
+      if (mode === "polygon" && draggingPolygonIndex !== null && polygonPoints.length >= 3) {
+        replaceMaskWithPolygon();
+      }
       draggingPolygonIndex = null;
+      if (shouldSyncPolygon) {
+        syncPolygonFromMask();
+      } else {
+        draw();
+      }
     });
     canvas.addEventListener("pointerleave", () => {
       cursorPoint = null;
+      const shouldSyncPolygon = isDrawing && mode !== "polygon";
       isDrawing = false;
+      if (mode === "polygon" && draggingPolygonIndex !== null && polygonPoints.length >= 3) {
+        replaceMaskWithPolygon();
+      }
       draggingPolygonIndex = null;
-      draw();
+      if (shouldSyncPolygon) {
+        syncPolygonFromMask();
+      } else {
+        draw();
+      }
     });
 
     paintBtn.onclick = () => setMode("paint");
     eraseBtn.onclick = () => setMode("erase");
     polygonBtn.onclick = () => setMode("polygon");
-    document.getElementById("applyPolyAddBtn").onclick = () => applyPolygonToMask("paint");
+    document.getElementById("applyPolyAddBtn").onclick = () => applyPolygonToMask("replace");
     document.getElementById("applyPolyEraseBtn").onclick = () => applyPolygonToMask("erase");
     document.getElementById("undoPolyBtn").onclick = () => {
       polygonPoints.pop();
-      draw();
+      if (polygonPoints.length >= 3) {
+        replaceMaskWithPolygon();
+        draw();
+      } else {
+        syncPolygonFromMask();
+      }
     };
     document.getElementById("clearPolyBtn").onclick = () => {
-      polygonPoints = [];
-      draggingPolygonIndex = null;
-      draw();
+      syncPolygonFromMask();
+      status("已从当前 mask 重建多边形。");
     };
     document.getElementById("fitBtn").onclick = () => fitToWindow();
     document.getElementById("actualBtn").onclick = () => setZoom(1);
@@ -1764,7 +1915,7 @@ REFINE_PAGE = r"""<!doctype html>
     document.getElementById("saveBtn").onclick = () => saveMask();
     document.getElementById("resetBtn").onclick = async () => {
       const sourceLabel = await loadMaskIntoCanvas(currentRecord(), false);
-      draw();
+      syncPolygonFromMask();
       status(`已重载：${sourceLabel}`);
     };
     brushSizeEl.oninput = () => { brushLabel.textContent = `${brushSizeEl.value}px`; draw(); };
@@ -1782,12 +1933,17 @@ REFINE_PAGE = r"""<!doctype html>
       if (event.key === "g") setMode("polygon");
       if (event.key === "Enter" && mode === "polygon") {
         event.preventDefault();
-        applyPolygonToMask("paint");
+        applyPolygonToMask("replace");
       }
       if (event.key === "Backspace" && mode === "polygon") {
         event.preventDefault();
         polygonPoints.pop();
-        draw();
+        if (polygonPoints.length >= 3) {
+          replaceMaskWithPolygon();
+          draw();
+        } else {
+          syncPolygonFromMask();
+        }
       }
       if (event.key === "f") fitToWindow();
       if (event.key === "0") setZoom(1);
