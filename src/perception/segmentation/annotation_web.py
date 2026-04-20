@@ -1373,7 +1373,7 @@ REFINE_PAGE = r"""<!doctype html>
           <button id="undoPolyBtn">撤销顶点</button>
           <button id="clearPolyBtn">清空多边形</button>
         </span>
-        <label class="field">画笔 <input id="brushSize" type="range" min="4" max="120" value="28" /> <span id="brushLabel">28px</span></label>
+        <label class="field">修正区域大小 <input id="brushSize" type="range" min="4" max="120" value="28" /> <span id="brushLabel">28px</span></label>
         <label class="field">透明度 <input id="opacity" type="range" min="10" max="85" value="42" /> <span id="opacityLabel">42%</span></label>
         <button id="fitBtn">适配窗口</button>
         <button id="zoomOutBtn">缩小</button>
@@ -1389,7 +1389,7 @@ REFINE_PAGE = r"""<!doctype html>
       </section>
       <section>
         <div id="status" class="status"></div>
-        <p class="footer-note">快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形加入 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；放大后可更精细地修边。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形加入 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
       </section>
     </main>
   </div>
@@ -1462,8 +1462,14 @@ REFINE_PAGE = r"""<!doctype html>
       };
     }
 
+    function brushImageSize() {
+      // The slider is screen-space. Convert it to image pixels so zooming in
+      // makes editing more precise instead of making the brush visually larger.
+      return Math.max(1, Number(brushSizeEl.value) / Math.max(zoomScale, 0.01));
+    }
+
     function drawBrushLine(from, to) {
-      const size = Number(brushSizeEl.value);
+      const size = brushImageSize();
       maskCtx.save();
       maskCtx.lineCap = "round";
       maskCtx.lineJoin = "round";
@@ -1573,7 +1579,7 @@ REFINE_PAGE = r"""<!doctype html>
         ctx.stroke();
         ctx.restore();
       } else if (cursorPoint) {
-        const radius = Number(brushSizeEl.value) / 2;
+        const radius = brushImageSize() / 2;
         ctx.save();
         ctx.strokeStyle = mode === "paint" ? "#00b8d4" : "#ffcc00";
         ctx.lineWidth = Math.max(2, 2 / zoomScale);
