@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import mimetypes
@@ -65,8 +66,9 @@ class PromptStore:
 class AnnotationServerState:
     """Shared server state for manifest images and prompt data."""
 
-    def __init__(self, manifest_path: Path, prompts_path: Path) -> None:
+    def __init__(self, manifest_path: Path, prompts_path: Path, refined_output_dir: Path) -> None:
         self.manifest_path = manifest_path
+        self.refined_output_dir = refined_output_dir
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
@@ -83,9 +85,11 @@ class AnnotationServerState:
                 "medsam2_mask_path": record.medsam2_mask_path,
                 "sam2_mask_path": record.sam2_mask_path,
                 "refined_mask_path": record.refined_mask_path,
+                "web_refined_mask_path": str(self.web_refined_mask_path(record.image_id)),
                 "has_medsam2_mask": bool(record.medsam2_mask_path and Path(record.medsam2_mask_path).exists()),
                 "has_sam2_mask": bool(record.sam2_mask_path and Path(record.sam2_mask_path).exists()),
                 "has_refined_mask": bool(record.refined_mask_path and Path(record.refined_mask_path).exists()),
+                "has_web_refined_mask": self.web_refined_mask_path(record.image_id).exists(),
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
             }
             for record in self.records
@@ -109,11 +113,37 @@ class AnnotationServerState:
             "sam2": record.sam2_mask_path,
             "medsam2": record.medsam2_mask_path,
             "refined": record.refined_mask_path,
+            "web_refined": str(self.web_refined_mask_path(image_id)),
         }
         mask_path = field_by_kind.get(kind, "")
         if not mask_path:
             raise FileNotFoundError(f"No {kind} mask for {image_id}")
-        return Path(mask_path)
+        path = Path(mask_path)
+        if not path.exists():
+            raise FileNotFoundError(f"No {kind} mask for {image_id}")
+        return path
+
+    def web_refined_mask_path(self, image_id: str) -> Path:
+        """Return the web-corrected refined mask destination path."""
+
+        return self.refined_output_dir / f"{image_id}.png"
+
+    def save_web_refined_mask(self, image_id: str, data_url: str) -> Path:
+        """Save one browser-corrected binary mask from a PNG data URL."""
+
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        if "," not in data_url:
+            raise ValueError("Expected a data URL containing base64 PNG content.")
+        _, encoded = data_url.split(",", 1)
+        mask_bytes = base64.b64decode(encoded)
+        destination = self.web_refined_mask_path(image_id)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:
+            handle.write(mask_bytes)
+            temp_path = Path(handle.name)
+        temp_path.replace(destination)
+        return destination
 
 
 class PromptAnnotationHandler(BaseHTTPRequestHandler):
@@ -127,6 +157,9 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send_text(HTML_PAGE, content_type="text/html; charset=utf-8")
+            return
+        if parsed.path == "/refine":
+            self._send_text(REFINE_PAGE, content_type="text/html; charset=utf-8")
             return
         if parsed.path == "/api/records":
             self._send_json({"records": self.server.state.records_payload()})
@@ -150,9 +183,16 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
         """Persist one image prompt from the browser."""
 
         parsed = urlparse(self.path)
-        if parsed.path != "/api/prompts":
-            self._send_error(HTTPStatus.NOT_FOUND, "Not found")
+        if parsed.path == "/api/prompts":
+            self._save_prompt()
             return
+        if parsed.path == "/api/refined-mask":
+            self._save_refined_mask()
+            return
+        self._send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _save_prompt(self) -> None:
+        """Persist one image prompt from the browser."""
 
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
@@ -173,6 +213,22 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"status": "saved", "image_id": image_id})
+
+    def _save_refined_mask(self) -> None:
+        """Persist one manually corrected mask from the refinement page."""
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            image_id = str(payload["image_id"])
+            mask_data_url = str(payload["mask_png"])
+            destination = self.server.state.save_web_refined_mask(image_id, mask_data_url)
+        except Exception as exc:  # pragma: no cover - exercised by manual tool usage.
+            LOGGER.exception("Failed to save refined mask")
+            self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        self._send_json({"status": "saved", "image_id": image_id, "refined_mask_path": str(destination)})
 
     def log_message(self, format: str, *args: object) -> None:
         """Route stdlib HTTP logs through project logging."""
@@ -243,13 +299,14 @@ class PromptAnnotationHTTPServer(ThreadingHTTPServer):
         self.state = state
 
 
-def run_server(manifest_path: Path, prompts_path: Path, host: str, port: int) -> None:
+def run_server(manifest_path: Path, prompts_path: Path, refined_output_dir: Path, host: str, port: int) -> None:
     """Run the prompt annotation web server."""
 
-    state = AnnotationServerState(manifest_path, prompts_path)
+    state = AnnotationServerState(manifest_path, prompts_path, refined_output_dir)
     server = PromptAnnotationHTTPServer((host, port), state)
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
+    LOGGER.info("Web refined mask output dir: %s", refined_output_dir)
     LOGGER.info("Open http://%s:%s", host, port)
     try:
         server.serve_forever()
@@ -265,6 +322,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True, help="Segmentation manifest CSV/JSON.")
     parser.add_argument("--prompts-json", type=Path, required=True, help="Prompt JSON to read and update.")
+    parser.add_argument(
+        "--refined-output-dir",
+        type=Path,
+        default=Path("data/processed/segmentation/refined_masks_web"),
+        help="Directory for masks corrected in the web refinement page.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
     return parser.parse_args()
@@ -275,7 +338,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
-    run_server(args.manifest, args.prompts_json, args.host, args.port)
+    run_server(args.manifest, args.prompts_json, args.refined_output_dir, args.host, args.port)
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -494,6 +557,7 @@ HTML_PAGE = r"""<!doctype html>
           <button id="entryAnnotBtn">标注展示</button>
           <button id="entryResultBtn">预标注结果</button>
           <button id="entryMergedBtn">合并展示</button>
+          <a class="action-link" href="/refine" target="_blank" rel="noreferrer">人工修正页面</a>
           <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
           <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
         </div>
@@ -1087,6 +1151,513 @@ HTML_PAGE = r"""<!doctype html>
         return;
       }
       loadRecord(0);
+    }
+
+    init();
+  </script>
+</body>
+</html>
+"""
+
+
+REFINE_PAGE = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wound Mask Refiner</title>
+  <style>
+    :root {
+      --bg: #eef4ef;
+      --ink: #1f2933;
+      --muted: #667085;
+      --panel: #fffdf6;
+      --line: #d4c7b0;
+      --teal: #00b8d4;
+      --green: #00875a;
+      --red: #d64545;
+      --dark: #1f2937;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top left, #fff8df 0, var(--bg) 44%, #dfecef 100%);
+      color: var(--ink);
+      font-size: 14px;
+    }
+    header {
+      height: 58px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(255, 253, 246, 0.9);
+      backdrop-filter: blur(8px);
+    }
+    h1 { margin: 0 0 3px; font-size: 18px; }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    .hint, li, .status { color: var(--muted); line-height: 1.45; }
+    .layout {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      height: calc(100vh - 58px);
+      min-height: 0;
+    }
+    aside {
+      overflow: auto;
+      padding: 10px;
+      border-right: 1px solid var(--line);
+      background: rgba(255, 253, 246, 0.76);
+    }
+    main {
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      min-height: 0;
+      gap: 8px;
+      padding: 10px;
+      overflow: hidden;
+    }
+    .card {
+      background: rgba(255, 253, 246, 0.92);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      box-shadow: 0 10px 28px rgba(31, 41, 51, 0.08);
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 0;
+    }
+    button, input[type="range"], a.action-link {
+      font: inherit;
+    }
+    button, a.action-link {
+      border: 1px solid var(--line);
+      background: #fffdf6;
+      color: var(--ink);
+      border-radius: 999px;
+      padding: 6px 11px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
+      text-decoration: none;
+      display: inline-block;
+    }
+    button.active { background: var(--dark); color: white; border-color: var(--dark); }
+    button.primary { background: var(--green); color: white; border-color: var(--green); }
+    button.danger { background: #fff0f0; border-color: #f5aaaa; color: #942323; }
+    .record-list {
+      display: grid;
+      gap: 6px;
+      max-height: 54vh;
+      overflow: auto;
+    }
+    .record {
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      cursor: pointer;
+      background: #fffdf6;
+    }
+    .record.active { outline: 3px solid rgba(0, 135, 90, 0.22); border-color: var(--green); }
+    .record small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .record .badge { color: var(--green); font-weight: 800; }
+    .canvas-wrap {
+      position: relative;
+      display: block;
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      background: #101418;
+      border: 1px solid #30363d;
+      border-radius: 14px;
+      overflow: auto;
+    }
+    canvas {
+      display: block;
+      max-width: none;
+      height: auto;
+      transform-origin: top left;
+      cursor: none;
+    }
+    .status {
+      min-height: 20px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 650;
+    }
+    .swatch {
+      display: inline-block;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--teal);
+      vertical-align: -2px;
+      margin-right: 4px;
+    }
+    .footer-note {
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    @media (max-width: 900px) {
+      body { overflow: auto; }
+      .layout { grid-template-columns: 1fr; height: auto; }
+      main { display: block; overflow: visible; }
+      .canvas-wrap { height: 68vh; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>预标注 Mask 人工修正工具</h1>
+    <div class="hint">这里只展示原图与预标注 mask，不显示 Box / 正点 / 负点。用画笔添加或擦除区域，保存为后续 refined mask。</div>
+  </header>
+  <div class="layout">
+    <aside>
+      <section class="card">
+        <h2>修正建议</h2>
+        <ol>
+          <li>默认载入已保存的人工修正 mask；如果没有，则载入 SAM2 预标注 mask。</li>
+          <li>选择 <b>添加区域</b>，补上漏掉的伤口部分。</li>
+          <li>选择 <b>擦除区域</b>，去掉正常皮肤、尺子、手套、背景布等误分区域。</li>
+          <li>尽量保持伤口为一块完整区域；多个独立伤口建议后续分实例处理。</li>
+          <li>保存后会写入 <code>--refined-output-dir</code>，不会覆盖原始 SAM2 mask。</li>
+        </ol>
+        <p class="hint"><span class="swatch"></span>青绿色为当前可编辑 mask，避免和红色伤口混在一起。</p>
+      </section>
+      <section class="card">
+        <h2>页面入口</h2>
+        <a class="action-link" href="/" target="_blank" rel="noreferrer">返回 Prompt 标注页</a>
+      </section>
+      <section class="card">
+        <h2>图像列表</h2>
+        <div id="recordList" class="record-list"></div>
+      </section>
+    </aside>
+    <main>
+      <section class="card toolbar">
+        <button id="paintBtn" class="active">添加区域</button>
+        <button id="eraseBtn">擦除区域</button>
+        <label class="field">画笔 <input id="brushSize" type="range" min="4" max="120" value="28" /> <span id="brushLabel">28px</span></label>
+        <label class="field">透明度 <input id="opacity" type="range" min="10" max="85" value="42" /> <span id="opacityLabel">42%</span></label>
+        <button id="fitBtn">适配窗口</button>
+        <button id="zoomOutBtn">缩小</button>
+        <button id="zoomInBtn">放大</button>
+        <button id="actualBtn">100%</button>
+        <button id="resetBtn" class="danger">重载预标注</button>
+        <button id="saveBtn" class="primary">保存修正 Mask</button>
+        <button id="prevBtn">上一张</button>
+        <button id="nextBtn">下一张</button>
+      </section>
+      <section class="canvas-wrap">
+        <canvas id="canvas"></canvas>
+      </section>
+      <section>
+        <div id="status" class="status"></div>
+        <p class="footer-note">快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+      </section>
+    </main>
+  </div>
+  <script>
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const recordList = document.getElementById("recordList");
+    const statusEl = document.getElementById("status");
+    const brushSizeEl = document.getElementById("brushSize");
+    const brushLabel = document.getElementById("brushLabel");
+    const opacityEl = document.getElementById("opacity");
+    const opacityLabel = document.getElementById("opacityLabel");
+    const paintBtn = document.getElementById("paintBtn");
+    const eraseBtn = document.getElementById("eraseBtn");
+
+    const maskCanvas = document.createElement("canvas");
+    const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
+    const overlayCanvas = document.createElement("canvas");
+    const overlayCtx = overlayCanvas.getContext("2d", { willReadFrequently: true });
+
+    let records = [];
+    let currentIndex = 0;
+    let image = new Image();
+    let naturalWidth = 0;
+    let naturalHeight = 0;
+    let mode = "paint";
+    let zoomScale = 1;
+    let fitScale = 1;
+    let isDrawing = false;
+    let lastPoint = null;
+    let cursorPoint = null;
+
+    function currentRecord() { return records[currentIndex]; }
+    function status(message) { statusEl.textContent = message; }
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      paintBtn.classList.toggle("active", mode === "paint");
+      eraseBtn.classList.toggle("active", mode === "erase");
+      draw();
+    }
+
+    function setZoom(nextScale) {
+      const wrap = canvas.parentElement;
+      const beforeLeft = wrap.scrollLeft;
+      const beforeTop = wrap.scrollTop;
+      zoomScale = Math.max(0.05, Math.min(8, nextScale));
+      canvas.style.width = `${naturalWidth * zoomScale}px`;
+      canvas.style.height = `${naturalHeight * zoomScale}px`;
+      wrap.scrollLeft = beforeLeft;
+      wrap.scrollTop = beforeTop;
+    }
+
+    function fitToWindow() {
+      const wrap = canvas.parentElement;
+      if (!naturalWidth || !naturalHeight) return;
+      fitScale = Math.min((wrap.clientWidth - 20) / naturalWidth, (wrap.clientHeight - 20) / naturalHeight, 1);
+      setZoom(fitScale);
+    }
+
+    function imagePointFromEvent(event) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(naturalWidth - 1, (event.clientX - rect.left) / zoomScale)),
+        y: Math.max(0, Math.min(naturalHeight - 1, (event.clientY - rect.top) / zoomScale)),
+      };
+    }
+
+    function drawBrushLine(from, to) {
+      const size = Number(brushSizeEl.value);
+      maskCtx.save();
+      maskCtx.lineCap = "round";
+      maskCtx.lineJoin = "round";
+      maskCtx.lineWidth = size;
+      maskCtx.strokeStyle = mode === "paint" ? "#ffffff" : "#000000";
+      maskCtx.fillStyle = maskCtx.strokeStyle;
+      maskCtx.beginPath();
+      if (from) {
+        maskCtx.moveTo(from.x, from.y);
+        maskCtx.lineTo(to.x, to.y);
+        maskCtx.stroke();
+      } else {
+        maskCtx.arc(to.x, to.y, size / 2, 0, Math.PI * 2);
+        maskCtx.fill();
+      }
+      maskCtx.restore();
+      draw();
+    }
+
+    function draw() {
+      if (!naturalWidth || !naturalHeight) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0);
+
+      const alpha = Number(opacityEl.value) / 100;
+      const maskData = maskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const overlay = overlayCtx.createImageData(naturalWidth, naturalHeight);
+      for (let i = 0; i < maskData.data.length; i += 4) {
+        if (maskData.data[i] > 127) {
+          overlay.data[i] = 0;
+          overlay.data[i + 1] = 184;
+          overlay.data[i + 2] = 212;
+          overlay.data[i + 3] = Math.round(255 * alpha);
+        }
+      }
+      overlayCtx.putImageData(overlay, 0, 0);
+      ctx.drawImage(overlayCanvas, 0, 0);
+
+      if (cursorPoint) {
+        const radius = Number(brushSizeEl.value) / 2;
+        ctx.save();
+        ctx.strokeStyle = mode === "paint" ? "#00b8d4" : "#ffcc00";
+        ctx.lineWidth = Math.max(2, 2 / zoomScale);
+        ctx.beginPath();
+        ctx.arc(cursorPoint.x, cursorPoint.y, radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    function renderRecordList() {
+      recordList.innerHTML = "";
+      records.forEach((record, index) => {
+        const item = document.createElement("div");
+        item.className = `record ${index === currentIndex ? "active" : ""}`;
+        const hasMask = record.has_web_refined_mask || record.has_sam2_mask || record.has_medsam2_mask || record.has_refined_mask;
+        const mark = record.has_web_refined_mask ? "已修正" : (hasMask ? "可修正" : "无 mask");
+        item.innerHTML = `<b>${record.image_id}</b> · <span class="badge">${mark}</span><small>${record.image_path}</small>`;
+        item.onclick = () => loadRecord(index);
+        recordList.appendChild(item);
+      });
+    }
+
+    function loadImage(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+    }
+
+    async function loadMaskIntoCanvas(record, preferSaved = true) {
+      maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+      const candidates = [];
+      if (preferSaved && record.has_web_refined_mask) candidates.push(["web_refined", "已保存人工修正"]);
+      if (record.has_sam2_mask) candidates.push(["sam2", "SAM2 预标注"]);
+      if (record.has_medsam2_mask) candidates.push(["medsam2", "MedSAM2 预标注"]);
+      if (record.has_refined_mask) candidates.push(["refined", "manifest refined mask"]);
+      for (const [kind, label] of candidates) {
+        try {
+          const mask = await loadImage(`/mask?kind=${kind}&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`);
+          maskCtx.drawImage(mask, 0, 0, naturalWidth, naturalHeight);
+          const imageData = maskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+          for (let i = 0; i < imageData.data.length; i += 4) {
+            const value = imageData.data[i] > 127 || imageData.data[i + 1] > 127 || imageData.data[i + 2] > 127 ? 255 : 0;
+            imageData.data[i] = value;
+            imageData.data[i + 1] = value;
+            imageData.data[i + 2] = value;
+            imageData.data[i + 3] = 255;
+          }
+          maskCtx.putImageData(imageData, 0, 0);
+          return label;
+        } catch (error) {
+          // Try the next available mask source.
+        }
+      }
+      return "空白 mask";
+    }
+
+    async function loadRecord(index) {
+      if (index < 0 || index >= records.length) return;
+      currentIndex = index;
+      const record = currentRecord();
+      status(`正在载入：${record.image_id}`);
+      image = await loadImage(`/image?image_id=${encodeURIComponent(record.image_id)}`);
+      naturalWidth = image.naturalWidth;
+      naturalHeight = image.naturalHeight;
+      canvas.width = naturalWidth;
+      canvas.height = naturalHeight;
+      maskCanvas.width = naturalWidth;
+      maskCanvas.height = naturalHeight;
+      overlayCanvas.width = naturalWidth;
+      overlayCanvas.height = naturalHeight;
+      const sourceLabel = await loadMaskIntoCanvas(record, true);
+      renderRecordList();
+      draw();
+      requestAnimationFrame(fitToWindow);
+      status(`当前：${record.image_id}，mask 来源：${sourceLabel}`);
+    }
+
+    async function refreshRecords(keepIndex = true) {
+      const response = await fetch("/api/records");
+      const payload = await response.json();
+      const currentId = currentRecord()?.image_id;
+      records = payload.records || [];
+      if (keepIndex && currentId) {
+        const nextIndex = records.findIndex((record) => record.image_id === currentId);
+        currentIndex = nextIndex >= 0 ? nextIndex : currentIndex;
+      }
+      renderRecordList();
+    }
+
+    async function saveMask() {
+      const record = currentRecord();
+      const response = await fetch("/api/refined-mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_id: record.image_id, mask_png: maskCanvas.toDataURL("image/png") }),
+      });
+      if (!response.ok) {
+        const payload = await response.json();
+        status(`保存失败：${payload.error || response.statusText}`);
+        return;
+      }
+      const payload = await response.json();
+      status(`已保存人工修正 mask：${payload.refined_mask_path}`);
+      await refreshRecords(true);
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+      isDrawing = true;
+      const point = imagePointFromEvent(event);
+      cursorPoint = point;
+      lastPoint = point;
+      drawBrushLine(null, point);
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      cursorPoint = imagePointFromEvent(event);
+      if (isDrawing) {
+        drawBrushLine(lastPoint, cursorPoint);
+        lastPoint = cursorPoint;
+      } else {
+        draw();
+      }
+    });
+    canvas.addEventListener("pointerup", () => { isDrawing = false; lastPoint = null; });
+    canvas.addEventListener("pointerleave", () => { cursorPoint = null; isDrawing = false; draw(); });
+
+    paintBtn.onclick = () => setMode("paint");
+    eraseBtn.onclick = () => setMode("erase");
+    document.getElementById("fitBtn").onclick = () => fitToWindow();
+    document.getElementById("actualBtn").onclick = () => setZoom(1);
+    document.getElementById("zoomOutBtn").onclick = () => setZoom(zoomScale / 1.25);
+    document.getElementById("zoomInBtn").onclick = () => setZoom(zoomScale * 1.25);
+    document.getElementById("prevBtn").onclick = () => loadRecord(currentIndex - 1);
+    document.getElementById("nextBtn").onclick = () => loadRecord(currentIndex + 1);
+    document.getElementById("saveBtn").onclick = () => saveMask();
+    document.getElementById("resetBtn").onclick = async () => {
+      const sourceLabel = await loadMaskIntoCanvas(currentRecord(), false);
+      draw();
+      status(`已重载：${sourceLabel}`);
+    };
+    brushSizeEl.oninput = () => { brushLabel.textContent = `${brushSizeEl.value}px`; draw(); };
+    opacityEl.oninput = () => { opacityLabel.textContent = `${opacityEl.value}%`; draw(); };
+
+    canvas.parentElement.addEventListener("wheel", (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      setZoom(event.deltaY < 0 ? zoomScale * 1.12 : zoomScale / 1.12);
+    }, { passive: false });
+
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "a") setMode("paint");
+      if (event.key === "e") setMode("erase");
+      if (event.key === "f") fitToWindow();
+      if (event.key === "0") setZoom(1);
+      if (event.key === "=" || event.key === "+") setZoom(zoomScale * 1.25);
+      if (event.key === "-") setZoom(zoomScale / 1.25);
+      if (event.key === "ArrowLeft") loadRecord(currentIndex - 1);
+      if (event.key === "ArrowRight") loadRecord(currentIndex + 1);
+      if (event.key === "s" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        saveMask();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (Math.abs(zoomScale - fitScale) < 0.02) requestAnimationFrame(fitToWindow);
+    });
+
+    async function init() {
+      await refreshRecords(false);
+      if (!records.length) {
+        status("manifest 中没有图像。");
+        return;
+      }
+      await loadRecord(0);
     }
 
     init();

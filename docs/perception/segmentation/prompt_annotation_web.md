@@ -25,6 +25,7 @@
 scripts/perception/segmentation/launch_prompt_annotator.sh \
   --manifest data/processed/segmentation/manifest.csv \
   --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --refined-output-dir data/processed/segmentation/refined_masks_web \
   --host 127.0.0.1 \
   --port 7861
 ```
@@ -66,6 +67,7 @@ http://127.0.0.1:7861
 - 可直接切换 `标注展示`、`预标注结果`、`合并展示`。
 - 可打开当前图片原图。
 - 可打开当前图片的 SAM2 原始二值 mask。
+- 可进入 `人工修正页面`，对 SAM2 / MedSAM2 预标注 mask 做画笔式修正。
 - 如果当前 manifest 没有 `sam2_mask_path`，SAM2 mask 入口会禁用，并提示使用带结果路径的 manifest 启动。
 
 如果需要展示预标注结果，启动 Web 工具时建议使用带 `sam2_mask_path` 的 manifest，例如：
@@ -74,6 +76,7 @@ http://127.0.0.1:7861
 scripts/perception/segmentation/launch_prompt_annotator.sh \
   --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
   --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --refined-output-dir data/processed/segmentation/refined_masks_web \
   --host 127.0.0.1 \
   --port 7861
 ```
@@ -106,6 +109,64 @@ Box 标好后可以继续微调：
 - 左右方向键：切换上一张 / 下一张。
 
 页面默认会把图片缩放到标注区域内，方便一屏查看完整图像。需要检查边界或小伤口时，可以放大后在图像区域内滚动查看。
+
+## 预标注 Mask 人工修正页面
+
+如果预标注结果已经基本覆盖伤口，但面积过大、边界偏移或漏掉局部区域，可以进入独立修正页：
+
+```text
+http://127.0.0.1:7861/refine
+```
+
+该页面只展示原图和当前 mask，不显示 Box、正点、负点等 prompt 信息，适合专注做预标注结果修正。
+
+修正页的 mask 载入优先级：
+
+- 已保存的 Web 人工修正 mask。
+- SAM2 预标注 mask。
+- MedSAM2 预标注 mask。
+- manifest 中已有的 refined mask。
+- 如果以上都不存在，则从空白 mask 开始。
+
+可用操作：
+
+- `添加区域`：把漏掉的伤口区域画入 mask。
+- `擦除区域`：去掉正常皮肤、尺子、手套、背景布等误分区域。
+- `画笔`：调整添加 / 擦除的半径。
+- `透明度`：调整青绿色 mask overlay 的显示强度。
+- `重载预标注`：放弃当前未保存修改，重新载入 SAM2 / MedSAM2 等预标注来源。
+- `保存修正 Mask`：保存当前二值 mask。
+
+保存位置由启动参数 `--refined-output-dir` 控制，默认是：
+
+```text
+data/processed/segmentation/refined_masks_web
+```
+
+保存后的文件名为：
+
+```text
+{image_id}.png
+```
+
+例如：
+
+```text
+data/processed/segmentation/refined_masks_web/08-02.png
+```
+
+修正页不会覆盖原始 SAM2 / MedSAM2 预标注结果，因此可以安全反复试验。后续如果要把这些结果作为正式 refined mask，建议再运行 mask 校验流程，确认尺寸一致、二值、非空，并按项目数据规范导入 manifest。
+
+快捷键：
+
+- `a`：添加区域。
+- `e`：擦除区域。
+- `f`：图片适配窗口。
+- `+` / `-`：放大 / 缩小图片。
+- `0`：恢复 100% 显示。
+- `Ctrl` / `Cmd` + 鼠标滚轮：连续缩放图片。
+- `Ctrl+S` / `Cmd+S`：保存当前修正 mask。
+- 左右方向键：切换上一张 / 下一张。
 
 ## Box 标注建议
 
