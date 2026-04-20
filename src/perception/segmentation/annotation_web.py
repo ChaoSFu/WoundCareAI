@@ -578,11 +578,14 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     function setViewMode(nextViewMode) {
+      if (viewMode === nextViewMode) return;
+      const viewport = captureViewport();
       viewMode = nextViewMode;
       Object.entries(viewButtons).forEach(([key, button]) => button.classList.toggle("active", key === viewMode));
       resetCanvasSize();
+      applyCanvasDisplaySize();
       draw();
-      requestAnimationFrame(fitToWindow);
+      requestAnimationFrame(() => restoreViewport(viewport));
     }
 
     function updateDisplayEntrances(record) {
@@ -685,8 +688,6 @@ HTML_PAGE = r"""<!doctype html>
     function setZoom(scale, { keepCenter = true } = {}) {
       if (!naturalWidth || !naturalHeight) return;
       const wrap = canvas.parentElement;
-      const displayWidth = canvas.width;
-      const displayHeight = canvas.height;
       const oldWidth = canvas.getBoundingClientRect().width;
       const oldHeight = canvas.getBoundingClientRect().height;
       const centerX = wrap.scrollLeft + wrap.clientWidth / 2;
@@ -694,12 +695,36 @@ HTML_PAGE = r"""<!doctype html>
       const ratioX = oldWidth ? centerX / oldWidth : 0.5;
       const ratioY = oldHeight ? centerY / oldHeight : 0.5;
       zoomScale = Math.max(0.08, Math.min(4, scale));
-      canvas.style.width = `${Math.round(displayWidth * zoomScale)}px`;
-      canvas.style.height = `${Math.round(displayHeight * zoomScale)}px`;
+      applyCanvasDisplaySize();
       if (keepCenter) {
-        wrap.scrollLeft = Math.max(0, displayWidth * zoomScale * ratioX - wrap.clientWidth / 2);
-        wrap.scrollTop = Math.max(0, displayHeight * zoomScale * ratioY - wrap.clientHeight / 2);
+        wrap.scrollLeft = Math.max(0, canvas.width * zoomScale * ratioX - wrap.clientWidth / 2);
+        wrap.scrollTop = Math.max(0, canvas.height * zoomScale * ratioY - wrap.clientHeight / 2);
       }
+      status(`${viewLabel()}：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    }
+
+    function applyCanvasDisplaySize() {
+      canvas.style.width = `${Math.round(canvas.width * zoomScale)}px`;
+      canvas.style.height = `${Math.round(canvas.height * zoomScale)}px`;
+    }
+
+    function captureViewport() {
+      const wrap = canvas.parentElement;
+      const centerCanvasX = (wrap.scrollLeft + wrap.clientWidth / 2) / Math.max(zoomScale, 0.01);
+      const centerCanvasY = (wrap.scrollTop + wrap.clientHeight / 2) / Math.max(zoomScale, 0.01);
+      return {
+        imageX: Math.max(0, Math.min(naturalWidth, centerCanvasX % naturalWidth)),
+        imageY: Math.max(0, Math.min(naturalHeight, centerCanvasY)),
+        zoom: zoomScale,
+      };
+    }
+
+    function restoreViewport(viewport) {
+      const wrap = canvas.parentElement;
+      zoomScale = viewport.zoom;
+      applyCanvasDisplaySize();
+      wrap.scrollLeft = Math.max(0, viewport.imageX * zoomScale - wrap.clientWidth / 2);
+      wrap.scrollTop = Math.max(0, viewport.imageY * zoomScale - wrap.clientHeight / 2);
       status(`${viewLabel()}：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
     }
 
