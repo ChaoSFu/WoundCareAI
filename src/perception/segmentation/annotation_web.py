@@ -162,31 +162,31 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             self._send_error(HTTPStatus.NOT_FOUND, f"Image not found: {image_id}")
             return
 
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_bytes(data, content_type=content_type)
 
     def _send_json(self, payload: object, status: HTTPStatus = HTTPStatus.OK) -> None:
         """Send JSON response."""
 
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_bytes(data, content_type="application/json; charset=utf-8", status=status)
 
     def _send_text(self, content: str, *, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
         """Send text response."""
 
         data = content.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_bytes(data, content_type=content_type, status=status)
+
+    def _send_bytes(self, data: bytes, *, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+        """Send bytes while ignoring benign browser-side disconnects."""
+
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            LOGGER.debug("Client disconnected before response finished: %s", self.path)
 
     def _send_error(self, status: HTTPStatus, message: str) -> None:
         """Send a small JSON error response."""
