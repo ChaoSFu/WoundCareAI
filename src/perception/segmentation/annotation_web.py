@@ -256,14 +256,17 @@ HTML_PAGE = r"""<!doctype html>
       --dark: #1f2937;
     }
     * { box-sizing: border-box; }
+    html, body { height: 100%; }
     body {
       margin: 0;
       font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif;
       background: radial-gradient(circle at top left, #fff7df 0, var(--bg) 40%, #e9f0ec 100%);
       color: var(--ink);
+      font-size: 14px;
+      overflow: hidden;
     }
     header {
-      padding: 18px 24px;
+      padding: 10px 18px;
       border-bottom: 1px solid var(--line);
       background: rgba(255, 250, 240, 0.88);
       backdrop-filter: blur(8px);
@@ -271,42 +274,63 @@ HTML_PAGE = r"""<!doctype html>
       top: 0;
       z-index: 10;
     }
-    h1 { margin: 0 0 6px; font-size: 22px; }
+    h1 { margin: 0 0 3px; font-size: 18px; }
+    h2 { margin: 0 0 10px; font-size: 16px; }
     .layout {
       display: grid;
-      grid-template-columns: 320px minmax(0, 1fr);
-      min-height: calc(100vh - 78px);
+      grid-template-columns: 280px minmax(0, 1fr);
+      height: calc(100vh - 58px);
+      min-height: 0;
     }
     aside {
-      padding: 16px;
+      padding: 10px;
       border-right: 1px solid var(--line);
       background: rgba(255, 250, 240, 0.74);
       overflow: auto;
     }
-    main { padding: 18px; overflow: auto; }
+    main {
+      display: grid;
+      grid-template-rows: minmax(0, 1fr) auto;
+      gap: 10px;
+      min-height: 0;
+      padding: 10px;
+      overflow: hidden;
+    }
     .card {
       background: rgba(255, 250, 240, 0.9);
       border: 1px solid var(--line);
-      border-radius: 16px;
+      border-radius: 14px;
       box-shadow: 0 10px 28px rgba(32, 33, 36, 0.08);
-      padding: 14px;
-      margin-bottom: 14px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .workspace-card {
+      display: grid;
+      grid-template-rows: auto auto minmax(0, 1fr);
+      min-height: 0;
+      margin-bottom: 0;
+      overflow: hidden;
+    }
+    .json-card {
+      margin-bottom: 0;
+      padding-top: 8px;
     }
     .toolbar {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 6px;
       align-items: center;
-      margin-bottom: 12px;
+      margin-bottom: 8px;
     }
     button, select {
       border: 1px solid var(--line);
       background: #fffdf6;
       color: var(--ink);
       border-radius: 999px;
-      padding: 8px 12px;
+      padding: 6px 10px;
       cursor: pointer;
       font-weight: 650;
+      font-size: 13px;
     }
     button.active { background: var(--dark); color: white; border-color: var(--dark); }
     button.primary { background: var(--green); color: white; border-color: var(--green); }
@@ -314,14 +338,14 @@ HTML_PAGE = r"""<!doctype html>
     button.danger { background: #ffe8e8; border-color: #ffb4b4; }
     .record-list {
       display: grid;
-      gap: 8px;
-      max-height: 40vh;
+      gap: 6px;
+      max-height: 52vh;
       overflow: auto;
     }
     .record {
-      padding: 10px 12px;
+      padding: 8px 10px;
       border: 1px solid var(--line);
-      border-radius: 12px;
+      border-radius: 10px;
       cursor: pointer;
       background: #fffdf6;
     }
@@ -329,38 +353,42 @@ HTML_PAGE = r"""<!doctype html>
     .record small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .canvas-wrap {
       position: relative;
-      display: inline-block;
-      max-width: 100%;
+      display: block;
+      width: 100%;
+      height: 100%;
+      min-height: 0;
       background: #111;
-      border-radius: 16px;
-      overflow: hidden;
+      border-radius: 14px;
+      overflow: auto;
       border: 1px solid #303030;
     }
     canvas {
       display: block;
-      max-width: 100%;
+      max-width: none;
       height: auto;
       cursor: crosshair;
+      transform-origin: top left;
     }
-    .hint, .status, li { color: var(--muted); line-height: 1.55; }
-    .status { min-height: 24px; font-weight: 650; }
+    .hint, .status, li { color: var(--muted); line-height: 1.42; }
+    .status { min-height: 20px; font-weight: 650; font-size: 13px; }
     .json-box {
       width: 100%;
-      min-height: 150px;
+      height: 86px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
+      font-size: 11px;
       border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 10px;
+      border-radius: 10px;
+      padding: 8px;
       background: #fffdf6;
     }
+    .json-card h2, .json-card p { display: none; }
     .legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 8px;
+      gap: 8px;
+      margin-top: 6px;
       color: var(--muted);
-      font-size: 13px;
+      font-size: 12px;
     }
     .dot {
       display: inline-block;
@@ -371,8 +399,11 @@ HTML_PAGE = r"""<!doctype html>
       vertical-align: -1px;
     }
     @media (max-width: 900px) {
-      .layout { grid-template-columns: 1fr; }
+      body { overflow: auto; }
+      .layout { grid-template-columns: 1fr; height: auto; }
+      main { display: block; overflow: visible; }
       aside { border-right: 0; border-bottom: 1px solid var(--line); }
+      .canvas-wrap { height: 68vh; }
     }
   </style>
 </head>
@@ -404,11 +435,15 @@ HTML_PAGE = r"""<!doctype html>
       </section>
     </aside>
     <main>
-      <section class="card">
+      <section class="card workspace-card">
         <div class="toolbar">
           <button id="boxBtn" class="active">Box：拖拽矩形</button>
           <button id="posBtn">正点：伤口内</button>
           <button id="negBtn">负点：非伤口</button>
+          <button id="fitBtn">适配窗口</button>
+          <button id="zoomOutBtn">缩小</button>
+          <button id="zoomInBtn">放大</button>
+          <button id="actualBtn">100%</button>
           <button id="undoBtn" class="warn">撤销点</button>
           <button id="clearBtn" class="danger">清空本图</button>
           <button id="saveBtn" class="primary">保存 Prompt</button>
@@ -420,7 +455,7 @@ HTML_PAGE = r"""<!doctype html>
           <canvas id="canvas"></canvas>
         </div>
       </section>
-      <section class="card">
+      <section class="card json-card">
         <h2>当前 JSON</h2>
         <p class="hint">保存后会写入启动服务时指定的 <code>--prompts-json</code>，可直接用于 <code>run_sam2.sh --prompts-json</code>。</p>
         <textarea id="jsonBox" class="json-box" readonly></textarea>
@@ -448,6 +483,8 @@ HTML_PAGE = r"""<!doctype html>
     let prompt = { bounding_box: null, points: [] };
     let boxStart = null;
     let draftBox = null;
+    let zoomScale = 1;
+    let fitScale = 1;
 
     function setMode(nextMode) {
       mode = nextMode;
@@ -478,6 +515,37 @@ HTML_PAGE = r"""<!doctype html>
         x: Math.round((event.clientX - rect.left) * scaleX),
         y: Math.round((event.clientY - rect.top) * scaleY),
       };
+    }
+
+    function setZoom(scale, { keepCenter = true } = {}) {
+      if (!naturalWidth || !naturalHeight) return;
+      const wrap = canvas.parentElement;
+      const oldWidth = canvas.getBoundingClientRect().width;
+      const oldHeight = canvas.getBoundingClientRect().height;
+      const centerX = wrap.scrollLeft + wrap.clientWidth / 2;
+      const centerY = wrap.scrollTop + wrap.clientHeight / 2;
+      const ratioX = oldWidth ? centerX / oldWidth : 0.5;
+      const ratioY = oldHeight ? centerY / oldHeight : 0.5;
+      zoomScale = Math.max(0.08, Math.min(4, scale));
+      canvas.style.width = `${Math.round(naturalWidth * zoomScale)}px`;
+      canvas.style.height = `${Math.round(naturalHeight * zoomScale)}px`;
+      if (keepCenter) {
+        wrap.scrollLeft = Math.max(0, naturalWidth * zoomScale * ratioX - wrap.clientWidth / 2);
+        wrap.scrollTop = Math.max(0, naturalHeight * zoomScale * ratioY - wrap.clientHeight / 2);
+      }
+      status(`正在标注：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    }
+
+    function fitToWindow() {
+      if (!naturalWidth || !naturalHeight) return;
+      const wrap = canvas.parentElement;
+      const padding = 8;
+      const availableWidth = Math.max(160, wrap.clientWidth - padding);
+      const availableHeight = Math.max(160, wrap.clientHeight - padding);
+      fitScale = Math.min(availableWidth / naturalWidth, availableHeight / naturalHeight, 1);
+      setZoom(fitScale, { keepCenter: false });
+      wrap.scrollLeft = 0;
+      wrap.scrollTop = 0;
     }
 
     function draw() {
@@ -561,6 +629,7 @@ HTML_PAGE = r"""<!doctype html>
         canvas.width = naturalWidth;
         canvas.height = naturalHeight;
         draw();
+        requestAnimationFrame(fitToWindow);
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
       renderRecordList();
@@ -615,6 +684,10 @@ HTML_PAGE = r"""<!doctype html>
       prompt = { bounding_box: null, points: [] };
       draw();
     };
+    document.getElementById("fitBtn").onclick = () => fitToWindow();
+    document.getElementById("actualBtn").onclick = () => setZoom(1);
+    document.getElementById("zoomOutBtn").onclick = () => setZoom(zoomScale / 1.25);
+    document.getElementById("zoomInBtn").onclick = () => setZoom(zoomScale * 1.25);
     document.getElementById("prevBtn").onclick = () => loadRecord(currentIndex - 1);
     document.getElementById("nextBtn").onclick = () => loadRecord(currentIndex + 1);
     document.getElementById("saveBtn").onclick = async () => {
@@ -644,6 +717,20 @@ HTML_PAGE = r"""<!doctype html>
       }
       if (event.key === "ArrowLeft") loadRecord(currentIndex - 1);
       if (event.key === "ArrowRight") loadRecord(currentIndex + 1);
+      if (event.key === "0") setZoom(1);
+      if (event.key === "f") fitToWindow();
+      if (event.key === "=" || event.key === "+") setZoom(zoomScale * 1.25);
+      if (event.key === "-") setZoom(zoomScale / 1.25);
+    });
+
+    canvas.parentElement.addEventListener("wheel", (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      setZoom(event.deltaY < 0 ? zoomScale * 1.12 : zoomScale / 1.12);
+    }, { passive: false });
+
+    window.addEventListener("resize", () => {
+      if (Math.abs(zoomScale - fitScale) < 0.02) requestAnimationFrame(fitToWindow);
     });
 
     async function init() {
