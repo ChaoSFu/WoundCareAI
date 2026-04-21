@@ -154,7 +154,7 @@ http://127.0.0.1:7861/refine
 如果已经有旧的 SAM2 mask，不想重新跑模型，也可以直接从现有 mask 生成 polygon JSON：
 
 ```bash
-python scripts/perception/segmentation/generate_mask_polygons.py \
+scripts/perception/segmentation/generate_mask_polygons.sh \
   --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
   --mask-kind sam2 \
   --summary-json data/processed/segmentation/preannotations/sam2_prompted_polygon_summary.json \

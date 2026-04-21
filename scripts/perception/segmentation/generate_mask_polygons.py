@@ -12,9 +12,19 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.perception.segmentation.manifest import load_manifest
-from src.perception.segmentation.mask_io import load_mask_any
-from src.perception.segmentation.polygons import polygon_payload, save_polygon_json
+try:
+    from src.perception.segmentation.manifest import load_manifest
+    from src.perception.segmentation.mask_io import load_mask_any
+    from src.perception.segmentation.polygons import polygon_payload, save_polygon_json
+except ModuleNotFoundError as exc:
+    missing = exc.name or str(exc)
+    if missing in {"numpy", "PIL", "Pillow"}:
+        raise SystemExit(
+            "Missing image-processing dependency: "
+            f"{missing}. Please run this through scripts/perception/segmentation/generate_mask_polygons.sh "
+            "or activate the base workflow conda environment, for example: conda activate wound-base."
+        ) from exc
+    raise
 
 LOGGER = logging.getLogger(__name__)
 
