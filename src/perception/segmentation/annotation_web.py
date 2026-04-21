@@ -697,6 +697,13 @@ HTML_PAGE = r"""<!doctype html>
       align-items: center;
       margin-bottom: 8px;
     }
+    .toolbar-label {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      margin-right: 2px;
+    }
     .workflow {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -717,6 +724,7 @@ HTML_PAGE = r"""<!doctype html>
       line-height: 1.35;
     }
     .step-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .step-actions + .step-actions { margin-top: 6px; }
     .step-kicker { color: var(--green); font-size: 12px; font-weight: 800; letter-spacing: 0.02em; }
     button:disabled { opacity: 0.48; cursor: wait; }
     button, select, a.action-link {
@@ -855,6 +863,13 @@ HTML_PAGE = r"""<!doctype html>
             <p>在原图上给 SAM2 一个明确、较小的伤口范围约束。</p>
             <div class="step-actions">
               <button id="stepAnnotBtn" class="active">进入标注</button>
+              <button id="boxBtn" class="active">Box：拖拽矩形</button>
+              <button id="posBtn">正点：伤口内</button>
+              <button id="negBtn">负点：非伤口</button>
+            </div>
+            <div class="step-actions">
+              <button id="undoBtn" class="warn">撤销点</button>
+              <button id="clearBtn" class="danger">清空本图</button>
               <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
               <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
             </div>
@@ -880,15 +895,11 @@ HTML_PAGE = r"""<!doctype html>
           </div>
         </div>
         <div class="toolbar">
-          <button id="boxBtn" class="active">Box：拖拽矩形</button>
-          <button id="posBtn">正点：伤口内</button>
-          <button id="negBtn">负点：非伤口</button>
+          <span class="toolbar-label">公共工具</span>
           <button id="fitBtn">适配窗口</button>
           <button id="zoomOutBtn">缩小</button>
           <button id="zoomInBtn">放大</button>
           <button id="actualBtn">100%</button>
-          <button id="undoBtn" class="warn">撤销点</button>
-          <button id="clearBtn" class="danger">清空本图</button>
           <button id="prevBtn">上一张</button>
           <button id="nextBtn">下一张</button>
         </div>
