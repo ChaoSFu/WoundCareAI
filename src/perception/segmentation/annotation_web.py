@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .manifest import SegmentationManifestRecord, load_manifest
+from .polygons import save_polygon_json
 from .prompts import PromptBundle
 
 LOGGER = logging.getLogger(__name__)
@@ -86,10 +87,14 @@ class AnnotationServerState:
                 "sam2_mask_path": record.sam2_mask_path,
                 "refined_mask_path": record.refined_mask_path,
                 "web_refined_mask_path": str(self.web_refined_mask_path(record.image_id)),
+                "web_refined_polygon_path": str(self.web_refined_polygon_path(record.image_id)),
+                "sam2_polygon_path": str(self.polygon_path_for(record.image_id, "sam2", require_exists=False)),
                 "has_medsam2_mask": bool(record.medsam2_mask_path and Path(record.medsam2_mask_path).exists()),
                 "has_sam2_mask": bool(record.sam2_mask_path and Path(record.sam2_mask_path).exists()),
                 "has_refined_mask": bool(record.refined_mask_path and Path(record.refined_mask_path).exists()),
                 "has_web_refined_mask": self.web_refined_mask_path(record.image_id).exists(),
+                "has_web_refined_polygon": self.web_refined_polygon_path(record.image_id).exists(),
+                "has_sam2_polygon": self.polygon_path_for(record.image_id, "sam2", require_exists=False).exists(),
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
             }
             for record in self.records
@@ -128,8 +133,36 @@ class AnnotationServerState:
 
         return self.refined_output_dir / f"{image_id}.png"
 
-    def save_web_refined_mask(self, image_id: str, data_url: str) -> Path:
-        """Save one browser-corrected binary mask from a PNG data URL."""
+    def web_refined_polygon_path(self, image_id: str) -> Path:
+        """Return the web-corrected polygon destination path."""
+
+        return self.refined_output_dir / f"{image_id}.polygon.json"
+
+    def polygon_path_for(self, image_id: str, kind: str, *, require_exists: bool = True) -> Path:
+        """Resolve a polygon JSON path for a known image and mask kind."""
+
+        if kind == "web_refined":
+            path = self.web_refined_polygon_path(image_id)
+        else:
+            try:
+                mask_path = self.mask_path_for(image_id, kind)
+            except FileNotFoundError:
+                path = self.refined_output_dir / f".missing_{image_id}_{kind}.polygon.json"
+                if require_exists:
+                    raise
+                return path
+            path = mask_path.with_suffix(".polygon.json")
+        if require_exists and not path.exists():
+            raise FileNotFoundError(f"No {kind} polygon for {image_id}")
+        return path
+
+    def save_web_refined_mask(
+        self,
+        image_id: str,
+        data_url: str,
+        polygon_payload: dict[str, object] | None = None,
+    ) -> tuple[Path, Path | None]:
+        """Save one browser-corrected binary mask and optional polygon JSON."""
 
         if image_id not in self.record_by_image_id:
             raise KeyError(image_id)
@@ -143,7 +176,11 @@ class AnnotationServerState:
             handle.write(mask_bytes)
             temp_path = Path(handle.name)
         temp_path.replace(destination)
-        return destination
+        polygon_path = None
+        if polygon_payload is not None:
+            polygon_path = self.web_refined_polygon_path(image_id)
+            save_polygon_json(polygon_payload, polygon_path)
+        return destination, polygon_path
 
 
 class PromptAnnotationHandler(BaseHTTPRequestHandler):
@@ -176,6 +213,12 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             image_id = query.get("image_id", [""])[0]
             kind = query.get("kind", ["sam2"])[0]
             self._send_mask(image_id, kind)
+            return
+        if parsed.path == "/polygon":
+            query = parse_qs(parsed.query)
+            image_id = query.get("image_id", [""])[0]
+            kind = query.get("kind", ["sam2"])[0]
+            self._send_polygon(image_id, kind)
             return
         self._send_error(HTTPStatus.NOT_FOUND, "Not found")
 
@@ -222,13 +265,24 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
             image_id = str(payload["image_id"])
             mask_data_url = str(payload["mask_png"])
-            destination = self.server.state.save_web_refined_mask(image_id, mask_data_url)
+            destination, polygon_path = self.server.state.save_web_refined_mask(
+                image_id,
+                mask_data_url,
+                payload.get("polygon"),
+            )
         except Exception as exc:  # pragma: no cover - exercised by manual tool usage.
             LOGGER.exception("Failed to save refined mask")
             self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
             return
 
-        self._send_json({"status": "saved", "image_id": image_id, "refined_mask_path": str(destination)})
+        self._send_json(
+            {
+                "status": "saved",
+                "image_id": image_id,
+                "refined_mask_path": str(destination),
+                "refined_polygon_path": str(polygon_path) if polygon_path else "",
+            }
+        )
 
     def log_message(self, format: str, *args: object) -> None:
         """Route stdlib HTTP logs through project logging."""
@@ -260,6 +314,18 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             return
 
         self._send_bytes(data, content_type=content_type)
+
+    def _send_polygon(self, image_id: str, kind: str) -> None:
+        """Send a polygon JSON by image_id and mask kind."""
+
+        try:
+            polygon_path = self.server.state.polygon_path_for(image_id, kind)
+            data = polygon_path.read_bytes()
+        except Exception:
+            self._send_error(HTTPStatus.NOT_FOUND, f"{kind} polygon not found: {image_id}")
+            return
+
+        self._send_bytes(data, content_type="application/json; charset=utf-8")
 
     def _send_json(self, payload: object, status: HTTPStatus = HTTPStatus.OK) -> None:
         """Send JSON response."""
@@ -1772,6 +1838,32 @@ REFINE_PAGE = r"""<!doctype html>
       });
     }
 
+    function polygonPointsFromPayload(payload) {
+      const polygons = payload?.polygons || [];
+      const polygon = polygons.find((item) => item.is_primary) || polygons[0];
+      const points = polygon?.points || [];
+      return points
+        .filter((point) => Array.isArray(point) && point.length >= 2)
+        .map((point) => ({ x: Number(point[0]), y: Number(point[1]) }))
+        .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
+    }
+
+    async function loadPolygonForKind(record, kind) {
+      try {
+        const response = await fetch(`/polygon?kind=${kind}&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`);
+        if (!response.ok) return 0;
+        const payload = await response.json();
+        const points = polygonPointsFromPayload(payload);
+        if (points.length < 3) return 0;
+        polygonPoints = points;
+        draggingPolygonIndex = null;
+        replaceMaskWithPolygon();
+        return polygonPoints.length;
+      } catch (error) {
+        return 0;
+      }
+    }
+
     async function loadMaskIntoCanvas(record, preferSaved = true) {
       maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
       const candidates = [];
@@ -1792,12 +1884,36 @@ REFINE_PAGE = r"""<!doctype html>
             imageData.data[i + 3] = 255;
           }
           maskCtx.putImageData(imageData, 0, 0);
-          return label;
+          return { label, kind };
         } catch (error) {
           // Try the next available mask source.
         }
       }
-      return "空白 mask";
+      return { label: "空白 mask", kind: "" };
+    }
+
+    function polygonPayloadFromCurrentMask(record) {
+      const points = polygonPoints.map((point) => [Math.round(point.x * 100) / 100, Math.round(point.y * 100) / 100]);
+      const imageData = maskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+      let area = 0;
+      for (let i = 0; i < imageData.data.length; i += 4) {
+        if (imageData.data[i] > 127 || imageData.data[i + 1] > 127 || imageData.data[i + 2] > 127) area += 1;
+      }
+      const xs = points.map((point) => point[0]);
+      const ys = points.map((point) => point[1]);
+      const bbox = points.length
+        ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map((value) => Math.round(value))
+        : [0, 0, 0, 0];
+      return {
+        image_id: record.image_id,
+        source: "web_refined_polygon",
+        model_name: "human_refined",
+        mask_path: record.web_refined_mask_path || "",
+        image_size: { width: naturalWidth, height: naturalHeight },
+        polygons: points.length >= 3
+          ? [{ label: "wound", is_primary: true, points, bbox, area_px: area }]
+          : [],
+      };
     }
 
     async function loadRecord(index) {
@@ -1816,12 +1932,13 @@ REFINE_PAGE = r"""<!doctype html>
       overlayCanvas.height = naturalHeight;
       polygonPoints = [];
       draggingPolygonIndex = null;
-      const sourceLabel = await loadMaskIntoCanvas(record, true);
-      const polygonCount = syncPolygonFromMask();
+      const source = await loadMaskIntoCanvas(record, true);
+      const polygonCount = source.kind ? await loadPolygonForKind(record, source.kind) : syncPolygonFromMask();
+      const finalPolygonCount = polygonCount || syncPolygonFromMask();
       renderRecordList();
       draw();
       requestAnimationFrame(fitToWindow);
-      status(`当前：${record.image_id}，mask 来源：${sourceLabel}，多边形顶点：${polygonCount || 0}`);
+      status(`当前：${record.image_id}，mask 来源：${source.label}，多边形顶点：${finalPolygonCount || 0}`);
     }
 
     async function refreshRecords(keepIndex = true) {
@@ -1841,7 +1958,11 @@ REFINE_PAGE = r"""<!doctype html>
       const response = await fetch("/api/refined-mask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_id: record.image_id, mask_png: maskCanvas.toDataURL("image/png") }),
+        body: JSON.stringify({
+          image_id: record.image_id,
+          mask_png: maskCanvas.toDataURL("image/png"),
+          polygon: polygonPayloadFromCurrentMask(record),
+        }),
       });
       if (!response.ok) {
         const payload = await response.json();
@@ -1849,7 +1970,7 @@ REFINE_PAGE = r"""<!doctype html>
         return;
       }
       const payload = await response.json();
-      status(`已保存人工修正 mask：${payload.refined_mask_path}`);
+      status(`已保存人工修正 mask：${payload.refined_mask_path}；polygon：${payload.refined_polygon_path || "未保存"}`);
       await refreshRecords(true);
     }
 
@@ -1946,9 +2067,9 @@ REFINE_PAGE = r"""<!doctype html>
     document.getElementById("nextBtn").onclick = () => loadRecord(currentIndex + 1);
     document.getElementById("saveBtn").onclick = () => saveMask();
     document.getElementById("resetBtn").onclick = async () => {
-      const sourceLabel = await loadMaskIntoCanvas(currentRecord(), false);
-      syncPolygonFromMask();
-      status(`已重载：${sourceLabel}`);
+      const source = await loadMaskIntoCanvas(currentRecord(), false);
+      const polygonCount = source.kind ? await loadPolygonForKind(currentRecord(), source.kind) : syncPolygonFromMask();
+      status(`已重载：${source.label}，多边形顶点：${polygonCount || 0}`);
     };
     brushSizeEl.oninput = () => { brushLabel.textContent = `${brushSizeEl.value}px`; draw(); };
     opacityEl.oninput = () => { opacityLabel.textContent = `${opacityEl.value}%`; draw(); };

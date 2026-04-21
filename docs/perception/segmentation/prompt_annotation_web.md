@@ -144,10 +144,51 @@ http://127.0.0.1:7861/refine
 
 多边形与 mask 同步规则：
 
-- 页面载入预标注 mask 后，会自动从当前 mask 抽取一个主轮廓多边形。
+- SAM2 / MedSAM2 预标注脚本会在 mask 旁边生成 `{image_id}.polygon.json`，用于保存可编辑的主伤口多边形。
+- 页面载入预标注 mask 后，会优先读取对应的 polygon JSON；如果没有 polygon JSON，才会从当前 mask 自动抽取一个主轮廓多边形。
 - 使用 `添加区域` / `擦除区域` 修改 mask 后，页面会重新从最新 mask 同步多边形。
 - 拖动多边形顶点后，mask 会同步更新为该多边形覆盖的区域。
+- 保存 Web 人工修正结果时，会同时保存 `{image_id}.png` 和 `{image_id}.polygon.json`。
 - 如果多边形被改乱，可以点击 `从 Mask 重建多边形`，重新从当前 mask 抽取轮廓。
+
+如果已经有旧的 SAM2 mask，不想重新跑模型，也可以直接从现有 mask 生成 polygon JSON：
+
+```bash
+python scripts/perception/segmentation/generate_mask_polygons.py \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --mask-kind sam2 \
+  --summary-json data/processed/segmentation/preannotations/sam2_prompted_polygon_summary.json \
+  --overwrite
+```
+
+默认会把 polygon JSON 保存到 mask 同目录，例如：
+
+```text
+data/processed/segmentation/preannotations/sam2_prompted/08-02.polygon.json
+```
+
+polygon JSON 的基本格式如下：
+
+```json
+{
+  "image_id": "08-02",
+  "source": "preannotation_mask",
+  "model_name": "sam2",
+  "mask_path": "data/processed/segmentation/preannotations/sam2/08-02.png",
+  "image_size": {"width": 1308, "height": 1676},
+  "polygons": [
+    {
+      "label": "wound",
+      "is_primary": true,
+      "points": [[459.0, 654.0], [913.0, 654.0], [913.0, 887.0], [459.0, 887.0]],
+      "bbox": [459, 654, 913, 887],
+      "area_px": 12345
+    }
+  ]
+}
+```
+
+这意味着后续也可以直接修改 JSON 中的 `points` 数据，再由 Web 页面或后续脚本把 polygon 反生成 mask。
 
 多边形推荐操作流程：
 

@@ -11,6 +11,7 @@ import numpy as np
 
 from ..manifest import SegmentationManifestRecord
 from ..mask_io import compute_bbox, save_mask
+from ..polygons import polygon_payload, save_polygon_json
 from ..prompts import PromptBundle
 from .base import PreannotationResult, PreannotationRunner
 
@@ -97,6 +98,15 @@ def run_preannotation_batch(
             continue
 
         save_mask(prediction.mask, destination_mask)
+        destination_polygon = runner.output_dir / f"{record.image_id}.polygon.json"
+        polygon_data = polygon_payload(
+            image_id=record.image_id,
+            mask=prediction.mask,
+            mask_path=str(destination_mask),
+            source="preannotation_mask",
+            model_name=runner.wrapper.model_name,
+        )
+        save_polygon_json(polygon_data, destination_polygon)
         with destination_metadata.open("w", encoding="utf-8") as handle:
             json.dump(
                 {
@@ -104,6 +114,10 @@ def run_preannotation_batch(
                     "model_name": runner.wrapper.model_name,
                     "confidence": prediction.confidence,
                     "bbox": compute_bbox(prediction.mask),
+                    "polygon_path": str(destination_polygon),
+                    "polygon_vertex_count": len(polygon_data.get("polygons", [{}])[0].get("points", []))
+                    if polygon_data.get("polygons")
+                    else 0,
                     "prompt": {
                         "bounding_box": prompt.bounding_box,
                         "points": [asdict(point) for point in prompt.points],
