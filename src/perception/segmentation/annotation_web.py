@@ -7,14 +7,16 @@ import base64
 import json
 import logging
 import mimetypes
+import os
+import subprocess
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .manifest import SegmentationManifestRecord, load_manifest
+from .manifest import SegmentationManifestRecord, load_manifest, save_manifest
 from .polygons import save_polygon_json
 from .prompts import PromptBundle
 
@@ -67,9 +69,28 @@ class PromptStore:
 class AnnotationServerState:
     """Shared server state for manifest images and prompt data."""
 
-    def __init__(self, manifest_path: Path, prompts_path: Path, refined_output_dir: Path) -> None:
+    def __init__(
+        self,
+        manifest_path: Path,
+        prompts_path: Path,
+        refined_output_dir: Path,
+        sam2_output_dir: Path,
+        sam2_metadata_dir: Path,
+        sam2_results_json: Path,
+        sam2_conda_env: str,
+        sam2_checkpoint: Path | None,
+        sam2_model_config: Path | None,
+        sam2_device: str,
+    ) -> None:
         self.manifest_path = manifest_path
         self.refined_output_dir = refined_output_dir
+        self.sam2_output_dir = sam2_output_dir
+        self.sam2_metadata_dir = sam2_metadata_dir
+        self.sam2_results_json = sam2_results_json
+        self.sam2_conda_env = sam2_conda_env
+        self.sam2_checkpoint = sam2_checkpoint
+        self.sam2_model_config = sam2_model_config
+        self.sam2_device = sam2_device
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
@@ -182,6 +203,108 @@ class AnnotationServerState:
             save_polygon_json(polygon_payload, polygon_path)
         return destination, polygon_path
 
+    def sam2_runtime_payload(self) -> dict[str, object]:
+        """Return browser-visible SAM2 runner settings."""
+
+        checkpoint_ready = bool(self.sam2_checkpoint and self.sam2_checkpoint.exists())
+        return {
+            "enabled": checkpoint_ready,
+            "conda_env": self.sam2_conda_env,
+            "checkpoint_path": str(self.sam2_checkpoint) if self.sam2_checkpoint else "",
+            "checkpoint_exists": checkpoint_ready,
+            "model_config_path": str(self.sam2_model_config) if self.sam2_model_config else "",
+            "device": self.sam2_device,
+            "output_dir": str(self.sam2_output_dir),
+            "metadata_dir": str(self.sam2_metadata_dir),
+            "results_json": str(self.sam2_results_json),
+        }
+
+    def run_sam2_for_image(self, image_id: str) -> dict[str, object]:
+        """Run SAM2 pre-annotation for one image using the current prompt JSON."""
+
+        record = self.record_by_image_id.get(image_id)
+        if record is None:
+            raise KeyError(image_id)
+        if self.sam2_checkpoint is None or not self.sam2_checkpoint.exists():
+            raise FileNotFoundError(
+                "SAM2 checkpoint is not configured. Start the web server with --sam2-checkpoint "
+                "or set SAM2_CHECKPOINT."
+            )
+
+        root = Path(__file__).resolve().parents[3]
+        runner_script = root / "scripts" / "perception" / "segmentation" / "run_sam2.sh"
+        self.sam2_output_dir.mkdir(parents=True, exist_ok=True)
+        self.sam2_metadata_dir.mkdir(parents=True, exist_ok=True)
+        self.sam2_results_json.parent.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix="wound_sam2_one_") as temp_dir_text:
+            temp_dir = Path(temp_dir_text)
+            input_manifest = temp_dir / "input_manifest.csv"
+            output_manifest = temp_dir / "output_manifest.csv"
+            save_manifest([record], input_manifest)
+            command = [
+                str(runner_script),
+                "--manifest",
+                str(input_manifest),
+                "--output-manifest",
+                str(output_manifest),
+                "--output-dir",
+                str(self.sam2_output_dir),
+                "--metadata-dir",
+                str(self.sam2_metadata_dir),
+                "--results-json",
+                str(self.sam2_results_json),
+                "--prompts-json",
+                str(self.prompt_store.path),
+                "--device",
+                self.sam2_device,
+                "--checkpoint",
+                str(self.sam2_checkpoint),
+                "--overwrite",
+            ]
+            if self.sam2_model_config is not None:
+                command.extend(["--model-config", str(self.sam2_model_config)])
+            env = os.environ.copy()
+            if self.sam2_conda_env:
+                env["SAM2_CONDA_ENV"] = self.sam2_conda_env
+            LOGGER.info("Running SAM2 for %s with command: %s", image_id, " ".join(command))
+            completed = subprocess.run(
+                command,
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    "SAM2 preannotation failed.\n"
+                    f"stdout:\n{completed.stdout[-4000:]}\n"
+                    f"stderr:\n{completed.stderr[-4000:]}"
+                )
+            updated_records = load_manifest(output_manifest)
+
+        if not updated_records:
+            raise RuntimeError("SAM2 did not write an output manifest row.")
+        updated_record = updated_records[0]
+        for index, existing in enumerate(self.records):
+            if existing.image_id == image_id:
+                self.records[index] = replace(existing, sam2_mask_path=updated_record.sam2_mask_path)
+                break
+        self.record_by_image_id = {item.image_id: item for item in self.records}
+        save_manifest(self.records, self.manifest_path)
+        return {
+            "status": "completed",
+            "image_id": image_id,
+            "sam2_mask_path": updated_record.sam2_mask_path,
+            "sam2_polygon_path": str(Path(updated_record.sam2_mask_path).with_suffix(".polygon.json"))
+            if updated_record.sam2_mask_path
+            else "",
+            "stdout_tail": completed.stdout[-2000:],
+            "stderr_tail": completed.stderr[-2000:],
+            "record": self.records_payload()[[item.image_id for item in self.records].index(image_id)],
+        }
+
 
 class PromptAnnotationHandler(BaseHTTPRequestHandler):
     """HTTP request handler for the prompt annotation tool."""
@@ -203,6 +326,9 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/prompts":
             self._send_json(self.server.state.prompt_store.to_json_payload())
+            return
+        if parsed.path == "/api/runtime":
+            self._send_json({"sam2": self.server.state.sam2_runtime_payload()})
             return
         if parsed.path == "/image":
             image_id = parse_qs(parsed.query).get("image_id", [""])[0]
@@ -232,6 +358,9 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/refined-mask":
             self._save_refined_mask()
             return
+        if parsed.path == "/api/run-sam2":
+            self._run_sam2()
+            return
         self._send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def _save_prompt(self) -> None:
@@ -256,6 +385,21 @@ class PromptAnnotationHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"status": "saved", "image_id": image_id})
+
+    def _run_sam2(self) -> None:
+        """Run SAM2 for one image from the browser workflow."""
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            image_id = str(payload["image_id"])
+            result = self.server.state.run_sam2_for_image(image_id)
+        except Exception as exc:  # pragma: no cover - exercised by manual tool usage.
+            LOGGER.exception("Failed to run SAM2")
+            self._send_error(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        self._send_json(result)
 
     def _save_refined_mask(self) -> None:
         """Persist one manually corrected mask from the refinement page."""
@@ -365,14 +509,39 @@ class PromptAnnotationHTTPServer(ThreadingHTTPServer):
         self.state = state
 
 
-def run_server(manifest_path: Path, prompts_path: Path, refined_output_dir: Path, host: str, port: int) -> None:
+def run_server(
+    manifest_path: Path,
+    prompts_path: Path,
+    refined_output_dir: Path,
+    sam2_output_dir: Path,
+    sam2_metadata_dir: Path,
+    sam2_results_json: Path,
+    sam2_conda_env: str,
+    sam2_checkpoint: Path | None,
+    sam2_model_config: Path | None,
+    sam2_device: str,
+    host: str,
+    port: int,
+) -> None:
     """Run the prompt annotation web server."""
 
-    state = AnnotationServerState(manifest_path, prompts_path, refined_output_dir)
+    state = AnnotationServerState(
+        manifest_path,
+        prompts_path,
+        refined_output_dir,
+        sam2_output_dir,
+        sam2_metadata_dir,
+        sam2_results_json,
+        sam2_conda_env,
+        sam2_checkpoint,
+        sam2_model_config,
+        sam2_device,
+    )
     server = PromptAnnotationHTTPServer((host, port), state)
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
     LOGGER.info("Web refined mask output dir: %s", refined_output_dir)
+    LOGGER.info("SAM2 runner config: %s", state.sam2_runtime_payload())
     LOGGER.info("Open http://%s:%s", host, port)
     try:
         server.serve_forever()
@@ -394,6 +563,28 @@ def parse_args() -> argparse.Namespace:
         default=Path("data/processed/segmentation/refined_masks_web"),
         help="Directory for masks corrected in the web refinement page.",
     )
+    parser.add_argument(
+        "--sam2-output-dir",
+        type=Path,
+        default=Path("data/processed/segmentation/preannotations/sam2_prompted"),
+        help="Directory where browser-triggered SAM2 masks are written.",
+    )
+    parser.add_argument(
+        "--sam2-metadata-dir",
+        type=Path,
+        default=Path("data/processed/segmentation/preannotations/sam2_prompted_metadata"),
+        help="Directory where browser-triggered SAM2 metadata is written.",
+    )
+    parser.add_argument(
+        "--sam2-results-json",
+        type=Path,
+        default=Path("data/processed/segmentation/preannotations/sam2_prompted_web_results.json"),
+        help="Results JSON for the latest browser-triggered SAM2 run.",
+    )
+    parser.add_argument("--sam2-conda-env", default=os.environ.get("SAM2_CONDA_ENV", "wound-sam2-official"))
+    parser.add_argument("--sam2-checkpoint", type=Path, default=Path(os.environ["SAM2_CHECKPOINT"]) if os.environ.get("SAM2_CHECKPOINT") else None)
+    parser.add_argument("--sam2-model-config", type=Path, default=Path(os.environ["SAM2_MODEL_CONFIG"]) if os.environ.get("SAM2_MODEL_CONFIG") else None)
+    parser.add_argument("--sam2-device", default=os.environ.get("SAM2_DEVICE", "cuda"))
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
     return parser.parse_args()
@@ -404,7 +595,20 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
-    run_server(args.manifest, args.prompts_json, args.refined_output_dir, args.host, args.port)
+    run_server(
+        args.manifest,
+        args.prompts_json,
+        args.refined_output_dir,
+        args.sam2_output_dir,
+        args.sam2_metadata_dir,
+        args.sam2_results_json,
+        args.sam2_conda_env,
+        args.sam2_checkpoint,
+        args.sam2_model_config,
+        args.sam2_device,
+        args.host,
+        args.port,
+    )
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -446,6 +650,7 @@ HTML_PAGE = r"""<!doctype html>
     }
     h1 { margin: 0 0 3px; font-size: 18px; }
     h2 { margin: 0 0 10px; font-size: 16px; }
+    h3 { margin: 0 0 4px; font-size: 14px; }
     .layout {
       display: grid;
       grid-template-columns: 280px minmax(0, 1fr);
@@ -492,6 +697,28 @@ HTML_PAGE = r"""<!doctype html>
       align-items: center;
       margin-bottom: 8px;
     }
+    .workflow {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .step-card {
+      border: 1px solid rgba(212, 199, 176, 0.9);
+      border-radius: 12px;
+      background: rgba(255, 253, 246, 0.74);
+      padding: 9px;
+      min-width: 0;
+    }
+    .step-card p {
+      margin: 0 0 8px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+    .step-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .step-kicker { color: var(--green); font-size: 12px; font-weight: 800; letter-spacing: 0.02em; }
+    button:disabled { opacity: 0.48; cursor: wait; }
     button, select, a.action-link {
       border: 1px solid var(--line);
       background: #fffdf6;
@@ -595,6 +822,7 @@ HTML_PAGE = r"""<!doctype html>
       body { overflow: auto; }
       .layout { grid-template-columns: 1fr; height: auto; }
       main { display: block; overflow: visible; }
+      .workflow { grid-template-columns: 1fr; }
       aside { border-right: 0; border-bottom: 1px solid var(--line); }
       .canvas-wrap { height: 68vh; }
     }
@@ -602,19 +830,21 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
   <header>
-    <h1>伤口分割 Prompt 标注工具</h1>
-    <div class="hint">目标是给 SAM2 一个明确的伤口位置限制：一个紧框、少量正点、少量负点，而不是人工精细画 mask。</div>
+    <h1>伤口分割标注流水线</h1>
+    <div class="hint">按顺序完成：原图 Prompt 标注 → SAM2 预标注 → 人工精修 mask；效果不理想时可反复回到第 1 步调整。</div>
   </header>
   <div class="layout">
     <aside>
       <section class="card">
-        <h2>操作建议</h2>
+        <h2>三步流程</h2>
         <ol>
           <li>先选 <b>Box</b>，在图上拖出一个尽量贴近完整伤口的矩形。</li>
           <li>再选 <b>正点</b>，点在确定属于伤口的位置，例如红色肉芽、黄色腐肉、黑色坏死或创面内部。</li>
           <li>最后选 <b>负点</b>，点在模型容易扩出去的地方，例如正常皮肤、尺子、手套、背景布、敷料。</li>
           <li>每张图建议：1 个 box + 1 到 3 个正点 + 2 到 5 个负点。</li>
-          <li>伤口分割需要形成一块完整区域；如果有多个独立伤口，建议先给主伤口单独标注。</li>
+          <li>点 <b>运行 SAM2 预标注</b> 后，页面会更新当前图片 mask 并切到结果视图。</li>
+          <li>若效果不理想，继续调整 Box / 正点 / 负点，再重复运行 SAM2。</li>
+          <li>结果基本可用后，进入 <b>人工精修</b> 页面修边界并保存 refined mask。</li>
         </ol>
         <div class="legend">
           <span><span class="dot" style="background: var(--amber);"></span>Box</span>
@@ -625,7 +855,7 @@ HTML_PAGE = r"""<!doctype html>
       <section class="card">
         <h2>展示入口</h2>
         <div class="entry-grid">
-          <a class="action-link primary-entry" href="/refine" target="_blank" rel="noreferrer">预标注 Mask 人工修正</a>
+          <a id="refineCurrentLink" class="action-link primary-entry" href="/refine" target="_blank" rel="noreferrer">预标注 Mask 人工修正</a>
           <button id="entryAnnotBtn">标注展示</button>
           <button id="entryResultBtn">预标注结果</button>
           <button id="entryMergedBtn">合并展示</button>
@@ -641,6 +871,35 @@ HTML_PAGE = r"""<!doctype html>
     </aside>
     <main>
       <section class="card workspace-card">
+        <div class="workflow">
+          <div class="step-card">
+            <div class="step-kicker">Step 1 · 原图定位</div>
+            <h3>Box / 正点 / 负点</h3>
+            <p>在原图上给 SAM2 一个明确、较小的伤口范围约束。</p>
+            <div class="step-actions">
+              <button id="stepAnnotBtn" class="active">进入标注</button>
+              <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Step 2 · 模型预标注</div>
+            <h3>SAM2 当前图推理</h3>
+            <p>用当前 Prompt 触发 SAM2。效果不理想时回到 Step 1 调整后重跑。</p>
+            <div class="step-actions">
+              <button id="runSam2Btn" class="primary">运行 SAM2 预标注</button>
+              <button id="stepResultBtn">查看结果</button>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Step 3 · 人工精修</div>
+            <h3>修正预标注 Mask</h3>
+            <p>对已有 mask 做多边形和画笔修正，保存为 refined mask。</p>
+            <div class="step-actions">
+              <a id="stepRefineLink" class="action-link primary-entry" href="/refine" target="_blank" rel="noreferrer">打开精修页</a>
+              <button id="stepMergedBtn">合并对比</button>
+            </div>
+          </div>
+        </div>
         <div class="toolbar">
           <button id="boxBtn" class="active">Box：拖拽矩形</button>
           <button id="posBtn">正点：伤口内</button>
@@ -655,6 +914,7 @@ HTML_PAGE = r"""<!doctype html>
           <button id="undoBtn" class="warn">撤销点</button>
           <button id="clearBtn" class="danger">清空本图</button>
           <button id="saveBtn" class="primary">保存 Prompt</button>
+          <button id="runSam2ToolbarBtn" class="primary">运行 SAM2</button>
           <button id="prevBtn">上一张</button>
           <button id="nextBtn">下一张</button>
         </div>
@@ -678,6 +938,10 @@ HTML_PAGE = r"""<!doctype html>
     const recordList = document.getElementById("recordList");
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
+    const refineCurrentLink = document.getElementById("refineCurrentLink");
+    const stepRefineLink = document.getElementById("stepRefineLink");
+    const runSam2Btn = document.getElementById("runSam2Btn");
+    const runSam2ToolbarBtn = document.getElementById("runSam2ToolbarBtn");
     const entryNote = document.getElementById("entryNote");
     const buttons = {
       box: document.getElementById("boxBtn"),
@@ -705,6 +969,7 @@ HTML_PAGE = r"""<!doctype html>
     let activeHandle = null;
     let zoomScale = 1;
     let fitScale = 1;
+    let runtime = { sam2: { enabled: false } };
 
     function setMode(nextMode) {
       mode = nextMode;
@@ -726,6 +991,8 @@ HTML_PAGE = r"""<!doctype html>
     function updateDisplayEntrances(record) {
       if (!record) return;
       openImageLink.href = `/image?image_id=${encodeURIComponent(record.image_id)}`;
+      refineCurrentLink.href = `/refine?image_id=${encodeURIComponent(record.image_id)}`;
+      stepRefineLink.href = `/refine?image_id=${encodeURIComponent(record.image_id)}`;
       if (record.has_sam2_mask) {
         openSam2MaskLink.href = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}`;
         openSam2MaskLink.classList.remove("disabled");
@@ -1039,6 +1306,23 @@ HTML_PAGE = r"""<!doctype html>
       ctx.restore();
     }
 
+    function setSam2ButtonsRunning(isRunning) {
+      runSam2Btn.disabled = isRunning || !runtime.sam2?.enabled;
+      runSam2ToolbarBtn.disabled = isRunning || !runtime.sam2?.enabled;
+      runSam2Btn.textContent = isRunning ? "SAM2 运行中..." : "运行 SAM2 预标注";
+      runSam2ToolbarBtn.textContent = isRunning ? "SAM2 运行中..." : "运行 SAM2";
+    }
+
+    function updateSam2ButtonState() {
+      const enabled = Boolean(runtime.sam2?.enabled);
+      runSam2Btn.disabled = !enabled;
+      runSam2ToolbarBtn.disabled = !enabled;
+      if (!enabled) {
+        runSam2Btn.title = "启动服务时需要设置 --sam2-checkpoint 或 SAM2_CHECKPOINT";
+        runSam2ToolbarBtn.title = runSam2Btn.title;
+      }
+    }
+
     function renderRecordList() {
       recordList.innerHTML = "";
       records.forEach((record, index) => {
@@ -1050,6 +1334,21 @@ HTML_PAGE = r"""<!doctype html>
         item.onclick = () => loadRecord(index);
         recordList.appendChild(item);
       });
+    }
+
+    function loadSam2MaskForRecord(record, callback = draw) {
+      sam2Mask = new Image();
+      if (record.has_sam2_mask) {
+        sam2Mask.onload = () => callback();
+        sam2Mask.onerror = () => {
+          sam2Mask = null;
+          callback();
+        };
+        sam2Mask.src = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
+      } else {
+        sam2Mask = null;
+        callback();
+      }
     }
 
     function loadRecord(index) {
@@ -1067,15 +1366,7 @@ HTML_PAGE = r"""<!doctype html>
         requestAnimationFrame(fitToWindow);
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
-      sam2Mask = new Image();
-      if (record.has_sam2_mask) {
-        sam2Mask.onload = () => draw();
-        sam2Mask.onerror = () => {
-          sam2Mask = null;
-          draw();
-        };
-        sam2Mask.src = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
-      }
+      loadSam2MaskForRecord(record);
       updateDisplayEntrances(record);
       renderRecordList();
       status(`正在标注：${record.image_id}`);
@@ -1170,7 +1461,7 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("zoomInBtn").onclick = () => setZoom(zoomScale * 1.25);
     document.getElementById("prevBtn").onclick = () => loadRecord(currentIndex - 1);
     document.getElementById("nextBtn").onclick = () => loadRecord(currentIndex + 1);
-    document.getElementById("saveBtn").onclick = async () => {
+    async function saveCurrentPrompt() {
       const record = currentRecord();
       const response = await fetch("/api/prompts", {
         method: "POST",
@@ -1179,13 +1470,59 @@ HTML_PAGE = r"""<!doctype html>
       });
       if (!response.ok) {
         const payload = await response.json();
-        status(`保存失败：${payload.error || response.statusText}`);
-        return;
+        throw new Error(payload.error || response.statusText);
       }
       record.prompt = clonePrompt(prompt);
       renderRecordList();
-      status(`已保存：${record.image_id}`);
+      return record;
+    }
+
+    async function runSam2ForCurrentImage() {
+      const record = currentRecord();
+      if (!runtime.sam2?.enabled) {
+        status("SAM2 未配置：启动服务时请设置 --sam2-checkpoint 或环境变量 SAM2_CHECKPOINT。");
+        return;
+      }
+      setSam2ButtonsRunning(true);
+      try {
+        await saveCurrentPrompt();
+        status(`正在运行 SAM2：${record.image_id}。这一步会调用 ${runtime.sam2.conda_env || "SAM2"} 环境，请稍候...`);
+        const response = await fetch("/api/run-sam2", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image_id: record.image_id }),
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error || response.statusText);
+        records[currentIndex] = payload.record;
+        updateDisplayEntrances(records[currentIndex]);
+        renderRecordList();
+        loadSam2MaskForRecord(records[currentIndex], () => {
+          setViewMode("result");
+          draw();
+        });
+        status(`SAM2 完成：${record.image_id}，mask 已写入 ${payload.sam2_mask_path}`);
+      } catch (error) {
+        status(`SAM2 运行失败：${error.message}`);
+      } finally {
+        setSam2ButtonsRunning(false);
+      }
+    }
+
+    document.getElementById("saveBtn").onclick = async () => {
+      try {
+        const record = await saveCurrentPrompt();
+        status(`已保存 Prompt：${record.image_id}`);
+      } catch (error) {
+        status(`保存失败：${error.message}`);
+      }
     };
+    document.getElementById("stepSavePromptBtn").onclick = document.getElementById("saveBtn").onclick;
+    runSam2Btn.onclick = () => runSam2ForCurrentImage();
+    runSam2ToolbarBtn.onclick = () => runSam2ForCurrentImage();
+    document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
+    document.getElementById("stepResultBtn").onclick = () => setViewMode("result");
+    document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
 
     window.addEventListener("keydown", (event) => {
       if (event.key === "b") setMode("box");
@@ -1214,12 +1551,18 @@ HTML_PAGE = r"""<!doctype html>
     });
 
     async function init() {
+      const runtimeResponse = await fetch("/api/runtime");
+      runtime = await runtimeResponse.json();
+      updateSam2ButtonState();
       const response = await fetch("/api/records");
       const payload = await response.json();
       records = payload.records || [];
       if (!records.length) {
         status("manifest 中没有图像。");
         return;
+      }
+      if (!runtime.sam2?.enabled) {
+        status("提示：SAM2 触发按钮未启用。启动服务时设置 --sam2-checkpoint 后即可在页面运行预标注。");
       }
       loadRecord(0);
     }
@@ -2214,7 +2557,9 @@ REFINE_PAGE = r"""<!doctype html>
         status("manifest 中没有图像。");
         return;
       }
-      await loadRecord(0);
+      const requestedImageId = new URLSearchParams(window.location.search).get("image_id");
+      const requestedIndex = requestedImageId ? records.findIndex((record) => record.image_id === requestedImageId) : -1;
+      await loadRecord(requestedIndex >= 0 ? requestedIndex : 0);
     }
 
     init();

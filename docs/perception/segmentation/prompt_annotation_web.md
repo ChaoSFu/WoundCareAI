@@ -1,12 +1,20 @@
 # Prompt 标注 Web 工具
 
-该工具用于 Stage 1–2 的轻量级伤口定位标注。它不是精细 mask 标注工具，而是用来生成 SAM2 / MedSAM2 预标注所需的提示信息：
+该工具用于 Stage 1–2 的轻量级伤口定位标注和预标注修正。当前页面已经整合成一条闭环流程：
+
+1. 在原始图片上标记 `Box`、正点、负点。
+2. 在页面中直接触发 SAM2 对当前图片进行预标注。
+3. 对 SAM2 预标注 mask 进行人工精修，并保存为 refined mask。
+
+如果预标注效果不理想，可以反复回到第 1 步调整 prompt，再重新运行第 2 步。
+
+Prompt 信息包括：
 
 - `bounding_box`：限定伤口大致位置。
 - 正点：确认属于伤口的点。
 - 负点：确认不属于伤口的点。
 
-这些提示会保存为 JSON 文件，并可直接传给 `run_sam2.sh --prompts-json`。
+这些提示会保存为 JSON 文件，并可直接传给 `run_sam2.sh --prompts-json`。页面内的 `运行 SAM2 预标注` 按钮也是基于同一份 prompt JSON 调用 SAM2。
 
 ## 适用场景
 
@@ -19,7 +27,7 @@
 
 ## 启动方式
 
-在基础工作流环境中启动：
+如果只做 prompt 标注和查看已有 mask，可以在基础工作流环境中启动：
 
 ```bash
 scripts/perception/segmentation/launch_prompt_annotator.sh \
@@ -29,6 +37,42 @@ scripts/perception/segmentation/launch_prompt_annotator.sh \
   --host 127.0.0.1 \
   --port 7861
 ```
+
+如果希望在 Web 页面中直接点击按钮运行 SAM2，需要同时提供 SAM2 官方环境和 checkpoint：
+
+```bash
+SAM2_CONDA_ENV=wound-sam2-official \
+SAM2_CHECKPOINT=/home/fuchao/code/external/sam2/checkpoints/sam2.1_hiera_tiny.pt \
+scripts/perception/segmentation/launch_prompt_annotator.sh \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --refined-output-dir data/processed/segmentation/refined_masks_web \
+  --sam2-output-dir data/processed/segmentation/preannotations/sam2_prompted \
+  --sam2-metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
+  --sam2-results-json data/processed/segmentation/preannotations/sam2_prompted_web_results.json \
+  --sam2-device cuda \
+  --host 127.0.0.1 \
+  --port 7861
+```
+
+也可以不用环境变量，直接传入：
+
+```bash
+scripts/perception/segmentation/launch_prompt_annotator.sh \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --refined-output-dir data/processed/segmentation/refined_masks_web \
+  --sam2-conda-env wound-sam2-official \
+  --sam2-checkpoint /home/fuchao/code/external/sam2/checkpoints/sam2.1_hiera_tiny.pt \
+  --sam2-output-dir data/processed/segmentation/preannotations/sam2_prompted \
+  --sam2-metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
+  --sam2-results-json data/processed/segmentation/preannotations/sam2_prompted_web_results.json \
+  --sam2-device cuda \
+  --host 127.0.0.1 \
+  --port 7861
+```
+
+建议使用 `manifest_sam2_prompted.csv` 作为交互式工作 manifest。页面触发 SAM2 后会把当前图片的 `sam2_mask_path` 写回该 manifest，方便后续继续查看、合并展示和人工精修。
 
 本机浏览器打开：
 
@@ -50,7 +94,13 @@ http://127.0.0.1:7861
 
 ## 标注操作
 
-页面提供三种标注模式：
+页面顶部按三步组织主要功能：
+
+- `Step 1 · 原图定位`：对原始图片标记 Box / 正点 / 负点，并保存 prompt。
+- `Step 2 · 模型预标注`：点击 `运行 SAM2 预标注`，页面会自动保存当前 prompt，然后调用 SAM2 只处理当前图片。
+- `Step 3 · 人工精修`：点击 `打开精修页`，进入预标注 mask 人工修正页面。
+
+标注模式包括：
 
 - `Box`：拖拽矩形框，限定完整伤口位置。
 - `正点`：点击确定属于伤口的位置。
@@ -61,6 +111,16 @@ http://127.0.0.1:7861
 - `标注展示`：只显示原图、box、正点、负点，适合继续修改 prompt。
 - `预标注结果`：显示 SAM2 mask overlay，同时叠加当前标注信息，适合检查结果是否被 prompt 正确约束。
 - `合并展示`：左侧为标注信息，右侧为 SAM2 预标注结果 + 标注信息，适合截图发给协作者讨论下一步优化。
+
+页面内触发 SAM2 的行为：
+
+- 只运行当前图片，不会重新处理整个 manifest。
+- 运行前会自动保存当前图的 prompt。
+- 输出 mask 会写入 `--sam2-output-dir`。
+- 推理元数据会写入 `--sam2-metadata-dir`。
+- 当前 manifest 会更新该图片的 `sam2_mask_path`。
+- 推理完成后页面自动切换到 `预标注结果` 视图。
+- 如果效果不好，可以继续调整 Box / 正点 / 负点，再次点击 `运行 SAM2 预标注` 覆盖当前图的预标注结果。
 
 主页左侧有 `展示入口` 区域：
 
