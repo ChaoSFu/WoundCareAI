@@ -1455,7 +1455,7 @@ REFINE_PAGE = r"""<!doctype html>
       </section>
       <section>
         <div id="status" class="status"></div>
-        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；画笔修改后会自动同步多边形。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，新点会插入最近边，<b>Enter</b> 多边形覆盖 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；画笔修改后会自动同步多边形。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，新点会插入最近边，双击顶点删除，<b>Enter</b> 多边形覆盖 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
       </section>
     </main>
   </div>
@@ -1761,6 +1761,20 @@ REFINE_PAGE = r"""<!doctype html>
       status(`已把新顶点插入最近边：${insertIndex} / ${polygonPoints.length}，保持单一闭合多边形。`);
     }
 
+    function deletePolygonVertex(index) {
+      if (index === null || index < 0 || index >= polygonPoints.length) return false;
+      if (polygonPoints.length <= 3) {
+        status("多边形至少需要 3 个顶点，不能继续删除。可用擦除区域修正 mask，或从 Mask 重建多边形。");
+        return false;
+      }
+      polygonPoints.splice(index, 1);
+      draggingPolygonIndex = null;
+      replaceMaskWithPolygon();
+      draw();
+      status(`已删除顶点：${index + 1}，剩余 ${polygonPoints.length} 个顶点。`);
+      return true;
+    }
+
     function applyPolygonToMask(operation) {
       if (polygonPoints.length < 3) {
         status("多边形至少需要 3 个点。");
@@ -2037,6 +2051,18 @@ REFINE_PAGE = r"""<!doctype html>
       status(`已保存人工修正 mask：${payload.refined_mask_path}；polygon：${payload.refined_polygon_path || "未保存"}`);
       await refreshRecords(true);
     }
+
+    canvas.addEventListener("dblclick", (event) => {
+      if (mode !== "polygon") return;
+      event.preventDefault();
+      const point = imagePointFromEvent(event);
+      const vertexIndex = nearestPolygonVertex(point);
+      if (vertexIndex === null) {
+        status("双击位置附近没有可删除的多边形顶点。");
+        return;
+      }
+      deletePolygonVertex(vertexIndex);
+    });
 
     canvas.addEventListener("pointerdown", (event) => {
       event.preventDefault();
