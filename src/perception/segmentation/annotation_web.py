@@ -745,17 +745,6 @@ HTML_PAGE = r"""<!doctype html>
       border-color: var(--green);
       color: white;
     }
-    .entry-grid {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
-    .entry-note {
-      margin: 8px 0 0;
-      font-size: 12px;
-      color: var(--muted);
-      line-height: 1.42;
-    }
     .record-list {
       display: grid;
       gap: 6px;
@@ -853,18 +842,6 @@ HTML_PAGE = r"""<!doctype html>
         </div>
       </section>
       <section class="card">
-        <h2>展示入口</h2>
-        <div class="entry-grid">
-          <a id="refineCurrentLink" class="action-link primary-entry" href="/refine" target="_blank" rel="noreferrer">预标注 Mask 人工修正</a>
-          <button id="entryAnnotBtn">标注展示</button>
-          <button id="entryResultBtn">预标注结果</button>
-          <button id="entryMergedBtn">合并展示</button>
-          <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
-          <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
-        </div>
-        <p id="entryNote" class="entry-note">选择图片后可在这里查看标注、预标注结果和合并展示。</p>
-      </section>
-      <section class="card">
         <h2>图像列表</h2>
         <div id="recordList" class="record-list"></div>
       </section>
@@ -879,6 +856,7 @@ HTML_PAGE = r"""<!doctype html>
             <div class="step-actions">
               <button id="stepAnnotBtn" class="active">进入标注</button>
               <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
+              <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
             </div>
           </div>
           <div class="step-card">
@@ -888,6 +866,7 @@ HTML_PAGE = r"""<!doctype html>
             <div class="step-actions">
               <button id="runSam2Btn" class="primary">运行 SAM2 预标注</button>
               <button id="stepResultBtn">查看结果</button>
+              <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
             </div>
           </div>
           <div class="step-card">
@@ -904,17 +883,12 @@ HTML_PAGE = r"""<!doctype html>
           <button id="boxBtn" class="active">Box：拖拽矩形</button>
           <button id="posBtn">正点：伤口内</button>
           <button id="negBtn">负点：非伤口</button>
-          <button id="annotViewBtn" class="active">标注展示</button>
-          <button id="resultViewBtn">预标注结果</button>
-          <button id="mergedViewBtn">合并展示</button>
           <button id="fitBtn">适配窗口</button>
           <button id="zoomOutBtn">缩小</button>
           <button id="zoomInBtn">放大</button>
           <button id="actualBtn">100%</button>
           <button id="undoBtn" class="warn">撤销点</button>
           <button id="clearBtn" class="danger">清空本图</button>
-          <button id="saveBtn" class="primary">保存 Prompt</button>
-          <button id="runSam2ToolbarBtn" class="primary">运行 SAM2</button>
           <button id="prevBtn">上一张</button>
           <button id="nextBtn">下一张</button>
         </div>
@@ -938,20 +912,18 @@ HTML_PAGE = r"""<!doctype html>
     const recordList = document.getElementById("recordList");
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
-    const refineCurrentLink = document.getElementById("refineCurrentLink");
     const stepRefineLink = document.getElementById("stepRefineLink");
+    const stepSavePromptBtn = document.getElementById("stepSavePromptBtn");
     const runSam2Btn = document.getElementById("runSam2Btn");
-    const runSam2ToolbarBtn = document.getElementById("runSam2ToolbarBtn");
-    const entryNote = document.getElementById("entryNote");
     const buttons = {
       box: document.getElementById("boxBtn"),
       pos: document.getElementById("posBtn"),
       neg: document.getElementById("negBtn"),
     };
     const viewButtons = {
-      annotate: document.getElementById("annotViewBtn"),
-      result: document.getElementById("resultViewBtn"),
-      merged: document.getElementById("mergedViewBtn"),
+      annotate: document.getElementById("stepAnnotBtn"),
+      result: document.getElementById("stepResultBtn"),
+      merged: document.getElementById("stepMergedBtn"),
     };
 
     let records = [];
@@ -991,16 +963,15 @@ HTML_PAGE = r"""<!doctype html>
     function updateDisplayEntrances(record) {
       if (!record) return;
       openImageLink.href = `/image?image_id=${encodeURIComponent(record.image_id)}`;
-      refineCurrentLink.href = `/refine?image_id=${encodeURIComponent(record.image_id)}`;
       stepRefineLink.href = `/refine?image_id=${encodeURIComponent(record.image_id)}`;
       if (record.has_sam2_mask) {
         openSam2MaskLink.href = `/mask?kind=sam2&image_id=${encodeURIComponent(record.image_id)}`;
         openSam2MaskLink.classList.remove("disabled");
-        entryNote.textContent = `当前图片：${record.image_id}，可查看原图、SAM2 mask、预标注 overlay 和合并展示。`;
+        openSam2MaskLink.title = `打开 ${record.image_id} 的 SAM2 二值 mask`;
       } else {
         openSam2MaskLink.href = "#";
         openSam2MaskLink.classList.add("disabled");
-        entryNote.textContent = `当前图片：${record.image_id}，当前 manifest 没有 SAM2 mask 路径；请用 manifest_sam2_prompted.csv 启动后查看结果。`;
+        openSam2MaskLink.title = "当前图片还没有 SAM2 mask，请先运行预标注。";
       }
     }
 
@@ -1308,18 +1279,16 @@ HTML_PAGE = r"""<!doctype html>
 
     function setSam2ButtonsRunning(isRunning) {
       runSam2Btn.disabled = isRunning || !runtime.sam2?.enabled;
-      runSam2ToolbarBtn.disabled = isRunning || !runtime.sam2?.enabled;
       runSam2Btn.textContent = isRunning ? "SAM2 运行中..." : "运行 SAM2 预标注";
-      runSam2ToolbarBtn.textContent = isRunning ? "SAM2 运行中..." : "运行 SAM2";
     }
 
     function updateSam2ButtonState() {
       const enabled = Boolean(runtime.sam2?.enabled);
       runSam2Btn.disabled = !enabled;
-      runSam2ToolbarBtn.disabled = !enabled;
       if (!enabled) {
         runSam2Btn.title = "启动服务时需要设置 --sam2-checkpoint 或 SAM2_CHECKPOINT";
-        runSam2ToolbarBtn.title = runSam2Btn.title;
+      } else {
+        runSam2Btn.title = "使用当前 Prompt 对当前图片运行 SAM2 预标注";
       }
     }
 
@@ -1441,12 +1410,6 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("boxBtn").onclick = () => setMode("box");
     document.getElementById("posBtn").onclick = () => setMode("pos");
     document.getElementById("negBtn").onclick = () => setMode("neg");
-    document.getElementById("annotViewBtn").onclick = () => setViewMode("annotate");
-    document.getElementById("resultViewBtn").onclick = () => setViewMode("result");
-    document.getElementById("mergedViewBtn").onclick = () => setViewMode("merged");
-    document.getElementById("entryAnnotBtn").onclick = () => setViewMode("annotate");
-    document.getElementById("entryResultBtn").onclick = () => setViewMode("result");
-    document.getElementById("entryMergedBtn").onclick = () => setViewMode("merged");
     document.getElementById("undoBtn").onclick = () => {
       prompt.points.pop();
       draw();
@@ -1509,7 +1472,7 @@ HTML_PAGE = r"""<!doctype html>
       }
     }
 
-    document.getElementById("saveBtn").onclick = async () => {
+    stepSavePromptBtn.onclick = async () => {
       try {
         const record = await saveCurrentPrompt();
         status(`已保存 Prompt：${record.image_id}`);
@@ -1517,9 +1480,7 @@ HTML_PAGE = r"""<!doctype html>
         status(`保存失败：${error.message}`);
       }
     };
-    document.getElementById("stepSavePromptBtn").onclick = document.getElementById("saveBtn").onclick;
     runSam2Btn.onclick = () => runSam2ForCurrentImage();
-    runSam2ToolbarBtn.onclick = () => runSam2ForCurrentImage();
     document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
     document.getElementById("stepResultBtn").onclick = () => setViewMode("result");
     document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
@@ -1530,7 +1491,7 @@ HTML_PAGE = r"""<!doctype html>
       if (event.key === "n") setMode("neg");
       if (event.key === "s" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
-        document.getElementById("saveBtn").click();
+        stepSavePromptBtn.click();
       }
       if (event.key === "ArrowLeft") loadRecord(currentIndex - 1);
       if (event.key === "ArrowRight") loadRecord(currentIndex + 1);
