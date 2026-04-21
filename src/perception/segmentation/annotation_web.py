@@ -790,15 +790,15 @@ HTML_PAGE = r"""<!doctype html>
     .record.active { outline: 3px solid rgba(0, 161, 82, 0.22); border-color: var(--green); }
     .record small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .record .badge { color: var(--green); font-weight: 800; }
-    .refine-toolbar {
+    .mode-toolbar {
       display: none;
       padding: 6px 8px;
       border: 1px solid rgba(212, 199, 176, 0.72);
       border-radius: 12px;
       background: rgba(255, 253, 246, 0.68);
     }
-    .refine-toolbar.open { display: flex; }
-    .prompt-toolbar {
+    .mode-toolbar.open { display: flex; }
+    .prompt-tool-group {
       padding: 4px;
       border: 1px solid rgba(212, 199, 176, 0.8);
       border-radius: 999px;
@@ -927,17 +927,6 @@ HTML_PAGE = r"""<!doctype html>
             <p>在原图上给 SAM2 一个明确、较小的伤口范围约束。</p>
             <div class="step-actions">
               <button id="stepAnnotBtn" class="active">进入标注</button>
-              <span class="tool-group prompt-toolbar">
-              <button id="boxBtn" class="active">Box：拖拽矩形</button>
-              <button id="posBtn">正点：伤口内</button>
-              <button id="negBtn">负点：非伤口</button>
-              </span>
-            </div>
-            <div class="step-actions">
-              <button id="undoBtn" class="warn">撤销点</button>
-              <button id="clearBtn" class="danger">清空本图</button>
-              <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
-              <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
             </div>
           </div>
           <div class="step-card">
@@ -960,7 +949,19 @@ HTML_PAGE = r"""<!doctype html>
             </div>
           </div>
         </div>
-        <div id="refineToolbar" class="toolbar refine-toolbar" aria-hidden="true">
+        <div id="promptToolbar" class="toolbar mode-toolbar open" aria-hidden="false">
+          <span class="toolbar-label">标注工具</span>
+          <span class="tool-group prompt-tool-group">
+            <button id="boxBtn" class="active">Box：拖拽矩形</button>
+            <button id="posBtn">正点：伤口内</button>
+            <button id="negBtn">负点：非伤口</button>
+          </span>
+          <button id="undoBtn" class="warn">撤销点</button>
+          <button id="clearBtn" class="danger">清空本图</button>
+          <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
+          <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
+        </div>
+        <div id="refineToolbar" class="toolbar mode-toolbar" aria-hidden="true">
           <span class="toolbar-label">精修工具</span>
           <button id="refinePaintBtn" class="active">添加区域</button>
           <button id="refineEraseBtn">擦除区域</button>
@@ -1007,6 +1008,7 @@ HTML_PAGE = r"""<!doctype html>
     const flowDetails = document.getElementById("flowDetails");
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
+    const promptToolbar = document.getElementById("promptToolbar");
     const refineToolbar = document.getElementById("refineToolbar");
     const stepSavePromptBtn = document.getElementById("stepSavePromptBtn");
     const runSam2Btn = document.getElementById("runSam2Btn");
@@ -1072,6 +1074,8 @@ HTML_PAGE = r"""<!doctype html>
       const viewport = captureViewport();
       viewMode = nextViewMode;
       Object.entries(viewButtons).forEach(([key, button]) => button.classList.toggle("active", key === viewMode));
+      promptToolbar.classList.toggle("open", viewMode === "annotate");
+      promptToolbar.setAttribute("aria-hidden", String(viewMode !== "annotate"));
       refineToolbar.classList.toggle("open", viewMode === "refine");
       refineToolbar.setAttribute("aria-hidden", String(viewMode !== "refine"));
       resetCanvasSize();
