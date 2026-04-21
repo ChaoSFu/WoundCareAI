@@ -701,7 +701,7 @@ HTML_PAGE = r"""<!doctype html>
     }
     .workspace-card {
       display: grid;
-      grid-template-rows: auto auto minmax(0, 1fr);
+      grid-template-rows: auto auto auto auto minmax(0, 1fr);
       min-height: 0;
       margin-bottom: 0;
       overflow: hidden;
@@ -716,6 +716,7 @@ HTML_PAGE = r"""<!doctype html>
       gap: 6px;
       align-items: center;
       margin-bottom: 8px;
+      min-height: 0;
     }
     .toolbar-label {
       color: var(--muted);
@@ -789,8 +790,20 @@ HTML_PAGE = r"""<!doctype html>
     .record.active { outline: 3px solid rgba(0, 161, 82, 0.22); border-color: var(--green); }
     .record small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .record .badge { color: var(--green); font-weight: 800; }
-    .refine-toolbar { display: none; }
+    .refine-toolbar {
+      display: none;
+      padding: 6px 8px;
+      border: 1px solid rgba(212, 199, 176, 0.72);
+      border-radius: 12px;
+      background: rgba(255, 253, 246, 0.68);
+    }
     .refine-toolbar.open { display: flex; }
+    .prompt-toolbar {
+      padding: 4px;
+      border: 1px solid rgba(212, 199, 176, 0.8);
+      border-radius: 999px;
+      background: rgba(255, 250, 240, 0.68);
+    }
     .tool-group {
       display: inline-flex;
       align-items: center;
@@ -827,7 +840,15 @@ HTML_PAGE = r"""<!doctype html>
       transform-origin: top left;
     }
     .hint, .status, li { color: var(--muted); line-height: 1.42; }
-    .status { min-height: 20px; font-weight: 650; font-size: 13px; }
+    .status {
+      min-height: 22px;
+      font-weight: 650;
+      font-size: 13px;
+      padding: 0 2px 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .json-box {
       width: 100%;
       height: 86px;
@@ -906,9 +927,11 @@ HTML_PAGE = r"""<!doctype html>
             <p>在原图上给 SAM2 一个明确、较小的伤口范围约束。</p>
             <div class="step-actions">
               <button id="stepAnnotBtn" class="active">进入标注</button>
+              <span class="tool-group prompt-toolbar">
               <button id="boxBtn" class="active">Box：拖拽矩形</button>
               <button id="posBtn">正点：伤口内</button>
               <button id="negBtn">负点：非伤口</button>
+              </span>
             </div>
             <div class="step-actions">
               <button id="undoBtn" class="warn">撤销点</button>
