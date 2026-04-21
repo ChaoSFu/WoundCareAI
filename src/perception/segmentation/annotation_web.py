@@ -1490,6 +1490,12 @@ REFINE_PAGE = r"""<!doctype html>
     let cursorPoint = null;
     let polygonPoints = [];
     let draggingPolygonIndex = null;
+    let loadToken = 0;
+    let overlayReady = false;
+
+    function nextFrame() {
+      return new Promise((resolve) => requestAnimationFrame(resolve));
+    }
 
     function currentRecord() { return records[currentIndex]; }
     function status(message) { statusEl.textContent = message; }
@@ -1748,7 +1754,7 @@ REFINE_PAGE = r"""<!doctype html>
     function drawPolygonEditor() {
       if (!polygonPoints.length) return;
       ctx.save();
-      ctx.lineWidth = Math.max(2, 2 / zoomScale);
+      ctx.lineWidth = 2 / Math.max(zoomScale, 0.01);
       ctx.strokeStyle = "#ffb000";
       ctx.fillStyle = "rgba(255, 176, 0, 0.16)";
       ctx.beginPath();
@@ -1761,10 +1767,11 @@ REFINE_PAGE = r"""<!doctype html>
       if (polygonPoints.length >= 3) ctx.fill();
 
       polygonPoints.forEach((point, index) => {
+        const vertexRadius = 5 / Math.max(zoomScale, 0.01);
         ctx.beginPath();
         ctx.fillStyle = index === draggingPolygonIndex ? "#ffffff" : "#ffb000";
         ctx.strokeStyle = "#1f2937";
-        ctx.arc(point.x, point.y, Math.max(5 / zoomScale, 4), 0, Math.PI * 2);
+        ctx.arc(point.x, point.y, vertexRadius, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       });
@@ -1775,6 +1782,7 @@ REFINE_PAGE = r"""<!doctype html>
       if (!naturalWidth || !naturalHeight) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(image, 0, 0);
+      if (!overlayReady) return;
 
       const alpha = Number(opacityEl.value) / 100;
       const maskData = maskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
@@ -1794,14 +1802,16 @@ REFINE_PAGE = r"""<!doctype html>
 
       if (cursorPoint && mode === "polygon") {
         ctx.save();
+        const cursorRadius = 5 / Math.max(zoomScale, 0.01);
+        const crossSize = 10 / Math.max(zoomScale, 0.01);
         ctx.strokeStyle = "#ffb000";
-        ctx.lineWidth = Math.max(2, 2 / zoomScale);
+        ctx.lineWidth = 2 / Math.max(zoomScale, 0.01);
         ctx.beginPath();
-        ctx.arc(cursorPoint.x, cursorPoint.y, Math.max(5 / zoomScale, 4), 0, Math.PI * 2);
-        ctx.moveTo(cursorPoint.x - Math.max(10 / zoomScale, 7), cursorPoint.y);
-        ctx.lineTo(cursorPoint.x + Math.max(10 / zoomScale, 7), cursorPoint.y);
-        ctx.moveTo(cursorPoint.x, cursorPoint.y - Math.max(10 / zoomScale, 7));
-        ctx.lineTo(cursorPoint.x, cursorPoint.y + Math.max(10 / zoomScale, 7));
+        ctx.arc(cursorPoint.x, cursorPoint.y, cursorRadius, 0, Math.PI * 2);
+        ctx.moveTo(cursorPoint.x - crossSize, cursorPoint.y);
+        ctx.lineTo(cursorPoint.x + crossSize, cursorPoint.y);
+        ctx.moveTo(cursorPoint.x, cursorPoint.y - crossSize);
+        ctx.lineTo(cursorPoint.x, cursorPoint.y + crossSize);
         ctx.stroke();
         ctx.restore();
       } else if (cursorPoint) {
@@ -1918,10 +1928,17 @@ REFINE_PAGE = r"""<!doctype html>
 
     async function loadRecord(index) {
       if (index < 0 || index >= records.length) return;
+      const token = loadToken + 1;
+      loadToken = token;
+      overlayReady = false;
       currentIndex = index;
       const record = currentRecord();
+      cursorPoint = null;
+      polygonPoints = [];
+      draggingPolygonIndex = null;
       status(`正在载入：${record.image_id}`);
       image = await loadImage(`/image?image_id=${encodeURIComponent(record.image_id)}`);
+      if (token !== loadToken) return;
       naturalWidth = image.naturalWidth;
       naturalHeight = image.naturalHeight;
       canvas.width = naturalWidth;
@@ -1930,14 +1947,21 @@ REFINE_PAGE = r"""<!doctype html>
       maskCanvas.height = naturalHeight;
       overlayCanvas.width = naturalWidth;
       overlayCanvas.height = naturalHeight;
-      polygonPoints = [];
-      draggingPolygonIndex = null;
+      maskCtx.clearRect(0, 0, naturalWidth, naturalHeight);
+      overlayCtx.clearRect(0, 0, naturalWidth, naturalHeight);
+      fitToWindow();
+      draw();
+      await nextFrame();
+      if (token !== loadToken) return;
       const source = await loadMaskIntoCanvas(record, true);
+      if (token !== loadToken) return;
       const polygonCount = source.kind ? await loadPolygonForKind(record, source.kind) : syncPolygonFromMask();
+      if (token !== loadToken) return;
       const finalPolygonCount = polygonCount || syncPolygonFromMask();
+      if (token !== loadToken) return;
+      overlayReady = true;
       renderRecordList();
       draw();
-      requestAnimationFrame(fitToWindow);
       status(`当前：${record.image_id}，mask 来源：${source.label}，多边形顶点：${finalPolygonCount || 0}`);
     }
 
@@ -2067,8 +2091,12 @@ REFINE_PAGE = r"""<!doctype html>
     document.getElementById("nextBtn").onclick = () => loadRecord(currentIndex + 1);
     document.getElementById("saveBtn").onclick = () => saveMask();
     document.getElementById("resetBtn").onclick = async () => {
+      overlayReady = false;
+      draw();
       const source = await loadMaskIntoCanvas(currentRecord(), false);
       const polygonCount = source.kind ? await loadPolygonForKind(currentRecord(), source.kind) : syncPolygonFromMask();
+      overlayReady = true;
+      draw();
       status(`已重载：${source.label}，多边形顶点：${polygonCount || 0}`);
     };
     brushSizeEl.oninput = () => { brushLabel.textContent = `${brushSizeEl.value}px`; draw(); };
