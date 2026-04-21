@@ -633,6 +633,8 @@ HTML_PAGE = r"""<!doctype html>
     html, body { height: 100%; }
     body {
       margin: 0;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
       font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", sans-serif;
       background: radial-gradient(circle at top left, #fff7df 0, var(--bg) 40%, #e9f0ec 100%);
       color: var(--ink);
@@ -640,6 +642,10 @@ HTML_PAGE = r"""<!doctype html>
       overflow: hidden;
     }
     header {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px 12px;
+      align-items: start;
       padding: 10px 18px;
       border-bottom: 1px solid var(--line);
       background: rgba(255, 250, 240, 0.88);
@@ -651,10 +657,24 @@ HTML_PAGE = r"""<!doctype html>
     h1 { margin: 0 0 3px; font-size: 18px; }
     h2 { margin: 0 0 10px; font-size: 16px; }
     h3 { margin: 0 0 4px; font-size: 14px; }
+    .header-copy { min-width: 0; }
+    .flow-details {
+      grid-column: 1 / -1;
+      display: none;
+      border-top: 1px solid var(--line);
+      padding-top: 8px;
+    }
+    .flow-details.open { display: block; }
+    .flow-details ol {
+      margin: 0;
+      padding-left: 22px;
+      columns: 2;
+      column-gap: 28px;
+    }
     .layout {
       display: grid;
       grid-template-columns: 280px minmax(0, 1fr);
-      height: calc(100vh - 58px);
+      height: auto;
       min-height: 0;
     }
     aside {
@@ -756,7 +776,7 @@ HTML_PAGE = r"""<!doctype html>
     .record-list {
       display: grid;
       gap: 6px;
-      max-height: 52vh;
+      max-height: calc(100vh - 120px);
       overflow: auto;
     }
     .record {
@@ -820,6 +840,7 @@ HTML_PAGE = r"""<!doctype html>
       .layout { grid-template-columns: 1fr; height: auto; }
       main { display: block; overflow: visible; }
       .workflow { grid-template-columns: 1fr; }
+      .flow-details ol { columns: 1; }
       aside { border-right: 0; border-bottom: 1px solid var(--line); }
       .canvas-wrap { height: 68vh; }
     }
@@ -827,28 +848,30 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
   <header>
-    <h1>伤口分割标注流水线</h1>
-    <div class="hint">按顺序完成：原图 Prompt 标注 → SAM2 预标注 → 人工精修 mask；效果不理想时可反复回到第 1 步调整。</div>
+    <div class="header-copy">
+      <h1>伤口分割标注流水线</h1>
+      <div class="hint">按顺序完成：原图 Prompt 标注 → SAM2 预标注 → 人工精修 mask；效果不理想时可反复回到第 1 步调整。</div>
+    </div>
+    <button id="flowToggleBtn" type="button" aria-expanded="false" aria-controls="flowDetails">展开流程说明</button>
+    <div id="flowDetails" class="flow-details" aria-hidden="true">
+      <ol>
+        <li>Step 1 先选 <b>Box</b>，在图上拖出一个尽量贴近完整伤口的矩形。</li>
+        <li>Step 1 再选 <b>正点</b>，点在确定属于伤口的位置，例如红色肉芽、黄色腐肉、黑色坏死或创面内部。</li>
+        <li>Step 1 最后选 <b>负点</b>，点在模型容易扩出去的地方，例如正常皮肤、尺子、手套、背景布、敷料。</li>
+        <li>每张图建议：1 个 box + 1 到 3 个正点 + 2 到 5 个负点。</li>
+        <li>Step 2 点 <b>运行 SAM2 预标注</b>，页面会更新当前图片 mask 并切到结果视图。</li>
+        <li>若效果不理想，继续调整 Box / 正点 / 负点，再重复运行 SAM2。</li>
+        <li>Step 3 结果基本可用后，进入 <b>人工精修</b> 页面修边界并保存 refined mask。</li>
+      </ol>
+      <div class="legend">
+        <span><span class="dot" style="background: var(--amber);"></span>Box</span>
+        <span><span class="dot" style="background: var(--green);"></span>正点</span>
+        <span><span class="dot" style="background: var(--blue);"></span>负点</span>
+      </div>
+    </div>
   </header>
   <div class="layout">
     <aside>
-      <section class="card">
-        <h2>三步流程</h2>
-        <ol>
-          <li>先选 <b>Box</b>，在图上拖出一个尽量贴近完整伤口的矩形。</li>
-          <li>再选 <b>正点</b>，点在确定属于伤口的位置，例如红色肉芽、黄色腐肉、黑色坏死或创面内部。</li>
-          <li>最后选 <b>负点</b>，点在模型容易扩出去的地方，例如正常皮肤、尺子、手套、背景布、敷料。</li>
-          <li>每张图建议：1 个 box + 1 到 3 个正点 + 2 到 5 个负点。</li>
-          <li>点 <b>运行 SAM2 预标注</b> 后，页面会更新当前图片 mask 并切到结果视图。</li>
-          <li>若效果不理想，继续调整 Box / 正点 / 负点，再重复运行 SAM2。</li>
-          <li>结果基本可用后，进入 <b>人工精修</b> 页面修边界并保存 refined mask。</li>
-        </ol>
-        <div class="legend">
-          <span><span class="dot" style="background: var(--amber);"></span>Box</span>
-          <span><span class="dot" style="background: var(--green);"></span>正点</span>
-          <span><span class="dot" style="background: var(--blue);"></span>负点</span>
-        </div>
-      </section>
       <section class="card">
         <h2>图像列表</h2>
         <div id="recordList" class="record-list"></div>
@@ -921,6 +944,8 @@ HTML_PAGE = r"""<!doctype html>
     const statusEl = document.getElementById("status");
     const jsonBox = document.getElementById("jsonBox");
     const recordList = document.getElementById("recordList");
+    const flowToggleBtn = document.getElementById("flowToggleBtn");
+    const flowDetails = document.getElementById("flowDetails");
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
     const stepRefineLink = document.getElementById("stepRefineLink");
@@ -988,6 +1013,17 @@ HTML_PAGE = r"""<!doctype html>
 
     function status(message) {
       statusEl.textContent = message;
+    }
+
+    function setFlowDetailsOpen(isOpen) {
+      flowDetails.classList.toggle("open", isOpen);
+      flowDetails.setAttribute("aria-hidden", String(!isOpen));
+      flowToggleBtn.setAttribute("aria-expanded", String(isOpen));
+      flowToggleBtn.textContent = isOpen ? "收起流程说明" : "展开流程说明";
+      requestAnimationFrame(() => {
+        applyCanvasDisplaySize();
+        draw();
+      });
     }
 
     function currentRecord() {
@@ -1495,6 +1531,7 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
     document.getElementById("stepResultBtn").onclick = () => setViewMode("result");
     document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
+    flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
 
     window.addEventListener("keydown", (event) => {
       if (event.key === "b") setMode("box");
