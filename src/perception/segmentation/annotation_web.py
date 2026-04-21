@@ -1516,7 +1516,12 @@ REFINE_PAGE = r"""<!doctype html>
         for (let gx = 0; gx < gridWidth; gx += 1) {
           const x = Math.min(naturalWidth - 1, Math.floor((gx + 0.5) * step));
           const offset = (y * naturalWidth + x) * 4;
-          foreground[gy * gridWidth + gx] = imageData.data[offset] > 127 ? 1 : 0;
+          foreground[gy * gridWidth + gx] =
+            imageData.data[offset] > 127 ||
+            imageData.data[offset + 1] > 127 ||
+            imageData.data[offset + 2] > 127
+              ? 1
+              : 0;
         }
       }
 
@@ -1554,7 +1559,7 @@ REFINE_PAGE = r"""<!doctype html>
         polygonPoints = [];
         draggingPolygonIndex = null;
         draw();
-        return;
+        return 0;
       }
 
       let cx = 0;
@@ -1592,7 +1597,22 @@ REFINE_PAGE = r"""<!doctype html>
       }
 
       const minSpacing = Math.max(step * 2, Math.max(naturalWidth, naturalHeight) / 160);
-      const points = bins
+      let minX = naturalWidth - 1;
+      let minY = naturalHeight - 1;
+      let maxX = 0;
+      let maxY = 0;
+      for (const index of bestComponent) {
+        const gx = index % gridWidth;
+        const gy = Math.floor(index / gridWidth);
+        const px = Math.min(naturalWidth - 1, (gx + 0.5) * step);
+        const py = Math.min(naturalHeight - 1, (gy + 0.5) * step);
+        minX = Math.min(minX, px);
+        minY = Math.min(minY, py);
+        maxX = Math.max(maxX, px);
+        maxY = Math.max(maxY, py);
+      }
+
+      let points = bins
         .filter(Boolean)
         .sort((a, b) => a.angle - b.angle)
         .map((point) => ({ x: point.x, y: point.y }))
@@ -1601,9 +1621,21 @@ REFINE_PAGE = r"""<!doctype html>
           const previous = all[index - 1];
           return Math.hypot(point.x - previous.x, point.y - previous.y) >= minSpacing;
         });
+      if (points.length < 3 && maxX > minX && maxY > minY) {
+        points = [
+          { x: minX, y: minY },
+          { x: maxX, y: minY },
+          { x: maxX, y: maxY },
+          { x: minX, y: maxY },
+        ];
+      }
       polygonPoints = points.length >= 3 ? points : [];
       draggingPolygonIndex = null;
       draw();
+      if (polygonPoints.length) {
+        status(`已从当前 mask 同步多边形：${polygonPoints.length} 个顶点。`);
+      }
+      return polygonPoints.length;
     }
 
     function nearestPolygonVertex(point) {
@@ -1785,11 +1817,11 @@ REFINE_PAGE = r"""<!doctype html>
       polygonPoints = [];
       draggingPolygonIndex = null;
       const sourceLabel = await loadMaskIntoCanvas(record, true);
-      syncPolygonFromMask();
+      const polygonCount = syncPolygonFromMask();
       renderRecordList();
       draw();
       requestAnimationFrame(fitToWindow);
-      status(`当前：${record.image_id}，mask 来源：${sourceLabel}`);
+      status(`当前：${record.image_id}，mask 来源：${sourceLabel}，多边形顶点：${polygonCount || 0}`);
     }
 
     async function refreshRecords(keepIndex = true) {
