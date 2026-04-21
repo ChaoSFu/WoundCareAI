@@ -1455,7 +1455,7 @@ REFINE_PAGE = r"""<!doctype html>
       </section>
       <section>
         <div id="status" class="status"></div>
-        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；画笔修改后会自动同步多边形。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，<b>Enter</b> 多边形覆盖 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
+        <p class="footer-note">修正区域大小按屏幕像素计算，不会随图片放大而变粗；画笔修改后会自动同步多边形。快捷键：<b>a</b> 添加，<b>e</b> 擦除，<b>g</b> 多边形，新点会插入最近边，<b>Enter</b> 多边形覆盖 Mask，<b>Backspace</b> 撤销顶点，<b>f</b> 适配窗口，<b>+</b>/<b>-</b> 缩放，<b>Ctrl/Cmd+S</b> 保存，方向键切换图片。</p>
       </section>
     </main>
   </div>
@@ -1719,6 +1719,46 @@ REFINE_PAGE = r"""<!doctype html>
         }
       }
       return null;
+    }
+
+    function distanceToSegment(point, start, end) {
+      const vx = end.x - start.x;
+      const vy = end.y - start.y;
+      const wx = point.x - start.x;
+      const wy = point.y - start.y;
+      const lengthSquared = vx * vx + vy * vy;
+      if (lengthSquared === 0) return Math.hypot(point.x - start.x, point.y - start.y);
+      const t = Math.max(0, Math.min(1, (wx * vx + wy * vy) / lengthSquared));
+      const projectionX = start.x + t * vx;
+      const projectionY = start.y + t * vy;
+      return Math.hypot(point.x - projectionX, point.y - projectionY);
+    }
+
+    function nearestPolygonEdge(point) {
+      if (polygonPoints.length < 2) return null;
+      let best = { index: 0, distance: Infinity };
+      for (let i = 0; i < polygonPoints.length; i += 1) {
+        const start = polygonPoints[i];
+        const end = polygonPoints[(i + 1) % polygonPoints.length];
+        const distance = distanceToSegment(point, start, end);
+        if (distance < best.distance) best = { index: i, distance };
+      }
+      return best;
+    }
+
+    function insertPolygonPoint(point) {
+      if (polygonPoints.length < 3) {
+        polygonPoints.push(point);
+        draggingPolygonIndex = polygonPoints.length - 1;
+        if (polygonPoints.length >= 3) replaceMaskWithPolygon();
+        return;
+      }
+      const edge = nearestPolygonEdge(point);
+      const insertIndex = edge ? edge.index + 1 : polygonPoints.length;
+      polygonPoints.splice(insertIndex, 0, point);
+      draggingPolygonIndex = insertIndex;
+      replaceMaskWithPolygon();
+      status(`已把新顶点插入最近边：${insertIndex} / ${polygonPoints.length}，保持单一闭合多边形。`);
     }
 
     function applyPolygonToMask(operation) {
@@ -2008,9 +2048,9 @@ REFINE_PAGE = r"""<!doctype html>
         if (vertexIndex !== null) {
           draggingPolygonIndex = vertexIndex;
           polygonPoints[vertexIndex] = point;
+          if (polygonPoints.length >= 3) replaceMaskWithPolygon();
         } else {
-          polygonPoints.push(point);
-          draggingPolygonIndex = polygonPoints.length - 1;
+          insertPolygonPoint(point);
         }
         draw();
         return;
