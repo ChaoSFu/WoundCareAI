@@ -1081,7 +1081,7 @@ HTML_PAGE = r"""<!doctype html>
       resetCanvasSize();
       applyCanvasDisplaySize();
       draw();
-      if (viewMode === "refine") ensureRefineMaskLoaded(true);
+      if (viewMode === "refine") ensureRefineMaskLoaded(false);
       requestAnimationFrame(() => restoreViewport(viewport));
     }
 
@@ -1583,7 +1583,7 @@ HTML_PAGE = r"""<!doctype html>
       return { kind: "", label: "空白 mask" };
     }
 
-    async function ensureRefineMaskLoaded(preferSaved = true) {
+    async function ensureRefineMaskLoaded(preferSaved = false) {
       if (!naturalWidth || !naturalHeight) return;
       const token = refineLoadToken + 1;
       refineLoadToken = token;
@@ -1951,7 +1951,7 @@ HTML_PAGE = r"""<!doctype html>
         refineMaskReady = false;
         resetCanvasSize();
         draw();
-        if (viewMode === "refine") ensureRefineMaskLoaded(true);
+        if (viewMode === "refine") ensureRefineMaskLoaded(false);
         requestAnimationFrame(fitToWindow);
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
