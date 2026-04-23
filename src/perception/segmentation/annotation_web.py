@@ -945,6 +945,8 @@ HTML_PAGE = r"""<!doctype html>
             <p>对已有 mask 做多边形和画笔修正，保存为 refined mask。</p>
             <div class="step-actions">
               <button id="stepRefineBtn" class="primary">进入精修</button>
+              <button id="stepRefinedResultBtn">查看修正结果</button>
+              <button id="stepRefinedCompareBtn">SAM2 对比</button>
               <button id="stepMergedBtn">合并对比</button>
             </div>
           </div>
@@ -1030,6 +1032,8 @@ HTML_PAGE = r"""<!doctype html>
       annotate: document.getElementById("stepAnnotBtn"),
       result: document.getElementById("stepResultBtn"),
       refine: document.getElementById("stepRefineBtn"),
+      refined_result: document.getElementById("stepRefinedResultBtn"),
+      refined_compare: document.getElementById("stepRefinedCompareBtn"),
       merged: document.getElementById("stepMergedBtn"),
     };
 
@@ -1039,6 +1043,7 @@ HTML_PAGE = r"""<!doctype html>
     let viewMode = "annotate";
     let image = new Image();
     let sam2Mask = null;
+    let refinedMask = null;
     let naturalWidth = 0;
     let naturalHeight = 0;
     let prompt = { bounding_box: null, points: [] };
@@ -1141,7 +1146,7 @@ HTML_PAGE = r"""<!doctype html>
 
     function canvasPoint(event) {
       const rect = canvas.getBoundingClientRect();
-      const activeWidth = viewMode === "merged" ? naturalWidth * 2 : naturalWidth;
+      const activeWidth = viewMode === "merged" || viewMode === "refined_compare" ? naturalWidth * 2 : naturalWidth;
       const scaleX = activeWidth / rect.width;
       const scaleY = naturalHeight / rect.height;
       return {
@@ -1265,13 +1270,15 @@ HTML_PAGE = r"""<!doctype html>
     function viewLabel() {
       if (viewMode === "result") return "预标注结果";
       if (viewMode === "refine") return "人工精修";
+      if (viewMode === "refined_result") return "修正结果";
+      if (viewMode === "refined_compare") return "SAM2 对比";
       if (viewMode === "merged") return "合并展示";
       return "正在标注";
     }
 
     function resetCanvasSize() {
       if (!naturalWidth || !naturalHeight) return;
-      canvas.width = viewMode === "merged" ? naturalWidth * 2 : naturalWidth;
+      canvas.width = viewMode === "merged" || viewMode === "refined_compare" ? naturalWidth * 2 : naturalWidth;
       canvas.height = naturalHeight;
     }
 
@@ -1285,6 +1292,13 @@ HTML_PAGE = r"""<!doctype html>
         drawPanelTitle("SAM2 预标注 + 标注", naturalWidth);
       } else if (viewMode === "refine") {
         drawRefineScene(0);
+      } else if (viewMode === "refined_result") {
+        drawRefinedResultScene(0);
+      } else if (viewMode === "refined_compare") {
+        drawResultScene(0, { showPrompt: false });
+        drawRefinedResultScene(naturalWidth);
+        drawPanelTitle("SAM2 预标注", 0);
+        drawPanelTitle("人工修正 refined mask", naturalWidth);
       } else if (viewMode === "result") {
         drawResultScene(0);
       } else {
@@ -1300,21 +1314,32 @@ HTML_PAGE = r"""<!doctype html>
       prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
     }
 
-    function drawResultScene(offsetX) {
+    function drawResultScene(offsetX, { showPrompt = true } = {}) {
       ctx.drawImage(image, offsetX, 0);
       if (sam2Mask?.complete && sam2Mask.naturalWidth > 0) {
         drawMaskOverlay(sam2Mask, offsetX, "#00b8d4", 0.36);
       } else {
-        drawNoMaskNotice(offsetX);
+        drawNoMaskNotice(offsetX, "当前 manifest 未找到 SAM2 mask");
       }
-      drawBox(prompt.bounding_box, "#f59f00", "Box", offsetX);
-      prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
+      if (showPrompt) {
+        drawBox(prompt.bounding_box, "#f59f00", "Box", offsetX);
+        prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
+      }
+    }
+
+    function drawRefinedResultScene(offsetX) {
+      ctx.drawImage(image, offsetX, 0);
+      if (refinedMask?.complete && refinedMask.naturalWidth > 0) {
+        drawMaskOverlay(refinedMask, offsetX, "#00b8d4", 0.42);
+      } else {
+        drawNoMaskNotice(offsetX, "当前图片还没有人工修正 mask");
+      }
     }
 
     function drawRefineScene(offsetX) {
       ctx.drawImage(image, offsetX, 0);
       if (!refineMaskReady) {
-        drawNoMaskNotice(offsetX);
+        drawNoMaskNotice(offsetX, "当前 mask 尚未加载");
         return;
       }
       drawRefineMaskOverlay(offsetX);
@@ -1371,13 +1396,13 @@ HTML_PAGE = r"""<!doctype html>
       ];
     }
 
-    function drawNoMaskNotice(offsetX) {
+    function drawNoMaskNotice(offsetX, message = "当前 manifest 未找到 SAM2 mask") {
       ctx.save();
       ctx.fillStyle = "rgba(31, 41, 55, 0.72)";
-      ctx.fillRect(offsetX + 18, 18, 260, 42);
+      ctx.fillRect(offsetX + 18, 18, Math.max(260, ctx.measureText(message).width + 38), 42);
       ctx.fillStyle = "#fff";
       ctx.font = "20px sans-serif";
-      ctx.fillText("当前 manifest 未找到 SAM2 mask", offsetX + 30, 46);
+      ctx.fillText(message, offsetX + 30, 46);
       ctx.restore();
     }
 
@@ -1499,6 +1524,56 @@ HTML_PAGE = r"""<!doctype html>
         sam2Mask = null;
         callback();
       }
+    }
+
+    function loadRefinedMaskForRecord(record, callback = draw) {
+      refinedMask = new Image();
+      if (record.has_web_refined_mask) {
+        refinedMask.onload = () => callback();
+        refinedMask.onerror = () => {
+          refinedMask = null;
+          callback();
+        };
+        refinedMask.src = `/mask?kind=web_refined&image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
+      } else {
+        refinedMask = null;
+        callback();
+      }
+    }
+
+    function viewRefinedResult() {
+      const record = currentRecord();
+      setViewMode("refined_result", { force: true });
+      status(`正在加载人工修正结果：${record.image_id}`);
+      loadRefinedMaskForRecord(record, () => {
+        draw();
+        if (record.has_web_refined_mask && refinedMask?.complete && refinedMask.naturalWidth > 0) {
+          status(`修正结果：${record.image_id} · 缩放 ${Math.round(zoomScale * 100)}%`);
+        } else {
+          status(`当前图片还没有保存的人工修正 mask：${record.image_id}`);
+        }
+      });
+    }
+
+    function viewSam2RefinedCompare() {
+      const record = currentRecord();
+      setViewMode("refined_compare", { force: true });
+      status(`正在加载 SAM2 / refined 对比：${record.image_id}`);
+      let pending = 2;
+      const done = () => {
+        pending -= 1;
+        if (pending > 0) return;
+        draw();
+        if (!record.has_web_refined_mask) {
+          status(`当前图片还没有保存的人工修正 mask，无法完整对比：${record.image_id}`);
+        } else if (!record.has_sam2_mask) {
+          status(`当前图片还没有 SAM2 mask，无法完整对比：${record.image_id}`);
+        } else {
+          status(`SAM2 对比：${record.image_id} · 左 SAM2，右 refined`);
+        }
+      };
+      loadSam2MaskForRecord(record, done);
+      loadRefinedMaskForRecord(record, done);
     }
 
     function loadImageResource(src) {
@@ -1935,7 +2010,10 @@ HTML_PAGE = r"""<!doctype html>
       record.web_refined_mask_path = payload.refined_mask_path;
       record.web_refined_polygon_path = payload.refined_polygon_path || record.web_refined_polygon_path;
       renderRecordList();
-      status(`已保存人工修正 mask：${payload.refined_mask_path}`);
+      loadRefinedMaskForRecord(record, () => {
+        draw();
+        status(`已保存人工修正 mask：${payload.refined_mask_path}。可点击“查看修正结果”或“SAM2 对比”。`);
+      });
     }
 
     function loadRecord(index) {
@@ -1957,6 +2035,7 @@ HTML_PAGE = r"""<!doctype html>
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
       loadSam2MaskForRecord(record);
+      loadRefinedMaskForRecord(record);
       updateDisplayEntrances(record);
       renderRecordList();
       status(`正在标注：${record.image_id}`);
@@ -2215,6 +2294,8 @@ HTML_PAGE = r"""<!doctype html>
     document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
     document.getElementById("stepResultBtn").onclick = () => viewSam2Result();
     document.getElementById("stepRefineBtn").onclick = () => setViewMode("refine");
+    document.getElementById("stepRefinedResultBtn").onclick = () => viewRefinedResult();
+    document.getElementById("stepRefinedCompareBtn").onclick = () => viewSam2RefinedCompare();
     document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
 
