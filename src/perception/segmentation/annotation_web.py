@@ -1548,7 +1548,8 @@ HTML_PAGE = r"""<!doctype html>
         if (points.length < 3) return 0;
         refinePolygonPoints = points;
         refineDraggingPolygonIndex = null;
-        replaceRefineMaskWithPolygon();
+        // Loading a polygon should not rewrite the SAM2 mask. The polygon is
+        // only an editable contour overlay until the user drags it or applies it.
         return refinePolygonPoints.length;
       } catch (error) {
         return 0;
@@ -2978,7 +2979,8 @@ REFINE_PAGE = r"""<!doctype html>
         if (points.length < 3) return 0;
         polygonPoints = points;
         draggingPolygonIndex = null;
-        replaceMaskWithPolygon();
+        // Keep the original preannotation mask intact on load. Polygon controls
+        // should only modify the mask after an explicit edit/apply action.
         return polygonPoints.length;
       } catch (error) {
         return 0;

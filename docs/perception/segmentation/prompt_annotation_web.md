@@ -217,9 +217,10 @@ Step 3 精修快捷键：
 多边形与 mask 同步规则：
 
 - SAM2 / MedSAM2 预标注脚本会在 mask 旁边生成 `{image_id}.polygon.json`，用于保存可编辑的主伤口多边形。
-- 页面载入预标注 mask 后，会优先读取对应的 polygon JSON；如果没有 polygon JSON，才会从当前 mask 自动抽取一个主轮廓多边形。
+- 页面载入预标注 mask 后，会优先读取对应的 polygon JSON；读取 polygon 只作为可编辑轮廓显示，不会改写原始 SAM2 mask。
+- 如果没有 polygon JSON，页面才会从当前 mask 自动抽取一个主轮廓多边形；这个过程也不会改变 mask 本身。
 - 使用 `添加区域` / `擦除区域` 修改 mask 后，页面会重新从最新 mask 同步多边形。
-- 拖动多边形顶点后，mask 会同步更新为该多边形覆盖的区域。
+- 拖动多边形顶点或点击 `多边形覆盖 Mask` 后，mask 才会同步更新为该多边形覆盖的区域。
 - 保存 Web 人工修正结果时，会同时保存 `{image_id}.png` 和 `{image_id}.polygon.json`。
 - 如果多边形被改乱，可以点击 `从 Mask 重建多边形`，重新从当前 mask 抽取轮廓。
 
