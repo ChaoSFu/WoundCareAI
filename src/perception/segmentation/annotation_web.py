@@ -1069,8 +1069,8 @@ HTML_PAGE = r"""<!doctype html>
       status(`当前模式：${mode === "box" ? "拖拽 box" : mode === "pos" ? "点击正点" : "点击负点"}`);
     }
 
-    function setViewMode(nextViewMode) {
-      if (viewMode === nextViewMode) return;
+    function setViewMode(nextViewMode, { force = false } = {}) {
+      if (viewMode === nextViewMode && !force) return;
       const viewport = captureViewport();
       viewMode = nextViewMode;
       Object.entries(viewButtons).forEach(([key, button]) => button.classList.toggle("active", key === viewMode));
@@ -1083,6 +1083,20 @@ HTML_PAGE = r"""<!doctype html>
       draw();
       if (viewMode === "refine") ensureRefineMaskLoaded(true);
       requestAnimationFrame(() => restoreViewport(viewport));
+    }
+
+    function viewSam2Result() {
+      const record = currentRecord();
+      setViewMode("result", { force: true });
+      status(`正在加载 SAM2 预标注结果：${record.image_id}`);
+      loadSam2MaskForRecord(record, () => {
+        draw();
+        if (record.has_sam2_mask && sam2Mask?.complete && sam2Mask.naturalWidth > 0) {
+          status(`预标注结果：${record.image_id} · 缩放 ${Math.round(zoomScale * 100)}%`);
+        } else {
+          status(`当前图片没有可显示的 SAM2 mask：${record.image_id}。请先运行 SAM2 预标注。`);
+        }
+      });
     }
 
     function updateDisplayEntrances(record) {
@@ -2198,7 +2212,7 @@ HTML_PAGE = r"""<!doctype html>
     };
     runSam2Btn.onclick = () => runSam2ForCurrentImage();
     document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
-    document.getElementById("stepResultBtn").onclick = () => setViewMode("result");
+    document.getElementById("stepResultBtn").onclick = () => viewSam2Result();
     document.getElementById("stepRefineBtn").onclick = () => setViewMode("refine");
     document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
