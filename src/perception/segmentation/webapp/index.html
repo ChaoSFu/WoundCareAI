@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wound Prompt Annotator</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+  <header>
+    <div class="header-copy">
+      <h1>伤口分割标注流水线</h1>
+      <div class="hint">按顺序完成：原图 Prompt 标注 → SAM2 预标注 → 人工精修 mask；效果不理想时可反复回到第 1 步调整。</div>
+    </div>
+    <button id="flowToggleBtn" type="button" aria-expanded="false" aria-controls="flowDetails">展开流程说明</button>
+    <div id="flowDetails" class="flow-details" aria-hidden="true">
+      <ol>
+        <li>Step 1 先选 <b>Box</b>，在图上拖出一个尽量贴近完整伤口的矩形。</li>
+        <li>Step 1 再选 <b>正点</b>，点在确定属于伤口的位置，例如红色肉芽、黄色腐肉、黑色坏死或创面内部。</li>
+        <li>Step 1 最后选 <b>负点</b>，点在模型容易扩出去的地方，例如正常皮肤、尺子、手套、背景布、敷料。</li>
+        <li>每张图建议：1 个 box + 1 到 3 个正点 + 2 到 5 个负点。</li>
+        <li>Step 2 点 <b>运行 SAM2 预标注</b>，页面会更新当前图片 mask 并切到结果视图。</li>
+        <li>若效果不理想，继续调整 Box / 正点 / 负点，再重复运行 SAM2。</li>
+        <li>Step 3 结果基本可用后，进入 <b>人工精修</b> 页面修边界并保存 refined mask。</li>
+      </ol>
+      <div class="legend">
+        <span><span class="dot" style="background: var(--amber);"></span>Box</span>
+        <span><span class="dot" style="background: var(--green);"></span>正点</span>
+        <span><span class="dot" style="background: var(--blue);"></span>负点</span>
+      </div>
+    </div>
+  </header>
+  <div class="layout">
+    <aside>
+      <section class="card">
+        <h2>图像列表</h2>
+        <div id="recordList" class="record-list"></div>
+      </section>
+    </aside>
+    <main>
+      <section class="card workspace-card">
+        <div class="workflow">
+          <div class="step-card">
+            <div class="step-kicker">Step 1 · 原图定位</div>
+            <h3>Box / 正点 / 负点</h3>
+            <p>在原图上给 SAM2 一个明确、较小的伤口范围约束。</p>
+            <div class="step-actions">
+              <button id="stepAnnotBtn" class="active">进入标注</button>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Step 2 · 模型预标注</div>
+            <h3>SAM2 当前图推理</h3>
+            <p>用当前 Prompt 触发 SAM2。效果不理想时回到 Step 1 调整后重跑。</p>
+            <div class="step-actions">
+              <button id="runSam2Btn" class="primary">运行 SAM2 预标注</button>
+              <button id="stepResultBtn">查看结果</button>
+              <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Step 3 · 人工精修</div>
+            <h3>修正预标注 Mask</h3>
+            <p>对已有 mask 做多边形和画笔修正，保存为 refined mask。</p>
+            <div class="step-actions">
+              <button id="stepRefineBtn" class="primary">进入精修</button>
+              <button id="stepRefinedResultBtn">查看修正结果</button>
+              <button id="stepRefinedCompareBtn">SAM2 对比</button>
+              <button id="stepMergedBtn">合并对比</button>
+            </div>
+          </div>
+        </div>
+        <div id="promptToolbar" class="toolbar mode-toolbar open" aria-hidden="false">
+          <span class="toolbar-label">标注工具</span>
+          <span class="tool-group prompt-tool-group">
+            <button id="boxBtn" class="active">Box：拖拽矩形</button>
+            <button id="posBtn">正点：伤口内</button>
+            <button id="negBtn">负点：非伤口</button>
+          </span>
+          <button id="undoBtn" class="warn">撤销点</button>
+          <button id="clearBtn" class="danger">清空本图</button>
+          <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
+          <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
+        </div>
+        <div id="refineToolbar" class="toolbar mode-toolbar" aria-hidden="true">
+          <span class="toolbar-label">精修工具</span>
+          <button id="refinePaintBtn" class="active">添加区域</button>
+          <button id="refineEraseBtn">擦除区域</button>
+          <span class="tool-group">
+            <button id="refinePolygonBtn">多边形</button>
+            <button id="refinePolyAddBtn">多边形覆盖 Mask</button>
+            <button id="refinePolyEraseBtn">多边形擦除 Mask</button>
+            <button id="refineUndoPolyBtn">撤销顶点</button>
+            <button id="refineRebuildPolyBtn">从 Mask 重建多边形</button>
+          </span>
+          <label class="field">修正区域大小 <input id="refineBrushSize" type="range" min="4" max="120" value="28" /> <span id="refineBrushLabel">28px</span></label>
+          <label class="field">透明度 <input id="refineOpacity" type="range" min="10" max="85" value="42" /> <span id="refineOpacityLabel">42%</span></label>
+          <button id="refineResetBtn" class="danger">重载预标注</button>
+          <button id="refineSaveBtn" class="primary">保存修正 Mask</button>
+        </div>
+        <div class="toolbar">
+          <span class="toolbar-label">公共工具</span>
+          <button id="fitBtn">适配窗口</button>
+          <button id="zoomOutBtn">缩小</button>
+          <button id="zoomInBtn">放大</button>
+          <button id="actualBtn">100%</button>
+          <button id="prevBtn">上一张</button>
+          <button id="nextBtn">下一张</button>
+        </div>
+        <div id="status" class="status"></div>
+        <div class="canvas-wrap">
+          <canvas id="canvas"></canvas>
+        </div>
+      </section>
+      <section class="card json-card">
+        <h2>当前 JSON</h2>
+        <p class="hint">保存后会写入启动服务时指定的 <code>--prompts-json</code>，可直接用于 <code>run_sam2.sh --prompts-json</code>。</p>
+        <textarea id="jsonBox" class="json-box" readonly></textarea>
+      </section>
+    </main>
+  </div>
+  
+  </div>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

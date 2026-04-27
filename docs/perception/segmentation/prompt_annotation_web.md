@@ -16,6 +16,18 @@ Prompt 信息包括：
 
 这些提示会保存为 JSON 文件，并可直接传给 `run_sam2.sh --prompts-json`。页面内的 `运行 SAM2 预标注` 按钮也是基于同一份 prompt JSON 调用 SAM2。
 
+## 技术栈
+
+当前版本已经升级为 **FastAPI + Vue3**：
+
+- 后端：`FastAPI` 提供 records / prompts / runtime / image / mask / polygon / refined-mask / run-sam2 接口。
+- 前端：`Vue3` 单页页面承载三步流程界面，核心画布交互逻辑拆到独立前端脚本中。
+- 静态资源目录：`/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp`
+
+说明：当前仓库里采用的是“Vue3 页面壳 + 独立 Canvas 控制器”的迁移方案，优先保证现有标注/预标注/精修流程平稳迁移；后续如果还要继续扩展，可以再把控制器逻辑逐步拆成更细的 Vue 组件。
+
+当前页面默认通过 CDN 加载 Vue3 浏览器构建；如果后续需要完全离线部署，可以再把 Vue3 runtime vendor 到仓库静态目录中。
+
 ## 适用场景
 
 当自动 ROI + SAM2 出现以下问题时，建议使用该工具：
