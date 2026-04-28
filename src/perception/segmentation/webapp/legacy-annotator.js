@@ -337,7 +337,7 @@ export function initLegacyAnnotator() {
     function drawResultScene(offsetX, { showPrompt = true } = {}) {
       ctx.drawImage(image, offsetX, 0);
       if (sam2Mask?.complete && sam2Mask.naturalWidth > 0) {
-        drawMaskOverlay(sam2Mask, offsetX, "#00b8d4", 0.36);
+        drawMaskOverlay(sam2Mask, offsetX, "#00b8d4", currentMaskOverlayAlpha());
       } else {
         drawNoMaskNotice(offsetX, "当前 manifest 未找到 SAM2 mask");
       }
@@ -350,7 +350,7 @@ export function initLegacyAnnotator() {
     function drawRefinedResultScene(offsetX) {
       ctx.drawImage(image, offsetX, 0);
       if (refinedMask?.complete && refinedMask.naturalWidth > 0) {
-        drawMaskOverlay(refinedMask, offsetX, "#00b8d4", 0.42);
+        drawMaskOverlay(refinedMask, offsetX, "#00b8d4", currentMaskOverlayAlpha());
       } else {
         drawNoMaskNotice(offsetX, "当前图片还没有人工修正 mask");
       }
@@ -369,7 +369,7 @@ export function initLegacyAnnotator() {
 
     function drawRefineMaskOverlay(offsetX) {
       if (!naturalWidth || !naturalHeight) return;
-      const alpha = Number(refineOpacityEl.value) / 100;
+      const alpha = currentMaskOverlayAlpha();
       const maskData = refineMaskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
       const overlay = refineOverlayCtx.createImageData(naturalWidth, naturalHeight);
       for (let i = 0; i < maskData.data.length; i += 4) {
@@ -382,6 +382,10 @@ export function initLegacyAnnotator() {
       }
       refineOverlayCtx.putImageData(overlay, 0, 0);
       ctx.drawImage(refineOverlayCanvas, offsetX, 0);
+    }
+
+    function currentMaskOverlayAlpha() {
+      return Number(refineOpacityEl?.value || 85) / 100;
     }
 
     function drawMaskOverlay(maskImage, offsetX, color, alpha) {
