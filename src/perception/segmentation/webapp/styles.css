@@ -338,9 +338,9 @@ a.action-link.disabled {
   position: relative;
   display: block;
   width: 100%;
-  height: clamp(420px, 62vh, 760px);
-  min-height: 420px;
-  max-height: 760px;
+  height: clamp(320px, 52vh, 640px);
+  min-height: 320px;
+  max-height: 640px;
   background:
     linear-gradient(180deg, rgba(11, 17, 25, 0.98), rgba(20, 28, 38, 0.98));
   border-radius: 22px;
@@ -444,8 +444,8 @@ code {
     border-bottom: 1px solid var(--line);
   }
   .canvas-wrap {
-    height: min(68vh, 620px);
-    min-height: 320px;
+    height: min(56vh, 520px);
+    min-height: 260px;
   }
   header {
     grid-template-columns: 1fr;
