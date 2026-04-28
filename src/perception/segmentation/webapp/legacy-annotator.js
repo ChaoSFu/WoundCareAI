@@ -321,7 +321,7 @@ export function initLegacyAnnotator() {
         drawPanelTitle("SAM2 预标注", 0);
         drawPanelTitle("人工修正 refined mask", naturalWidth);
       } else if (viewMode === "result") {
-        drawResultScene(0);
+        drawResultScene(0, { showPrompt: false });
       } else {
         drawAnnotationScene(0);
       }
