@@ -127,7 +127,7 @@ main {
 
 .workspace-card {
   display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto auto;
   min-height: 0;
   margin-bottom: 0;
   overflow: hidden;
@@ -338,14 +338,16 @@ a.action-link.disabled {
   position: relative;
   display: block;
   width: 100%;
-  height: 100%;
-  min-height: 0;
+  height: clamp(420px, 62vh, 760px);
+  min-height: 420px;
+  max-height: 760px;
   background:
     linear-gradient(180deg, rgba(11, 17, 25, 0.98), rgba(20, 28, 38, 0.98));
   border-radius: 22px;
   overflow: auto;
   border: 1px solid rgba(17, 24, 39, 0.5);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
+  overscroll-behavior: contain;
 }
 
 canvas {
@@ -354,6 +356,7 @@ canvas {
   height: auto;
   cursor: crosshair;
   transform-origin: top left;
+  flex: none;
 }
 
 .hint,
@@ -440,7 +443,10 @@ code {
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
-  .canvas-wrap { height: 68vh; }
+  .canvas-wrap {
+    height: min(68vh, 620px);
+    min-height: 320px;
+  }
   header {
     grid-template-columns: 1fr;
   }
