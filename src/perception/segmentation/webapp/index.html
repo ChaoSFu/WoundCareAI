@@ -95,7 +95,6 @@
             <button id="refineRebuildPolyBtn">从 Mask 重建多边形</button>
           </span>
           <label class="field">修正区域大小 <input id="refineBrushSize" type="range" min="4" max="120" value="28" /> <span id="refineBrushLabel">28px</span></label>
-          <label class="field">透明度 <input id="refineOpacity" type="range" min="10" max="85" value="85" /> <span id="refineOpacityLabel">85%</span></label>
           <button id="refineResetBtn" class="danger">重载预标注</button>
           <button id="refineSaveBtn" class="primary">保存修正 Mask</button>
         </div>
@@ -107,6 +106,7 @@
           <button id="actualBtn">100%</button>
           <button id="prevBtn">上一张</button>
           <button id="nextBtn">下一张</button>
+          <label class="field">Mask 透明度 <input id="refineOpacity" type="range" min="10" max="85" value="85" /> <span id="refineOpacityLabel">85%</span></label>
         </div>
         <div id="status" class="status"></div>
         <div class="canvas-wrap">
