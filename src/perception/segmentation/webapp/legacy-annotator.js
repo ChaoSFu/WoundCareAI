@@ -31,8 +31,7 @@ export function initLegacyAnnotator() {
       result: document.getElementById("stepResultBtn"),
       refine: document.getElementById("stepRefineBtn"),
       refined_result: document.getElementById("stepRefinedResultBtn"),
-      refined_compare: document.getElementById("stepRefinedCompareBtn"),
-      merged: document.getElementById("stepMergedBtn"),
+      triple_compare: document.getElementById("stepTripleCompareBtn"),
     };
 
     let records = [];
@@ -144,7 +143,7 @@ export function initLegacyAnnotator() {
 
     function canvasPoint(event) {
       const rect = canvas.getBoundingClientRect();
-      const activeWidth = viewMode === "merged" || viewMode === "refined_compare" ? naturalWidth * 2 : naturalWidth;
+      const activeWidth = viewMode === "triple_compare" ? naturalWidth * 3 : naturalWidth;
       const scaleX = activeWidth / rect.width;
       const scaleY = naturalHeight / rect.height;
       return {
@@ -292,40 +291,40 @@ export function initLegacyAnnotator() {
       if (viewMode === "result") return "预标注结果";
       if (viewMode === "refine") return "人工精修";
       if (viewMode === "refined_result") return "修正结果";
-      if (viewMode === "refined_compare") return "SAM2 对比";
-      if (viewMode === "merged") return "合并展示";
+      if (viewMode === "triple_compare") return "三图对比";
       return "正在标注";
     }
 
     function resetCanvasSize() {
       if (!naturalWidth || !naturalHeight) return;
-      canvas.width = viewMode === "merged" || viewMode === "refined_compare" ? naturalWidth * 2 : naturalWidth;
+      canvas.width = viewMode === "triple_compare" ? naturalWidth * 3 : naturalWidth;
       canvas.height = naturalHeight;
     }
 
     function draw() {
       if (!image.complete || !naturalWidth || !naturalHeight) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (viewMode === "merged") {
-        drawAnnotationScene(0);
-        drawResultScene(naturalWidth);
-        drawPanelTitle("标注信息", 0);
-        drawPanelTitle("SAM2 预标注 + 标注", naturalWidth);
-      } else if (viewMode === "refine") {
+      if (viewMode === "refine") {
         drawRefineScene(0);
       } else if (viewMode === "refined_result") {
         drawRefinedResultScene(0);
-      } else if (viewMode === "refined_compare") {
-        drawResultScene(0, { showPrompt: false });
-        drawRefinedResultScene(naturalWidth);
-        drawPanelTitle("SAM2 预标注", 0);
-        drawPanelTitle("人工修正 refined mask", naturalWidth);
+      } else if (viewMode === "triple_compare") {
+        drawOriginalScene(0);
+        drawResultScene(naturalWidth, { showPrompt: false });
+        drawRefinedResultScene(naturalWidth * 2);
+        drawPanelTitle("原图", 0);
+        drawPanelTitle("SAM2 预标注", naturalWidth);
+        drawPanelTitle("人工修正 refined mask", naturalWidth * 2);
       } else if (viewMode === "result") {
         drawResultScene(0, { showPrompt: false });
       } else {
         drawAnnotationScene(0);
       }
       jsonBox.value = JSON.stringify(prompt, null, 2);
+    }
+
+    function drawOriginalScene(offsetX) {
+      ctx.drawImage(image, offsetX, 0);
     }
 
     function drawAnnotationScene(offsetX) {
@@ -576,21 +575,21 @@ export function initLegacyAnnotator() {
       });
     }
 
-    function viewSam2RefinedCompare() {
+    function viewTripleCompare() {
       const record = currentRecord();
-      setViewMode("refined_compare", { force: true });
-      status(`正在加载 SAM2 / refined 对比：${record.image_id}`);
+      setViewMode("triple_compare", { force: true });
+      status(`正在加载原图 / SAM2 / refined 三图对比：${record.image_id}`);
       let pending = 2;
       const done = () => {
         pending -= 1;
         if (pending > 0) return;
         draw();
         if (!record.has_web_refined_mask) {
-          status(`当前图片还没有保存的人工修正 mask，无法完整对比：${record.image_id}`);
+          status(`当前图片还没有保存的人工修正 mask，无法完整显示三图对比：${record.image_id}`);
         } else if (!record.has_sam2_mask) {
-          status(`当前图片还没有 SAM2 mask，无法完整对比：${record.image_id}`);
+          status(`当前图片还没有 SAM2 mask，无法完整显示三图对比：${record.image_id}`);
         } else {
-          status(`SAM2 对比：${record.image_id} · 左 SAM2，右 refined`);
+          status(`三图对比：${record.image_id} · 原图 / SAM2 预标注 / 人工修正`);
         }
       };
       loadSam2MaskForRecord(record, done);
@@ -1033,7 +1032,7 @@ export function initLegacyAnnotator() {
       renderRecordList();
       loadRefinedMaskForRecord(record, () => {
         draw();
-        status(`已保存人工修正 mask：${payload.refined_mask_path}。可点击“查看修正结果”或“SAM2 对比”。`);
+        status(`已保存人工修正 mask：${payload.refined_mask_path}。可点击“查看修正结果”或“三图对比”。`);
       });
     }
 
@@ -1316,8 +1315,7 @@ export function initLegacyAnnotator() {
     document.getElementById("stepResultBtn").onclick = () => viewSam2Result();
     document.getElementById("stepRefineBtn").onclick = () => setViewMode("refine");
     document.getElementById("stepRefinedResultBtn").onclick = () => viewRefinedResult();
-    document.getElementById("stepRefinedCompareBtn").onclick = () => viewSam2RefinedCompare();
-    document.getElementById("stepMergedBtn").onclick = () => setViewMode("merged");
+    document.getElementById("stepTripleCompareBtn").onclick = () => viewTripleCompare();
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
 
     window.addEventListener("keydown", (event) => {
