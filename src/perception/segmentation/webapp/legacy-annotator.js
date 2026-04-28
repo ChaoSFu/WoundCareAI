@@ -935,6 +935,107 @@ export function initLegacyAnnotator() {
       }
     }
 
+    function fillRefineMaskHoles() {
+      if (!refineMaskReady || !naturalWidth || !naturalHeight) {
+        status("当前 mask 尚未加载，无法补全空洞。");
+        return;
+      }
+      const imageData = refineMaskCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const data = imageData.data;
+      let minX = naturalWidth;
+      let minY = naturalHeight;
+      let maxX = -1;
+      let maxY = -1;
+      for (let y = 0; y < naturalHeight; y += 1) {
+        for (let x = 0; x < naturalWidth; x += 1) {
+          const offset = (y * naturalWidth + x) * 4;
+          if (data[offset] > 127 || data[offset + 1] > 127 || data[offset + 2] > 127) {
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX || maxY < minY) {
+        status("当前 mask 为空，没有可补全的伤口区域。");
+        return;
+      }
+
+      const padding = 2;
+      const roiMinX = Math.max(0, minX - padding);
+      const roiMinY = Math.max(0, minY - padding);
+      const roiMaxX = Math.min(naturalWidth - 1, maxX + padding);
+      const roiMaxY = Math.min(naturalHeight - 1, maxY + padding);
+      const roiWidth = roiMaxX - roiMinX + 1;
+      const roiHeight = roiMaxY - roiMinY + 1;
+      const roiSize = roiWidth * roiHeight;
+      const foreground = new Uint8Array(roiSize);
+      const outside = new Uint8Array(roiSize);
+      const queue = [];
+
+      for (let y = 0; y < roiHeight; y += 1) {
+        for (let x = 0; x < roiWidth; x += 1) {
+          const imageX = roiMinX + x;
+          const imageY = roiMinY + y;
+          const offset = (imageY * naturalWidth + imageX) * 4;
+          const index = y * roiWidth + x;
+          foreground[index] = data[offset] > 127 || data[offset + 1] > 127 || data[offset + 2] > 127 ? 1 : 0;
+        }
+      }
+
+      function enqueueIfBackground(x, y) {
+        const index = y * roiWidth + x;
+        if (foreground[index] || outside[index]) return;
+        outside[index] = 1;
+        queue.push(index);
+      }
+
+      for (let x = 0; x < roiWidth; x += 1) {
+        enqueueIfBackground(x, 0);
+        enqueueIfBackground(x, roiHeight - 1);
+      }
+      for (let y = 1; y < roiHeight - 1; y += 1) {
+        enqueueIfBackground(0, y);
+        enqueueIfBackground(roiWidth - 1, y);
+      }
+
+      for (let head = 0; head < queue.length; head += 1) {
+        const index = queue[head];
+        const x = index % roiWidth;
+        const y = Math.floor(index / roiWidth);
+        if (x > 0) enqueueIfBackground(x - 1, y);
+        if (x + 1 < roiWidth) enqueueIfBackground(x + 1, y);
+        if (y > 0) enqueueIfBackground(x, y - 1);
+        if (y + 1 < roiHeight) enqueueIfBackground(x, y + 1);
+      }
+
+      let filledPixels = 0;
+      for (let y = 0; y < roiHeight; y += 1) {
+        for (let x = 0; x < roiWidth; x += 1) {
+          const index = y * roiWidth + x;
+          if (foreground[index] || outside[index]) continue;
+          const imageX = roiMinX + x;
+          const imageY = roiMinY + y;
+          const offset = (imageY * naturalWidth + imageX) * 4;
+          data[offset] = 255;
+          data[offset + 1] = 255;
+          data[offset + 2] = 255;
+          data[offset + 3] = 255;
+          filledPixels += 1;
+        }
+      }
+
+      if (!filledPixels) {
+        status("当前 mask 内部没有检测到可补全的空洞。");
+        return;
+      }
+
+      refineMaskCtx.putImageData(imageData, 0, 0);
+      const polygonCount = syncRefinePolygonFromMask();
+      status(`已补全 mask 内部空洞：填充 ${filledPixels} 像素，多边形顶点：${polygonCount}`);
+    }
+
     function drawRefinePolygonEditor(offsetX = 0) {
       if (!refinePolygonPoints.length || refineMode !== "polygon") return;
       ctx.save();
@@ -1244,6 +1345,7 @@ export function initLegacyAnnotator() {
       const count = syncRefinePolygonFromMask();
       status(`已从当前 mask 重建多边形：${count} 个顶点。`);
     };
+    document.getElementById("refineFillHolesBtn").onclick = () => fillRefineMaskHoles();
     document.getElementById("refineResetBtn").onclick = () => ensureRefineMaskLoaded(false);
     document.getElementById("refineSaveBtn").onclick = () => saveRefinedMask();
     refineBrushSizeEl.oninput = () => {
