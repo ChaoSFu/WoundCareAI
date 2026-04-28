@@ -233,6 +233,27 @@ export function initLegacyAnnotator() {
       canvas.style.height = `${Math.round(canvas.height * zoomScale)}px`;
     }
 
+    function focusPointForCurrentView() {
+      const box = normalizeBox(prompt.bounding_box);
+      if (box) {
+        const [x1, y1, x2, y2] = box;
+        return {
+          x: (x1 + x2) / 2,
+          y: (y1 + y2) / 2,
+        };
+      }
+      return {
+        x: naturalWidth / 2,
+        y: naturalHeight / 2,
+      };
+    }
+
+    function scrollViewportToPoint(point) {
+      const wrap = canvas.parentElement;
+      wrap.scrollLeft = Math.max(0, point.x * zoomScale - wrap.clientWidth / 2);
+      wrap.scrollTop = Math.max(0, point.y * zoomScale - wrap.clientHeight / 2);
+    }
+
     function captureViewport() {
       const wrap = canvas.parentElement;
       const centerCanvasX = (wrap.scrollLeft + wrap.clientWidth / 2) / Math.max(zoomScale, 0.01);
@@ -245,15 +266,13 @@ export function initLegacyAnnotator() {
     }
 
     function restoreViewport(viewport) {
-      const wrap = canvas.parentElement;
       zoomScale = viewport.zoom;
       applyCanvasDisplaySize();
-      wrap.scrollLeft = Math.max(0, viewport.imageX * zoomScale - wrap.clientWidth / 2);
-      wrap.scrollTop = Math.max(0, viewport.imageY * zoomScale - wrap.clientHeight / 2);
+      scrollViewportToPoint({ x: viewport.imageX, y: viewport.imageY });
       status(`${viewLabel()}：${currentRecord()?.image_id || ""} · 缩放 ${Math.round(zoomScale * 100)}%`);
     }
 
-    function fitToWindow() {
+    function fitToWindow({ focusPrompt = true } = {}) {
       if (!naturalWidth || !naturalHeight) return;
       const wrap = canvas.parentElement;
       const padding = 8;
@@ -261,8 +280,12 @@ export function initLegacyAnnotator() {
       const availableHeight = Math.max(160, wrap.clientHeight - padding);
       fitScale = Math.min(availableWidth / canvas.width, availableHeight / canvas.height, 1);
       setZoom(fitScale, { keepCenter: false });
-      wrap.scrollLeft = 0;
-      wrap.scrollTop = 0;
+      if (focusPrompt) {
+        scrollViewportToPoint(focusPointForCurrentView());
+      } else {
+        wrap.scrollLeft = 0;
+        wrap.scrollTop = 0;
+      }
     }
 
     function viewLabel() {
@@ -1029,7 +1052,7 @@ export function initLegacyAnnotator() {
         resetCanvasSize();
         draw();
         if (viewMode === "refine") ensureRefineMaskLoaded(false);
-        requestAnimationFrame(fitToWindow);
+        requestAnimationFrame(() => fitToWindow({ focusPrompt: true }));
       };
       image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
       loadSam2MaskForRecord(record);
@@ -1198,8 +1221,8 @@ export function initLegacyAnnotator() {
       prompt = { bounding_box: null, points: [] };
       draw();
     };
-    document.getElementById("fitBtn").onclick = () => fitToWindow();
-    document.getElementById("actualBtn").onclick = () => setZoom(1);
+    document.getElementById("fitBtn").onclick = () => fitToWindow({ focusPrompt: true });
+    document.getElementById("actualBtn").onclick = () => { setZoom(1, { keepCenter: false }); scrollViewportToPoint(focusPointForCurrentView()); };
     document.getElementById("zoomOutBtn").onclick = () => setZoom(zoomScale / 1.25);
     document.getElementById("zoomInBtn").onclick = () => setZoom(zoomScale * 1.25);
     document.getElementById("prevBtn").onclick = () => loadRecord(currentIndex - 1);
