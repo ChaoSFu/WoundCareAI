@@ -9,6 +9,7 @@ export function initLegacyAnnotator() {
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
     const promptToolbar = document.getElementById("promptToolbar");
+    const preannotationToolbar = document.getElementById("preannotationToolbar");
     const refineToolbar = document.getElementById("refineToolbar");
     const stepSavePromptBtn = document.getElementById("stepSavePromptBtn");
     const runSam2Btn = document.getElementById("runSam2Btn");
@@ -26,10 +27,14 @@ export function initLegacyAnnotator() {
       pos: document.getElementById("posBtn"),
       neg: document.getElementById("negBtn"),
     };
-    const viewButtons = {
-      annotate: document.getElementById("stepAnnotBtn"),
+    const stepCards = {
+      annotate: document.getElementById("stepCardAnnotate"),
+      result: document.getElementById("stepCardResult"),
+      refine: document.getElementById("stepCardRefine"),
+    };
+
+    const stepToolButtons = {
       result: document.getElementById("stepResultBtn"),
-      refine: document.getElementById("stepRefineBtn"),
       refined_result: document.getElementById("stepRefinedResultBtn"),
       triple_compare: document.getElementById("stepTripleCompareBtn"),
     };
@@ -65,6 +70,12 @@ export function initLegacyAnnotator() {
     const refineOverlayCanvas = document.createElement("canvas");
     const refineOverlayCtx = refineOverlayCanvas.getContext("2d", { willReadFrequently: true });
 
+    function stageForView(nextViewMode) {
+      if (nextViewMode === "annotate") return "annotate";
+      if (nextViewMode === "result") return "result";
+      return "refine";
+    }
+
     function setMode(nextMode) {
       mode = nextMode;
       Object.entries(buttons).forEach(([key, button]) => button.classList.toggle("active", key === mode));
@@ -75,11 +86,15 @@ export function initLegacyAnnotator() {
       if (viewMode === nextViewMode && !force) return;
       const viewport = captureViewport();
       viewMode = nextViewMode;
-      Object.entries(viewButtons).forEach(([key, button]) => button.classList.toggle("active", key === viewMode));
-      promptToolbar.classList.toggle("open", viewMode === "annotate");
-      promptToolbar.setAttribute("aria-hidden", String(viewMode !== "annotate"));
-      refineToolbar.classList.toggle("open", viewMode === "refine");
-      refineToolbar.setAttribute("aria-hidden", String(viewMode !== "refine"));
+      const activeStage = stageForView(viewMode);
+      Object.entries(stepCards).forEach(([key, card]) => card?.classList.toggle("active", key === activeStage));
+      Object.entries(stepToolButtons).forEach(([key, button]) => button?.classList.toggle("active", key === viewMode));
+      promptToolbar.classList.toggle("open", activeStage === "annotate");
+      promptToolbar.setAttribute("aria-hidden", String(activeStage !== "annotate"));
+      preannotationToolbar.classList.toggle("open", activeStage === "result");
+      preannotationToolbar.setAttribute("aria-hidden", String(activeStage !== "result"));
+      refineToolbar.classList.toggle("open", activeStage === "refine");
+      refineToolbar.setAttribute("aria-hidden", String(activeStage !== "refine"));
       resetCanvasSize();
       applyCanvasDisplaySize();
       draw();
@@ -1417,12 +1432,24 @@ export function initLegacyAnnotator() {
       }
     };
     runSam2Btn.onclick = () => runSam2ForCurrentImage();
-    document.getElementById("stepAnnotBtn").onclick = () => setViewMode("annotate");
     document.getElementById("stepResultBtn").onclick = () => viewSam2Result();
-    document.getElementById("stepRefineBtn").onclick = () => setViewMode("refine");
     document.getElementById("stepRefinedResultBtn").onclick = () => viewRefinedResult();
     document.getElementById("stepTripleCompareBtn").onclick = () => viewTripleCompare();
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
+    stepCards.annotate.onclick = () => setViewMode("annotate");
+    stepCards.result.onclick = () => viewSam2Result();
+    stepCards.refine.onclick = () => setViewMode("refine");
+    document.querySelectorAll(".step-info").forEach((button) => {
+      button.addEventListener("click", (event) => event.stopPropagation());
+      button.addEventListener("keydown", (event) => event.stopPropagation());
+    });
+    Object.values(stepCards).forEach((card) => {
+      card.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        card.click();
+      });
+    });
 
     window.addEventListener("keydown", (event) => {
       if (viewMode === "refine") {
