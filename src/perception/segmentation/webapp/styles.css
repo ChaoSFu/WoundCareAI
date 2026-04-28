@@ -321,6 +321,11 @@ a.action-link.disabled {
   background: rgba(244, 247, 250, 0.9);
 }
 
+.tool-group[hidden],
+[hidden] {
+  display: none !important;
+}
+
 .field {
   display: inline-flex;
   align-items: center;
