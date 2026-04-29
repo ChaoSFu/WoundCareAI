@@ -49,6 +49,16 @@ class PromptStore:
             for image_id, prompt in sorted(self.prompts.items())
         }
 
+    def delete_prompt(self, image_id: str) -> None:
+        self.prompts.pop(image_id, None)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_json_payload()
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent, delete=False) as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            temp_path = Path(handle.name)
+        temp_path.replace(self.path)
+
     def save_prompt(self, image_id: str, prompt: PromptBundle) -> None:
         if prompt.has_prompts():
             self.prompts[image_id] = prompt
@@ -113,6 +123,9 @@ class AnnotationServerState:
                 "has_web_refined_mask": self.web_refined_mask_path(record.image_id).exists(),
                 "has_web_refined_polygon": self.web_refined_polygon_path(record.image_id).exists(),
                 "has_sam2_polygon": self.polygon_path_for(record.image_id, "sam2", require_exists=False).exists(),
+                "is_imported": record.notes == "imported_via_web",
+                "can_delete": record.notes == "imported_via_web",
+                "source_filename": Path(record.image_path).name,
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
             }
             for record in self.records
@@ -300,12 +313,19 @@ class AnnotationServerState:
         if not files:
             raise ValueError("没有收到任何图片文件。")
         self.import_output_dir.mkdir(parents=True, exist_ok=True)
+        existing_filenames = {Path(record.image_path).name.lower() for record in self.records}
+        batch_filenames: set[str] = set()
         imported: list[SegmentationManifestRecord] = []
         for upload in files:
-            suffix = Path(upload.filename or "").suffix.lower()
+            incoming_name = Path(upload.filename or "image").name
+            lower_name = incoming_name.lower()
+            if lower_name in existing_filenames or lower_name in batch_filenames:
+                raise ValueError(f"检测到重复文件名，已禁止导入：{incoming_name}")
+            suffix = Path(incoming_name).suffix.lower()
             if suffix not in IMAGE_SUFFIXES:
                 raise ValueError(f"不支持的图片格式：{upload.filename}")
-            base_id = self._sanitize_image_id(Path(upload.filename or "image").stem)
+            batch_filenames.add(lower_name)
+            base_id = self._sanitize_image_id(Path(incoming_name).stem)
             image_id = self._unique_image_id(base_id)
             destination = self.import_output_dir / f"{image_id}{suffix}"
             with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:
@@ -334,6 +354,43 @@ class AnnotationServerState:
             "records": self.records_payload()[-len(imported):],
             "import_output_dir": str(self.import_output_dir),
         }
+
+
+    def delete_imported_image(self, image_id: str) -> dict[str, object]:
+        record = self.record_by_image_id.get(image_id)
+        if record is None:
+            raise KeyError(image_id)
+        if record.notes != "imported_via_web":
+            raise ValueError("当前图片不是通过 Web 导入的，禁止删除。")
+
+        cleanup_paths = {
+            Path(record.image_path),
+            self.web_refined_mask_path(image_id),
+            self.web_refined_polygon_path(image_id),
+        }
+        if record.sam2_mask_path:
+            cleanup_paths.add(Path(record.sam2_mask_path))
+            cleanup_paths.add(Path(record.sam2_mask_path).with_suffix('.polygon.json'))
+        if record.medsam2_mask_path:
+            cleanup_paths.add(Path(record.medsam2_mask_path))
+            cleanup_paths.add(Path(record.medsam2_mask_path).with_suffix('.polygon.json'))
+        if record.refined_mask_path:
+            cleanup_paths.add(Path(record.refined_mask_path))
+            cleanup_paths.add(Path(record.refined_mask_path).with_suffix('.polygon.json'))
+
+        self.records = [item for item in self.records if item.image_id != image_id]
+        self.record_by_image_id = {item.image_id: item for item in self.records}
+        self.prompt_store.delete_prompt(image_id)
+        save_manifest(self.records, self.manifest_path)
+
+        for path in cleanup_paths:
+            try:
+                if path.exists() and path.is_file():
+                    path.unlink()
+            except OSError:
+                LOGGER.warning("Failed to remove %s while deleting imported image %s", path, image_id)
+
+        return {"status": "deleted", "image_id": image_id}
 
 
 def _raise_bad_request(exc: Exception) -> None:
@@ -412,6 +469,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def import_images(files: list[UploadFile] = File(...)) -> JSONResponse:
         try:
             result = await state.import_images(files)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
+
+    @app.delete("/api/records/{image_id}")
+    def delete_record(image_id: str) -> JSONResponse:
+        try:
+            result = state.delete_imported_image(image_id)
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(result)

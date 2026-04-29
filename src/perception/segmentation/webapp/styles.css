@@ -309,7 +309,8 @@ main {
 button:disabled { opacity: 0.48; cursor: wait; }
 button,
 select,
-a.action-link {
+a.action-link,
+label.import-trigger {
   border: 1px solid var(--line-strong);
   background: rgba(255,255,255,0.88);
   color: var(--ink);
@@ -335,7 +336,8 @@ button.compact {
 }
 
 button:hover,
-a.action-link:hover {
+a.action-link:hover,
+label.import-trigger:hover {
   transform: translateY(-1px);
   border-color: rgba(44, 109, 242, 0.26);
   box-shadow: 0 8px 18px rgba(16,24,40,0.08);
@@ -382,6 +384,10 @@ a.action-link.disabled {
 
 .record {
   padding: 12px 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
   border: 1px solid var(--line);
   border-radius: 16px;
   cursor: pointer;
@@ -399,6 +405,25 @@ a.action-link.disabled {
   outline: none;
   border-color: rgba(15, 159, 110, 0.5);
   box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.14), 0 12px 26px rgba(16,24,40,0.08);
+}
+
+.record-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.record-delete {
+  min-height: 30px;
+  padding: 6px 10px;
+  font-size: 12px;
+  background: rgba(239, 106, 106, 0.1);
+  border-color: rgba(239, 106, 106, 0.28);
+  color: #b54747;
+  flex: none;
+}
+
+.record-delete:hover {
+  border-color: rgba(239, 106, 106, 0.42);
 }
 
 .record small {
