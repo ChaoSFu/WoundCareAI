@@ -278,7 +278,7 @@ main {
   gap: 8px;
   align-items: center;
   margin-bottom: 10px;
-  min-height: 0;
+  min-height: 70px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 18px;
@@ -407,6 +407,16 @@ a.action-link.disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.prompt-tool-group {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.tool-group {
   padding: 4px;
   border: 1px solid rgba(129, 148, 168, 0.2);
   border-radius: 999px;
