@@ -412,6 +412,13 @@ a.action-link.disabled {
   flex: 1;
 }
 
+.record-title {
+  min-width: 0;
+  display: block;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
 .record-delete {
   min-height: 30px;
   padding: 6px 10px;
@@ -436,6 +443,15 @@ a.action-link.disabled {
 }
 
 .record .badge { color: var(--green); font-weight: 800; }
+
+.record-empty {
+  padding: 16px 14px;
+  border: 1px dashed rgba(129, 148, 168, 0.28);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.66);
+  color: var(--muted);
+  font-size: 13px;
+}
 
 .mode-toolbar {
   display: none;

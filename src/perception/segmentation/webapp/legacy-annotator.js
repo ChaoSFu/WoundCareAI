@@ -560,8 +560,23 @@ export function initLegacyAnnotator() {
       meta.className = "record-main";
       const marked = record.prompt && (record.prompt.bounding_box || record.prompt.points?.length) ? "已标" : "未标";
       const result = record.has_sam2_mask ? "有结果" : "无结果";
-      const refined = record.has_web_refined_mask ? " · <span class="badge">已修正</span>" : "";
-      meta.innerHTML = `<b>${record.image_id}</b> · ${marked} · ${result}${refined}<small>${record.image_path}</small>`;
+      const titleLine = document.createElement("div");
+      titleLine.className = "record-title";
+      const title = document.createElement("b");
+      title.textContent = record.image_id;
+      titleLine.appendChild(title);
+      titleLine.append(` · ${marked} · ${result}`);
+      if (record.has_web_refined_mask) {
+        titleLine.append(" · ");
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = "已修正";
+        titleLine.appendChild(badge);
+      }
+      const subtitle = document.createElement("small");
+      subtitle.textContent = record.image_path || "";
+      meta.appendChild(titleLine);
+      meta.appendChild(subtitle);
       item.appendChild(meta);
       if (record.can_delete) {
         const deleteBtn = document.createElement("button");
@@ -572,8 +587,7 @@ export function initLegacyAnnotator() {
         deleteBtn.onclick = async (event) => {
           event.stopPropagation();
           const filename = record.source_filename || record.image_id;
-          if (!window.confirm(`确认删除图片 ${filename}？
-这会同时移除对应 manifest 记录和相关导入结果。`)) return;
+          if (!window.confirm(`确认删除图片 ${filename}？\n这会同时移除对应 manifest 记录和相关导入结果。`)) return;
           try {
             const response = await fetch(`/api/records/${encodeURIComponent(record.image_id)}`, { method: "DELETE" });
             const payload = await response.json();
@@ -645,6 +659,13 @@ export function initLegacyAnnotator() {
         section.appendChild(body);
         recordList.appendChild(section);
       }
+
+      if (!recordList.childElementCount) {
+        const empty = document.createElement("div");
+        empty.className = "record-empty";
+        empty.textContent = "暂无图片，请先导入图片。";
+        recordList.appendChild(empty);
+      }
     }
 
     function replaceRecords(nextRecords) {
@@ -660,14 +681,22 @@ export function initLegacyAnnotator() {
     }
 
     async function refreshRecords(selectImageId = "") {
-      const response = await fetch("/api/records");
-      const payload = await response.json();
-      replaceRecords(payload.records || []);
-      if (!records.length) return;
-      const nextIndex = selectImageId
-        ? Math.max(0, records.findIndex((record) => record.image_id === selectImageId))
-        : currentIndex;
-      loadRecord(nextIndex >= 0 ? nextIndex : 0);
+      try {
+        const response = await fetch("/api/records");
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || payload.error || response.statusText);
+        replaceRecords(payload.records || []);
+        if (!records.length) return;
+        const nextIndex = selectImageId
+          ? Math.max(0, records.findIndex((record) => record.image_id === selectImageId))
+          : currentIndex;
+        loadRecord(nextIndex >= 0 ? nextIndex : 0);
+      } catch (error) {
+        records = [];
+        renderRecordList();
+        status(`加载图像列表失败：${error.message}`);
+        showToast(`加载图像列表失败：${error.message}`, "error");
+      }
     }
 
     function loadSam2MaskForRecord(record, callback = draw) {
@@ -1651,20 +1680,24 @@ export function initLegacyAnnotator() {
     });
 
     async function init() {
-      const runtimeResponse = await fetch("/api/runtime");
-      runtime = await runtimeResponse.json();
-      updateSam2ButtonState();
-      const response = await fetch("/api/records");
-      const payload = await response.json();
-      records = payload.records || [];
-      if (!records.length) {
-        status("manifest 中没有图像。");
-        return;
+      try {
+        const runtimeResponse = await fetch("/api/runtime");
+        runtime = await runtimeResponse.json();
+        updateSam2ButtonState();
+        await refreshRecords();
+        if (!records.length) {
+          status("manifest 中没有图像。");
+          return;
+        }
+        if (!runtime.sam2?.enabled) {
+          status("提示：SAM2 触发按钮未启用。启动服务时设置 --sam2-checkpoint 后即可在页面运行预标注。");
+        }
+      } catch (error) {
+        records = [];
+        renderRecordList();
+        status(`初始化页面失败：${error.message}`);
+        showToast(`初始化页面失败：${error.message}`, "error");
       }
-      if (!runtime.sam2?.enabled) {
-        status("提示：SAM2 触发按钮未启用。启动服务时设置 --sam2-checkpoint 后即可在页面运行预标注。");
-      }
-      loadRecord(0);
     }
 
     init();
