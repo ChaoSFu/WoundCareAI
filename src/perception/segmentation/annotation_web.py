@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import tempfile
+from datetime import datetime
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -105,8 +106,17 @@ class AnnotationServerState:
         self.prompt_store = PromptStore(prompts_path)
 
     def records_payload(self) -> list[dict[str, object]]:
-        return [
-            {
+        payloads = []
+        for record in self.records:
+            image_path = Path(record.image_path)
+            is_imported = record.notes == "imported_via_web" or self.import_output_dir in image_path.parents
+            imported_at = ""
+            imported_date = ""
+            if is_imported and image_path.exists():
+                timestamp = datetime.fromtimestamp(image_path.stat().st_mtime)
+                imported_at = timestamp.isoformat(timespec="seconds")
+                imported_date = timestamp.strftime("%Y-%m-%d")
+            payloads.append({
                 "image_id": record.image_id,
                 "patient_id": record.patient_id,
                 "visit_id": record.visit_id,
@@ -123,13 +133,14 @@ class AnnotationServerState:
                 "has_web_refined_mask": self.web_refined_mask_path(record.image_id).exists(),
                 "has_web_refined_polygon": self.web_refined_polygon_path(record.image_id).exists(),
                 "has_sam2_polygon": self.polygon_path_for(record.image_id, "sam2", require_exists=False).exists(),
-                "is_imported": record.notes == "imported_via_web",
-                "can_delete": record.notes == "imported_via_web",
-                "source_filename": Path(record.image_path).name,
+                "is_imported": is_imported,
+                "can_delete": is_imported,
+                "source_filename": image_path.name,
+                "imported_at": imported_at,
+                "imported_date": imported_date,
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
-            }
-            for record in self.records
-        ]
+            })
+        return payloads
 
     def image_path_for(self, image_id: str) -> Path:
         record = self.record_by_image_id.get(image_id)

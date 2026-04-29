@@ -553,18 +553,98 @@ export function initLegacyAnnotator() {
       }
     }
 
+    function renderRecordCard(record, index) {
+      const item = document.createElement("div");
+      item.className = `record ${index === currentIndex ? "active" : ""}`;
+      const meta = document.createElement("div");
+      meta.className = "record-main";
+      const marked = record.prompt && (record.prompt.bounding_box || record.prompt.points?.length) ? "已标" : "未标";
+      const result = record.has_sam2_mask ? "有结果" : "无结果";
+      const refined = record.has_web_refined_mask ? " · <span class="badge">已修正</span>" : "";
+      meta.innerHTML = `<b>${record.image_id}</b> · ${marked} · ${result}${refined}<small>${record.image_path}</small>`;
+      item.appendChild(meta);
+      if (record.can_delete) {
+        const deleteBtn = document.createElement("button");
+        deleteBtn.type = "button";
+        deleteBtn.className = "record-delete";
+        deleteBtn.textContent = "删除";
+        deleteBtn.title = `删除导入图片 ${record.source_filename || record.image_id}`;
+        deleteBtn.onclick = async (event) => {
+          event.stopPropagation();
+          const filename = record.source_filename || record.image_id;
+          if (!window.confirm(`确认删除图片 ${filename}？
+这会同时移除对应 manifest 记录和相关导入结果。`)) return;
+          try {
+            const response = await fetch(`/api/records/${encodeURIComponent(record.image_id)}`, { method: "DELETE" });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || payload.error || response.statusText);
+            const fallbackIndex = Math.max(0, Math.min(index, records.length - 2));
+            const fallbackImageId = records[fallbackIndex]?.image_id || "";
+            await refreshRecords(fallbackImageId);
+            const message = `已删除导入图片：${filename}`;
+            status(message);
+            showToast(message, "success");
+          } catch (error) {
+            const message = `删除图片失败：${error.message}`;
+            status(message);
+            showToast(message, "error");
+          }
+        };
+        item.appendChild(deleteBtn);
+      }
+      item.onclick = () => loadRecord(index);
+      return item;
+    }
+
     function renderRecordList() {
       recordList.innerHTML = "";
+      const importedGroups = new Map();
+      const regularEntries = [];
       records.forEach((record, index) => {
-        const item = document.createElement("div");
-        item.className = `record ${index === currentIndex ? "active" : ""}`;
-        const marked = record.prompt && (record.prompt.bounding_box || record.prompt.points?.length) ? "已标" : "未标";
-        const result = record.has_sam2_mask ? "有结果" : "无结果";
-        const refined = record.has_web_refined_mask ? " · <span class=\"badge\">已修正</span>" : "";
-        item.innerHTML = `<b>${record.image_id}</b> · ${marked} · ${result}${refined}<small>${record.image_path}</small>`;
-        item.onclick = () => loadRecord(index);
-        recordList.appendChild(item);
+        if (record.is_imported && record.imported_date) {
+          if (!importedGroups.has(record.imported_date)) importedGroups.set(record.imported_date, []);
+          importedGroups.get(record.imported_date).push({ record, index });
+        } else {
+          regularEntries.push({ record, index });
+        }
       });
+
+      Array.from(importedGroups.keys()).sort((a, b) => b.localeCompare(a)).forEach((dateKey) => {
+        const entries = importedGroups.get(dateKey) || [];
+        const section = document.createElement("section");
+        section.className = "record-group";
+        const header = document.createElement("button");
+        header.type = "button";
+        header.className = `record-group-toggle ${collapsedImportGroups.has(dateKey) ? "collapsed" : ""}`;
+        header.innerHTML = `<span>导入日期 · ${dateKey}</span><span class="record-group-count">${entries.length} 张</span>`;
+        header.onclick = () => {
+          if (collapsedImportGroups.has(dateKey)) collapsedImportGroups.delete(dateKey);
+          else collapsedImportGroups.add(dateKey);
+          renderRecordList();
+        };
+        section.appendChild(header);
+        if (!collapsedImportGroups.has(dateKey)) {
+          const body = document.createElement("div");
+          body.className = "record-group-body";
+          entries.forEach(({ record, index }) => body.appendChild(renderRecordCard(record, index)));
+          section.appendChild(body);
+        }
+        recordList.appendChild(section);
+      });
+
+      if (regularEntries.length) {
+        const section = document.createElement("section");
+        section.className = "record-group record-group-regular";
+        const header = document.createElement("div");
+        header.className = "record-group-label";
+        header.textContent = "已有图片";
+        section.appendChild(header);
+        const body = document.createElement("div");
+        body.className = "record-group-body";
+        regularEntries.forEach(({ record, index }) => body.appendChild(renderRecordCard(record, index)));
+        section.appendChild(body);
+        recordList.appendChild(section);
+      }
     }
 
     function replaceRecords(nextRecords) {
