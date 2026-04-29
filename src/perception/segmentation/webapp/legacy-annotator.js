@@ -1488,7 +1488,6 @@ export function initLegacyAnnotator() {
     document.getElementById("stepRefinedResultBtn").onclick = () => viewRefinedResult();
     document.getElementById("stepTripleCompareBtn").onclick = () => viewTripleCompare();
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
-    importImagesBtn.onclick = () => importImagesInput.click();
     importImagesInput.onchange = () => importImages(importImagesInput.files);
     stepCards.annotate.onclick = () => setViewMode("annotate");
     stepCards.result.onclick = () => viewSam2Result();
