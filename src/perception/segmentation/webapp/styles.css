@@ -416,6 +416,13 @@ a.action-link.disabled {
   background: transparent;
 }
 
+.tool-group.prompt-tool-group {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
 .tool-group {
   padding: 4px;
   border: 1px solid rgba(129, 148, 168, 0.2);
