@@ -61,6 +61,18 @@ h2 {
   font-weight: 750;
 }
 
+.aside-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.aside-header h2 {
+  margin: 0;
+}
+
 h3 {
   margin: 0 0 6px;
   font-size: 18px;
@@ -314,6 +326,12 @@ a.action-link {
   min-height: 38px;
   transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease, background 120ms ease;
   box-shadow: 0 1px 1px rgba(16,24,40,0.02);
+}
+
+button.compact {
+  min-height: 34px;
+  padding: 7px 12px;
+  font-size: 12px;
 }
 
 button:hover,

@@ -34,7 +34,11 @@
   <div class="layout">
     <aside>
       <section class="card">
-        <h2>图像列表</h2>
+        <div class="aside-header">
+          <h2>图像列表</h2>
+          <button id="importImagesBtn" class="primary compact" type="button">导入图片</button>
+          <input id="importImagesInput" type="file" accept="image/*" multiple hidden />
+        </div>
         <div id="recordList" class="record-list"></div>
       </section>
     </aside>

@@ -8,6 +8,8 @@ export function initLegacyAnnotator() {
     const flowDetails = document.getElementById("flowDetails");
     const openImageLink = document.getElementById("openImageLink");
     const openSam2MaskLink = document.getElementById("openSam2MaskLink");
+    const importImagesBtn = document.getElementById("importImagesBtn");
+    const importImagesInput = document.getElementById("importImagesInput");
     const promptToolbar = document.getElementById("promptToolbar");
     const preannotationToolbar = document.getElementById("preannotationToolbar");
     const refineToolbar = document.getElementById("refineToolbar");
@@ -548,6 +550,29 @@ export function initLegacyAnnotator() {
         item.onclick = () => loadRecord(index);
         recordList.appendChild(item);
       });
+    }
+
+    function replaceRecords(nextRecords) {
+      records = nextRecords || [];
+      if (!records.length) {
+        currentIndex = 0;
+        renderRecordList();
+        status("manifest 中没有图像。");
+        return;
+      }
+      currentIndex = Math.max(0, Math.min(currentIndex, records.length - 1));
+      renderRecordList();
+    }
+
+    async function refreshRecords(selectImageId = "") {
+      const response = await fetch("/api/records");
+      const payload = await response.json();
+      replaceRecords(payload.records || []);
+      if (!records.length) return;
+      const nextIndex = selectImageId
+        ? Math.max(0, records.findIndex((record) => record.image_id === selectImageId))
+        : currentIndex;
+      loadRecord(nextIndex >= 0 ? nextIndex : 0);
     }
 
     function loadSam2MaskForRecord(record, callback = draw) {
@@ -1423,6 +1448,33 @@ export function initLegacyAnnotator() {
       }
     }
 
+    async function importImages(files) {
+      if (!files?.length) return;
+      const formData = new FormData();
+      Array.from(files).forEach((file) => formData.append("files", file));
+      importImagesBtn.disabled = true;
+      const originalLabel = importImagesBtn.textContent;
+      importImagesBtn.textContent = "导入中...";
+      try {
+        status(`正在导入 ${files.length} 张图片，请稍候...`);
+        const response = await fetch("/api/import-images", {
+          method: "POST",
+          body: formData,
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || payload.error || response.statusText);
+        const firstImportedId = payload.records?.[0]?.image_id || "";
+        await refreshRecords(firstImportedId);
+        status(`已导入 ${payload.count} 张图片，保存到 ${payload.import_output_dir}`);
+      } catch (error) {
+        status(`导入图片失败：${error.message}`);
+      } finally {
+        importImagesBtn.disabled = false;
+        importImagesBtn.textContent = originalLabel;
+        importImagesInput.value = "";
+      }
+    }
+
     stepSavePromptBtn.onclick = async () => {
       try {
         const record = await saveCurrentPrompt();
@@ -1436,6 +1488,8 @@ export function initLegacyAnnotator() {
     document.getElementById("stepRefinedResultBtn").onclick = () => viewRefinedResult();
     document.getElementById("stepTripleCompareBtn").onclick = () => viewTripleCompare();
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
+    importImagesBtn.onclick = () => importImagesInput.click();
+    importImagesInput.onchange = () => importImages(importImagesInput.files);
     stepCards.annotate.onclick = () => setViewMode("annotate");
     stepCards.result.onclick = () => viewSam2Result();
     stepCards.refine.onclick = () => setViewMode("refine");

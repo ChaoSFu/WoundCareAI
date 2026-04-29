@@ -28,6 +28,37 @@ Prompt 信息包括：
 
 当前页面默认通过 CDN 加载 Vue3 浏览器构建；如果后续需要完全离线部署，可以再把 Vue3 runtime vendor 到仓库静态目录中。
 
+## 图像导入
+
+图像列表顶部新增了 `导入图片` 按钮，支持一次选择多张图片批量导入。
+
+导入规则：
+
+- 支持常见图片格式：`png`、`jpg`、`jpeg`、`tif`、`tiff`、`bmp`。
+- 导入后的图片会复制到 `--import-output-dir` 指定目录。
+- 页面会自动为每张图片生成唯一 `image_id`，并追加写入当前 manifest。
+- 新导入的图片会立刻出现在左侧图像列表中，并自动选中第一张新导入图片。
+
+默认导入目录：
+
+```text
+data/processed/segmentation/imported_images
+```
+
+如果需要自定义导入落盘位置，可以在启动服务时指定：
+
+```bash
+scripts/perception/segmentation/launch_prompt_annotator.sh \
+  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
+  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
+  --refined-output-dir data/processed/segmentation/refined_masks_web \
+  --import-output-dir data/processed/segmentation/imported_images \
+  --host 127.0.0.1 \
+  --port 7861
+```
+
+说明：批量上传依赖 `python-multipart`，已在基础依赖中声明。
+
 ## 适用场景
 
 当自动 ROI + SAM2 出现以下问题时，建议使用该工具：

@@ -7,17 +7,18 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
-from .manifest import load_manifest, save_manifest
+from .manifest import IMAGE_SUFFIXES, SegmentationManifestRecord, load_manifest, save_manifest
 from .polygons import save_polygon_json
 from .prompts import PromptBundle
 
@@ -77,6 +78,7 @@ class AnnotationServerState:
         sam2_checkpoint: Path | None,
         sam2_model_config: Path | None,
         sam2_device: str,
+        import_output_dir: Path,
     ) -> None:
         self.manifest_path = manifest_path
         self.refined_output_dir = refined_output_dir
@@ -87,6 +89,7 @@ class AnnotationServerState:
         self.sam2_checkpoint = sam2_checkpoint
         self.sam2_model_config = sam2_model_config
         self.sam2_device = sam2_device
+        self.import_output_dir = import_output_dir
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
@@ -280,6 +283,58 @@ class AnnotationServerState:
             "record": self.records_payload()[[item.image_id for item in self.records].index(image_id)],
         }
 
+    def _sanitize_image_id(self, value: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
+        normalized = normalized.strip(".-_")
+        return normalized or "imported-image"
+
+    def _unique_image_id(self, base: str) -> str:
+        candidate = base
+        counter = 2
+        while candidate in self.record_by_image_id:
+            candidate = f"{base}-{counter}"
+            counter += 1
+        return candidate
+
+    async def import_images(self, files: list[UploadFile]) -> dict[str, object]:
+        if not files:
+            raise ValueError("没有收到任何图片文件。")
+        self.import_output_dir.mkdir(parents=True, exist_ok=True)
+        imported: list[SegmentationManifestRecord] = []
+        for upload in files:
+            suffix = Path(upload.filename or "").suffix.lower()
+            if suffix not in IMAGE_SUFFIXES:
+                raise ValueError(f"不支持的图片格式：{upload.filename}")
+            base_id = self._sanitize_image_id(Path(upload.filename or "image").stem)
+            image_id = self._unique_image_id(base_id)
+            destination = self.import_output_dir / f"{image_id}{suffix}"
+            with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                temp_path = Path(handle.name)
+            temp_path.replace(destination)
+            await upload.close()
+            record = SegmentationManifestRecord(
+                patient_id="imported",
+                visit_id="imported",
+                image_id=image_id,
+                image_path=str(destination),
+                notes="imported_via_web",
+            )
+            self.records.append(record)
+            self.record_by_image_id[image_id] = record
+            imported.append(record)
+        save_manifest(self.records, self.manifest_path)
+        return {
+            "status": "imported",
+            "count": len(imported),
+            "records": self.records_payload()[-len(imported):],
+            "import_output_dir": str(self.import_output_dir),
+        }
+
 
 def _raise_bad_request(exc: Exception) -> None:
     LOGGER.exception("Annotation web request failed")
@@ -353,6 +408,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             _raise_bad_request(exc)
         return JSONResponse(result)
 
+    @app.post("/api/import-images")
+    async def import_images(files: list[UploadFile] = File(...)) -> JSONResponse:
+        try:
+            result = await state.import_images(files)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
+
     @app.get("/image")
     def get_image(image_id: str) -> FileResponse:
         try:
@@ -393,6 +456,7 @@ def build_app(
     sam2_checkpoint: Path | None,
     sam2_model_config: Path | None,
     sam2_device: str,
+    import_output_dir: Path,
 ) -> FastAPI:
     state = AnnotationServerState(
         manifest_path,
@@ -405,6 +469,7 @@ def build_app(
         sam2_checkpoint,
         sam2_model_config,
         sam2_device,
+        import_output_dir,
     )
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
@@ -453,6 +518,12 @@ def parse_args() -> argparse.Namespace:
         default=Path(os.environ["SAM2_MODEL_CONFIG"]) if os.environ.get("SAM2_MODEL_CONFIG") else None,
     )
     parser.add_argument("--sam2-device", default=os.environ.get("SAM2_DEVICE", "cuda"))
+    parser.add_argument(
+        "--import-output-dir",
+        type=Path,
+        default=Path("data/processed/segmentation/imported_images"),
+        help="Directory where images imported from the web UI are stored.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
     return parser.parse_args()
@@ -472,6 +543,7 @@ def main() -> None:
         args.sam2_checkpoint,
         args.sam2_model_config,
         args.sam2_device,
+        args.import_output_dir,
     )
     LOGGER.info("Open http://%s:%s", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
