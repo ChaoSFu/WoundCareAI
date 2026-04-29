@@ -11,6 +11,7 @@ export function initLegacyAnnotator() {
     const importImagesBtn = document.getElementById("importImagesBtn");
     const importImagesInput = document.getElementById("importImagesInput");
     const promptToolbar = document.getElementById("promptToolbar");
+    const toastHost = document.getElementById("toastHost");
     const preannotationToolbar = document.getElementById("preannotationToolbar");
     const refineToolbar = document.getElementById("refineToolbar");
     const stepSavePromptBtn = document.getElementById("stepSavePromptBtn");
@@ -58,6 +59,7 @@ export function initLegacyAnnotator() {
     let zoomScale = 1;
     let fitScale = 1;
     let runtime = { sam2: { enabled: false } };
+    const collapsedImportGroups = new Set();
     let refineMode = "paint";
     let refineMaskReady = false;
     let refineMaskSource = { kind: "", label: "未加载" };
@@ -134,6 +136,19 @@ export function initLegacyAnnotator() {
 
     function status(message) {
       statusEl.textContent = message;
+    }
+
+    function showToast(message, type = "success") {
+      if (!toastHost) return;
+      const toast = document.createElement("div");
+      toast.className = `toast ${type}`;
+      toast.textContent = message;
+      toastHost.appendChild(toast);
+      requestAnimationFrame(() => toast.classList.add("show"));
+      window.setTimeout(() => {
+        toast.classList.remove("show");
+        window.setTimeout(() => toast.remove(), 180);
+      }, 2600);
     }
 
     function setFlowDetailsOpen(isOpen) {
@@ -1465,9 +1480,13 @@ export function initLegacyAnnotator() {
         if (!response.ok) throw new Error(payload.detail || payload.error || response.statusText);
         const firstImportedId = payload.records?.[0]?.image_id || "";
         await refreshRecords(firstImportedId);
-        status(`已导入 ${payload.count} 张图片，保存到 ${payload.import_output_dir}`);
+        const message = `已导入 ${payload.count} 张图片，保存到 ${payload.import_output_dir}`;
+        status(message);
+        showToast(message, "success");
       } catch (error) {
-        status(`导入图片失败：${error.message}`);
+        const message = `导入图片失败：${error.message}`;
+        status(message);
+        showToast(message, "error");
       } finally {
         importImagesBtn.disabled = false;
         importImagesBtn.textContent = originalLabel;
