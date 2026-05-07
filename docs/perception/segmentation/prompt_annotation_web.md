@@ -18,7 +18,7 @@ Prompt 信息包括：
 
 ## 技术栈
 
-当前版本已经升级为 **FastAPI + Vue3**：
+当前版本已经升级为 **FastAPI + Vue3（页面壳）**：
 
 - 后端：`FastAPI` 提供 records / prompts / runtime / image / mask / polygon / refined-mask / run-sam2 接口。
 - 前端：`Vue3` 单页页面承载三步流程界面，核心画布交互逻辑拆到独立前端脚本中。
@@ -120,11 +120,17 @@ scripts/perception/segmentation/launch_prompt_annotator.sh \
 
 建议使用 `manifest_sam2_prompted.csv` 作为交互式工作 manifest。页面触发 SAM2 后会把当前图片的 `sam2_mask_path` 写回该 manifest，方便后续继续查看、合并展示和人工精修。
 
-本机浏览器打开：
+本机浏览器打开首页：
 
 ```text
 http://127.0.0.1:7861
 ```
+
+页面结构：
+
+- `/`：项目总览主页
+- `/segmentation`：伤口分割标注流水线
+- `/quantification`：AI-Enabled Wound Quantification Phase 1 页面
 
 如果在服务器上运行，并希望从本地电脑访问，推荐使用 SSH 端口转发：
 

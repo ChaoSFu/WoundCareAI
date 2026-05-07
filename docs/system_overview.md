@@ -16,3 +16,8 @@ This document provides a high-level overview of the AI-enabled wound assessment 
 4. LLM generates clinical reports and suggestions
 5. Longitudinal module evaluates trends over time
 6. Clinician reviews, validates, and finalizes outputs
+
+## Related Design Docs
+- Segmentation annotation workflow: `/Users/chao/code/codex/WoundCareAI/docs/perception/segmentation/annotation_workflow.md`
+- Prompt annotation web tool: `/Users/chao/code/codex/WoundCareAI/docs/perception/segmentation/prompt_annotation_web.md`
+- Wound quantification roadmap: `/Users/chao/code/codex/WoundCareAI/docs/perception/quantification/ai_enabled_wound_quantification_plan.md`

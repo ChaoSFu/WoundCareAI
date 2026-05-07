@@ -415,12 +415,20 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     app.mount("/static", StaticFiles(directory=WEBAPP_DIR), name="static")
 
     @app.get("/")
-    def index() -> FileResponse:
+    def home() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "index.html")
+
+    @app.get("/segmentation")
+    def segmentation_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "segmentation.html")
+
+    @app.get("/quantification")
+    def quantification_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "quantification.html")
 
     @app.get("/refine")
     def refine_redirect() -> RedirectResponse:
-        return RedirectResponse(url="/", status_code=307)
+        return RedirectResponse(url="/segmentation", status_code=307)
 
     @app.get("/api/records")
     def get_records() -> JSONResponse:

@@ -1,0 +1,98 @@
+# Wound Quantification Implementation Checklist
+
+本文档用于把 Phase 1 方案拆成可执行工程任务，便于逐项开发、联调与验收。
+
+## Milestone 0：方案冻结
+
+- [ ] 确认 Phase 1 只做半自动双轴标定，不追求全自动
+- [ ] 确认输入 mask 优先使用 `web_refined`，无精修时可回退到 `sam2`
+- [ ] 确认面积 / 周长 / 长宽的计算口径
+- [ ] 确认 calibration / measurement 输出 JSON schema
+
+## Milestone 1：前端交互
+
+目标：在现有 Web 工具中增加标尺标定与结果展示。
+
+- [ ] 新增“标尺标定模式”入口
+- [ ] 支持点击 `O / X / Y` 三点
+- [ ] 支持输入 `horizontal_real_mm` / `vertical_real_mm`
+- [ ] 页面展示标定线、标定点、标定质量提示
+- [ ] 页面展示 measurement result card
+- [ ] 支持切换使用 `sam2` 或 `web_refined` mask 做定量
+
+相关文件：
+
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/index.html`
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/styles.css`
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/legacy-annotator.js`
+
+## Milestone 2：后端 API
+
+目标：保存 calibration、触发 measurement、提供结果读取。
+
+- [ ] `GET /api/quantification/{image_id}`
+- [ ] `POST /api/quantification/{image_id}/calibration`
+- [ ] `POST /api/quantification/{image_id}/measure`
+- [ ] `GET /api/quantification/{image_id}/overlay`
+- [ ] `GET /api/quantification/export.csv`
+
+相关文件：
+
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/annotation_web.py`
+
+## Milestone 3：核心量化实现
+
+目标：在 Python 模块中真正算出量化结果。
+
+- [ ] 实现 `compute_area_px(mask)`
+- [ ] 实现 `compute_area_mm2(mask, scale_x, scale_y)`
+- [ ] 实现 contour-based `compute_perimeter_mm(mask, scale_x, scale_y)`
+- [ ] 实现 `compute_rotated_bbox(mask)`
+- [ ] 实现 `compute_major_minor_axis_mm(mask, scale_x, scale_y)`
+- [ ] 实现 `compute_calibration_quality(...)`
+- [ ] 实现统一入口 `quantify_wound(...)`
+
+相关文件：
+
+- `/Users/chao/code/codex/WoundCareAI/src/perception/quantification.py`
+
+## Milestone 4：结构化输出
+
+目标：把 calibration / measurement 按统一 schema 落盘。
+
+- [ ] 写 calibration JSON
+- [ ] 写 measurement JSON
+- [ ] 写汇总 CSV
+- [ ] 生成可视化 overlay 图
+
+建议目录：
+
+- `/Users/chao/code/codex/WoundCareAI/data/processed/quantification/calibration/`
+- `/Users/chao/code/codex/WoundCareAI/data/processed/quantification/measurements/`
+- `/Users/chao/code/codex/WoundCareAI/data/processed/quantification/measurements.csv`
+
+## Milestone 5：验证与质控
+
+目标：确认第一版结果稳定可信。
+
+- [ ] 准备一批代表性样本图
+- [ ] 对同一张图重复标定，检查结果波动
+- [ ] 对同一张图替换不同 mask，检查 measurement 敏感性
+- [ ] 记录 `scale_diff_ratio` 与 `quality_score`
+- [ ] 明确哪些图应提示“重新标定 / 重新拍摄”
+
+## Milestone 6：Phase 2 预研
+
+- [ ] 评估自动直角尺检测可行性
+- [ ] 评估自动刻度检测可行性
+- [ ] 评估多刻度拟合是否稳定优于人工点击
+
+## 验收标准（Phase 1）
+
+满足以下条件，可认为 Phase 1 形成稳定闭环：
+
+- [ ] Web 端可完成 `O / X / Y` 标定
+- [ ] 系统能稳定输出 area / perimeter / long axis / short axis
+- [ ] 有 calibration QC 提示
+- [ ] 结果可导出 JSON / CSV
+- [ ] 对一批真实临床图可连续运行

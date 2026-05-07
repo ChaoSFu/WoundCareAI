@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI-Enabled Wound Quantification</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="quant-body">
+  <header>
+    <div class="header-copy">
+      <div class="eyebrow">AI-Enabled Wound Quantification</div>
+      <h1>伤口定量分析 Phase 1 工作台</h1>
+      <div class="hint">当前按 Phase 1 路线开始开发：先做高质量 mask 复用、半自动双轴标定、各向异性几何定量与结构化输出。</div>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-pill" href="/">项目总览</a>
+      <a class="nav-pill" href="/segmentation">分割标注流水线</a>
+      <a class="nav-pill active" href="/quantification">伤口定量分析</a>
+    </nav>
+  </header>
+  <div class="layout quant-layout">
+    <aside>
+      <section class="card">
+        <div class="aside-header">
+          <h2>图像列表</h2>
+          <span class="status-chip progress">Phase 1</span>
+        </div>
+        <div id="quantRecordList" class="record-list"></div>
+      </section>
+    </aside>
+    <main>
+      <section class="card workspace-card quant-workspace">
+        <div class="workflow quant-workflow">
+          <div class="step-card active">
+            <div class="step-kicker">Phase 1 · 输入准备</div>
+            <h3>原图 + 可用 mask</h3>
+            <p class="step-note">优先复用 Web 精修 mask；若没有，再回退到 SAM2 预标注结果。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Phase 1 · 标尺标定</div>
+            <h3>O / X / Y 双轴标定</h3>
+            <p class="step-note">下一步将支持点击直角尺原点、水平点、垂直点，并输入真实毫米距离。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-kicker">Phase 1 · 几何定量</div>
+            <h3>面积 / 周长 / 长宽</h3>
+            <p class="step-note">在 calibration 完成后，按 scale_x / scale_y 计算 area、perimeter、max length、max width。</p>
+          </div>
+        </div>
+        <div class="toolbar">
+          <span class="toolbar-label">量化工具</span>
+          <button id="quantMaskRefinedBtn" class="active">优先 Web 精修 mask</button>
+          <button id="quantMaskSam2Btn">仅使用 SAM2 mask</button>
+          <button id="quantOpenImageBtn">打开原图</button>
+          <button id="quantOpenMaskBtn">打开当前 mask</button>
+          <button id="quantCalibrationBtn" disabled>开始标尺标定（开发中）</button>
+          <button id="quantMeasureBtn" disabled>执行定量计算（开发中）</button>
+        </div>
+        <div class="toolbar">
+          <span class="toolbar-label">公共工具</span>
+          <button id="quantFitBtn">适配窗口</button>
+          <button id="quantZoomOutBtn">缩小</button>
+          <button id="quantZoomInBtn">放大</button>
+          <button id="quantActualBtn">100%</button>
+          <button id="quantPrevBtn">上一张</button>
+          <button id="quantNextBtn">下一张</button>
+          <label class="field">Mask 透明度 <input id="quantOpacity" type="range" min="10" max="85" value="85" /> <span id="quantOpacityLabel">85%</span></label>
+        </div>
+        <div id="quantStatus" class="status"></div>
+        <div class="canvas-wrap">
+          <canvas id="quantCanvas"></canvas>
+        </div>
+      </section>
+      <section class="quant-bottom-grid">
+        <section class="card quant-card">
+          <div class="step-kicker">当前开发切片</div>
+          <h2>已接入的页面骨架</h2>
+          <ul class="bullet-list">
+            <li>图像列表与原图预览</li>
+            <li>mask 来源切换：`web_refined` / `sam2`</li>
+            <li>mask overlay + 统一透明度控制</li>
+            <li>Phase 1 标尺标定与定量卡片占位</li>
+          </ul>
+        </section>
+        <section class="card quant-card">
+          <div class="step-kicker">下一步实现</div>
+          <h2>Phase 1 工程任务</h2>
+          <ul class="bullet-list">
+            <li>新增 O / X / Y 标定模式与点位保存</li>
+            <li>实现 `scale_x_mm_per_pixel` / `scale_y_mm_per_pixel`</li>
+            <li>在 <code>/Users/chao/code/codex/WoundCareAI/src/perception/quantification.py</code> 中落地 area / perimeter / 长宽计算</li>
+            <li>保存 calibration JSON、measurement JSON 和 CSV 汇总</li>
+          </ul>
+        </section>
+        <section class="card quant-card">
+          <div class="step-kicker">结构化输出</div>
+          <h2>目标结果示例</h2>
+          <pre class="schema-preview">{
+  "measurement": {
+    "area_cm2": 0.52,
+    "perimeter_cm": 3.31,
+    "max_length_cm": 1.20,
+    "max_width_cm": 0.80
+  },
+  "calibration": {
+    "method": "semi_auto_dual_axis_l_ruler",
+    "scale_x_mm_per_pixel": 0.098,
+    "scale_y_mm_per_pixel": 0.101,
+    "quality_score": 0.92
+  }
+}</pre>
+        </section>
+      </section>
+    </main>
+  </div>
+  <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
+  <script type="module" src="/static/quantification.js"></script>
+</body>
+</html>
