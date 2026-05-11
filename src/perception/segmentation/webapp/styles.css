@@ -945,3 +945,212 @@ code {
     grid-template-columns: 1fr;
   }
 }
+
+.home-story-main {
+  gap: 18px;
+}
+
+.hero-card-rich {
+  overflow: hidden;
+  position: relative;
+}
+
+.hero-card-rich::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 14% 18%, rgba(44, 109, 242, 0.12), transparent 26%),
+    radial-gradient(circle at 86% 26%, rgba(15, 159, 110, 0.14), transparent 24%),
+    linear-gradient(135deg, rgba(255,255,255,0.72), rgba(247,251,250,0.9));
+  pointer-events: none;
+}
+
+.hero-story-grid,
+.process-grid,
+.scope-grid,
+.docs-story-grid {
+  position: relative;
+  z-index: 1;
+}
+
+.hero-story-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.hero-story-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hero-story-copy h2,
+.story-panel-title,
+.process-step h3,
+.product-card h3,
+.docs-story-item h3 {
+  letter-spacing: -0.02em;
+}
+
+.hero-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.story-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(129, 148, 168, 0.18);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 10px 24px rgba(16, 24, 40, 0.05);
+}
+
+.hero-story-panel {
+  display: grid;
+}
+
+.story-panel-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 100%;
+  padding: 18px;
+  border-radius: 24px;
+  background: linear-gradient(160deg, rgba(24, 34, 45, 0.96), rgba(20, 52, 64, 0.92));
+  color: rgba(255,255,255,0.96);
+  box-shadow: 0 22px 40px rgba(16, 24, 40, 0.18);
+}
+
+.story-panel-label {
+  color: rgba(173, 245, 219, 0.94);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.story-panel-title {
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 800;
+}
+
+.story-panel-card p {
+  margin: 0;
+  color: rgba(229, 237, 246, 0.82);
+  line-height: 1.7;
+}
+
+.home-process-card,
+.scope-card,
+.docs-card-story {
+  background: var(--panel-strong);
+}
+
+.process-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.process-step,
+.docs-story-item {
+  padding: 18px;
+  border-radius: 20px;
+  background: linear-gradient(180deg, rgba(255,255,255,0.92), rgba(248,251,253,0.84));
+  border: 1px solid rgba(129, 148, 168, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.82);
+}
+
+.process-index {
+  width: 42px;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  margin-bottom: 12px;
+  background: linear-gradient(180deg, rgba(15, 159, 110, 0.1), rgba(44, 109, 242, 0.08));
+  color: var(--green);
+  font-size: 18px;
+  font-weight: 800;
+}
+
+.home-grid-product {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.product-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.product-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.scope-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.scope-item {
+  padding: 16px 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(129, 148, 168, 0.14);
+  background: linear-gradient(180deg, rgba(255,255,255,0.9), rgba(248,251,253,0.82));
+  color: var(--ink);
+  font-weight: 700;
+  line-height: 1.55;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.78);
+}
+
+.docs-story-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.docs-story-item code {
+  display: inline-block;
+  margin-right: 4px;
+}
+
+@media (max-width: 1200px) {
+  .hero-story-grid,
+  .process-grid,
+  .scope-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .hero-story-grid,
+  .home-grid-product,
+  .docs-story-grid,
+  .process-grid,
+  .scope-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .product-card-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
