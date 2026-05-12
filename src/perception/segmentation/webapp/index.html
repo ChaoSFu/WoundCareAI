@@ -56,17 +56,17 @@
           <div class="step-kicker">Platform Layers</div>
           <h2>平台按四层能力组织，但对外体现为一条连续业务流程</h2>
         </div>
-        <p class="hint section-side-note">这些层来自 README 的系统设计：上游做感知，中间做结构化，下游做解释与趋势，所有结果都保留人工复核入口。</p>
+        <p class="hint section-side-note">我们当前已经把“伤口边界确认”做成稳定入口，并正沿着 README 的路线补齐定量分析，让上游感知和中游结构化记录先形成闭环，再自然衔接到报告和纵向随访。</p>
       </div>
       <div class="layer-grid">
-        <article class="layer-card layer-perception">
+        <article class="layer-card layer-perception layer-featured">
           <div class="layer-badge">01</div>
           <h3>AI 感知模块</h3>
-          <p class="hint">负责从图片中得到伤口边界、几何量化、组织组成和外观估计，是整个平台最贴近图像的一层。</p>
+          <p class="hint">负责从图片中得到伤口边界、几何量化、组织组成和外观估计，是整个平台最贴近图像的一层，也是当前最成熟、最先落地的能力。</p>
           <ul class="bullet-list compact-list">
-            <li>伤口分割与人工精修</li>
-            <li>几何定量与标尺换算</li>
-            <li>后续可扩展组织成分分析</li>
+            <li>已形成伤口分割、人工精修与复核闭环</li>
+            <li>正在推进双轴标定与面积、周长、长宽定量</li>
+            <li>后续可扩展组织成分与外观分析</li>
           </ul>
         </article>
         <article class="layer-card layer-schema">
@@ -106,8 +106,8 @@
       </div>
     </section>
 
-    <section class="overview-columns">
-      <section class="card overview-section journey-card">
+    <section class="card overview-section overview-columns">
+      <section class="journey-card">
         <div class="section-head overview-section-head">
           <div>
             <div class="step-kicker">Clinical Journey</div>
@@ -134,40 +134,6 @@
             <div class="journey-index">D</div>
             <h3>进入报告与随访分析</h3>
             <p class="hint">把结构化结果继续交给 LLM 和纵向分析模块，用于报告生成、风险提示以及多时间点趋势追踪。</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="card overview-section rollout-card">
-        <div class="section-head overview-section-head">
-          <div>
-            <div class="step-kicker">Current Rollout</div>
-            <h2>当前阶段我们优先把哪几步做深</h2>
-          </div>
-        </div>
-        <div class="rollout-stack">
-          <article class="rollout-item ready-item">
-            <div>
-              <div class="status-chip ready">已可用</div>
-              <h3>伤口分割标注流水线</h3>
-            </div>
-            <p class="hint">图像导入、Prompt 标注、SAM2 预标注、人工精修与多视图复核已经形成稳定闭环，是当前最成熟的业务入口。</p>
-            <a class="action-link" href="/segmentation">打开分割页</a>
-          </article>
-          <article class="rollout-item progress-item">
-            <div>
-              <div class="status-chip progress">开发中</div>
-              <h3>AI-Enabled Wound Quantification</h3>
-            </div>
-            <p class="hint">按 README 与量化方案推进 Phase 1：先做半自动双轴标定，再实现面积、周长、长宽、Calibration QC 和结构化输出。</p>
-            <a class="action-link" href="/quantification">打开定量页</a>
-          </article>
-          <article class="rollout-item future-item">
-            <div>
-              <div class="status-chip">后续扩展</div>
-              <h3>报告生成与纵向分析</h3>
-            </div>
-            <p class="hint">等上游边界和定量稳定后，再把结构化结果送入 LLM 报告、照护建议和随访趋势分析，逐步形成更完整的临床支持工作台。</p>
           </article>
         </div>
       </section>
