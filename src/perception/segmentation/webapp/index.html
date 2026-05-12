@@ -11,7 +11,7 @@
     <div class="header-copy">
       <div class="eyebrow">WoundCareAI Workspace</div>
       <h1>伤口智能分析工作台</h1>
-      <p class="home-lead">从临床图片到可解释指标，我们把伤口管理拆成一条清晰的业务流程：先把创面边界分准，再把面积、周长、长宽等关键指标量准，最后为随访、评估和报告提供统一的数据基础。</p>
+      <p class="home-lead">把创面图像、结构化记录、AI 分析和长期随访串成一条连续业务流程，让伤口评估更稳定，记录更规范，后续报告和趋势判断更容易落地。</p>
     </div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill active" href="/">项目总览</a>
@@ -20,145 +20,182 @@
     </nav>
   </header>
 
-  <main class="home-main home-story-main">
-    <section class="card hero-card hero-card-rich">
-      <div class="hero-story-grid">
-        <div class="hero-story-copy">
-          <div class="step-kicker">业务目标</div>
-          <h2>先得到可信创面，再得到可信数字</h2>
-          <p class="hint">这个平台服务的不是单个模型，而是一整套真实业务动作：导入临床图像、确认伤口边界、建立标尺换算关系、输出定量指标，并逐步沉淀为可追踪、可对比、可复用的病例数据资产。</p>
-          <div class="hero-chip-row">
-            <span class="story-chip">图像采集</span>
-            <span class="story-chip">伤口分割</span>
-            <span class="story-chip">标尺标定</span>
-            <span class="story-chip">几何量化</span>
-            <span class="story-chip">随访追踪</span>
+  <main class="home-main home-overview-main">
+    <section class="card overview-hero">
+      <div class="overview-hero-copy">
+        <div class="step-kicker">Clinical Product Story</div>
+        <h2>先把伤口看准，再把伤口量准，最后把变化说清楚</h2>
+        <p class="hint">根据 README 中的平台定义，这不是单个模型页面，而是一套围绕临床场景组织起来的数字伤口评估平台：上游负责把图像变成可信伤口区域，中游负责把像素换成真实指标，下游再支撑报告生成、照护建议和随访分析。</p>
+        <div class="overview-chip-row">
+          <span class="overview-chip">图像采集</span>
+          <span class="overview-chip">AI 感知</span>
+          <span class="overview-chip">结构化记录</span>
+          <span class="overview-chip">临床解释</span>
+          <span class="overview-chip">长期随访</span>
+        </div>
+        <div class="overview-actions">
+          <a class="primary-entry" href="/segmentation">进入分割标注</a>
+          <a class="action-link" href="/quantification">查看定量分析页</a>
+        </div>
+      </div>
+      <div class="overview-hero-media">
+        <figure class="overview-photo overview-photo-main">
+          <img src="https://images.unsplash.com/photo-1724334994162-4f89f1fb1dca?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&ixid=M3w3MjUzNDh8MHwxfHNlYXJjaHwyfHxtZWRpY2FsJTIwYW5hbHl0aWNzJTIwYWJzdHJhY3QlMjBibHVlJTIwYmFja2dyb3VuZHxlbnwwfHx8fDE3Nzk0MjMxMzd8MA&ixlib=rb-4.1.0&q=80&w=1080" alt="临床人员测量患者腿部的场景" />
+          <figcaption>真实临床现场里，图像质量、标尺位置和人工复核共同决定量化结果的可信度。</figcaption>
+        </figure>
+        <figure class="overview-photo overview-photo-side">
+          <img src="https://images.unsplash.com/photo-1636633762833-5d1658f1e29b?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&ixid=M3w3MjUzNDh8MHwxfHNlYXJjaHw0fHxtZWRpY2FsJTIwYW5hbHl0aWNzJTIwYWJzdHJhY3QlMjBibHVlJTIwYmFja2dyb3VuZHxlbnwwfHx8fDE3Nzk0MjMxMzd8MA&ixlib=rb-4.1.0&q=80&w=1080" alt="测量工具与尺子细节" />
+          <figcaption>标尺标定是把“看起来差不多”变成“可以落到厘米和平方厘米”的关键步骤。</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="card overview-section">
+      <div class="section-head overview-section-head">
+        <div>
+          <div class="step-kicker">Platform Layers</div>
+          <h2>平台按四层能力组织，但对外体现为一条连续业务流程</h2>
+        </div>
+        <p class="hint section-side-note">这些层来自 README 的系统设计：上游做感知，中间做结构化，下游做解释与趋势，所有结果都保留人工复核入口。</p>
+      </div>
+      <div class="layer-grid">
+        <article class="layer-card layer-perception">
+          <div class="layer-badge">01</div>
+          <h3>AI 感知模块</h3>
+          <p class="hint">负责从图片中得到伤口边界、几何量化、组织组成和外观估计，是整个平台最贴近图像的一层。</p>
+          <ul class="bullet-list compact-list">
+            <li>伤口分割与人工精修</li>
+            <li>几何定量与标尺换算</li>
+            <li>后续可扩展组织成分分析</li>
+          </ul>
+        </article>
+        <article class="layer-card layer-schema">
+          <div class="layer-badge">02</div>
+          <h3>结构化表示层</h3>
+          <p class="hint">把创面边界、标定参数和测量结果变成统一 JSON 记录，让后续报告、审计和随访分析都建立在一致的数据口径上。</p>
+          <ul class="bullet-list compact-list">
+            <li>统一 wound schema</li>
+            <li>模型输出和人工复核共存</li>
+            <li>方便追踪每次修正来源</li>
+          </ul>
+        </article>
+        <article class="layer-card layer-llm">
+          <div class="layer-badge">03</div>
+          <h3>LLM 模块</h3>
+          <p class="hint">基于结构化结果生成报告、照护建议和风险摘要，把算法输出翻译成临床团队更容易使用的表达方式。</p>
+          <ul class="bullet-list compact-list">
+            <li>自动报告草稿</li>
+            <li>照护建议与复盘说明</li>
+            <li>减少人工整理负担</li>
+          </ul>
+        </article>
+        <article class="layer-card layer-longitudinal">
+          <div class="layer-badge">04</div>
+          <h3>纵向分析模块</h3>
+          <p class="hint">把不同时间点的图像和量化结果串起来，帮助团队看到创面是缩小、停滞还是恶化，并支持随访对比。</p>
+          <ul class="bullet-list compact-list">
+            <li>面积与周长趋势</li>
+            <li>伤口外观阶段变化</li>
+            <li>异常变化提醒</li>
+          </ul>
+        </article>
+      </div>
+      <div class="review-band">
+        <div class="review-band-kicker">Human-in-the-loop Review</div>
+        <p>人工复核贯穿整个流程：在感知阶段修正 mask，在定量阶段确认标尺与质量控制，在最终输出阶段审核报告与随访解释。</p>
+      </div>
+    </section>
+
+    <section class="overview-columns">
+      <section class="card overview-section journey-card">
+        <div class="section-head overview-section-head">
+          <div>
+            <div class="step-kicker">Clinical Journey</div>
+            <h2>面向业务使用者的完整工作路径</h2>
           </div>
         </div>
-        <div class="hero-story-panel">
-          <div class="story-panel-card">
-            <div class="story-panel-label">当前推荐路线</div>
-            <div class="story-panel-title">高质量 wound mask + 半自动双轴标定 + 各向异性几何定量</div>
-            <p>第一阶段优先把“精度稳定、临床可接受、流程可落地”做好，而不是过早追求全自动。</p>
-            <div class="hero-actions">
-              <a class="primary-entry" href="/segmentation">先进入分割标注</a>
-              <a class="action-link" href="/quantification">查看定量工作台</a>
+        <div class="journey-grid">
+          <article class="journey-step">
+            <div class="journey-index">A</div>
+            <h3>病例与图像进入系统</h3>
+            <p class="hint">整理拍摄图像、随访时间点和基础病例上下文，保证后续每张图都能被追溯到正确患者与时间序列。</p>
+          </article>
+          <article class="journey-step">
+            <div class="journey-index">B</div>
+            <h3>得到可信伤口区域</h3>
+            <p class="hint">通过 Prompt 标注、SAM2 预标注和人工精修，获得稳定的 wound mask，为定量分析奠定基础。</p>
+          </article>
+          <article class="journey-step">
+            <div class="journey-index">C</div>
+            <h3>得到可解释的几何指标</h3>
+            <p class="hint">结合 L 型直角尺进行双轴标定，把像素换成真实长度和面积，输出面积、周长、长径、宽径与质量控制结果。</p>
+          </article>
+          <article class="journey-step">
+            <div class="journey-index">D</div>
+            <h3>进入报告与随访分析</h3>
+            <p class="hint">把结构化结果继续交给 LLM 和纵向分析模块，用于报告生成、风险提示以及多时间点趋势追踪。</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="card overview-section rollout-card">
+        <div class="section-head overview-section-head">
+          <div>
+            <div class="step-kicker">Current Rollout</div>
+            <h2>当前阶段我们优先把哪几步做深</h2>
+          </div>
+        </div>
+        <div class="rollout-stack">
+          <article class="rollout-item ready-item">
+            <div>
+              <div class="status-chip ready">已可用</div>
+              <h3>伤口分割标注流水线</h3>
             </div>
-          </div>
+            <p class="hint">图像导入、Prompt 标注、SAM2 预标注、人工精修与多视图复核已经形成稳定闭环，是当前最成熟的业务入口。</p>
+            <a class="action-link" href="/segmentation">打开分割页</a>
+          </article>
+          <article class="rollout-item progress-item">
+            <div>
+              <div class="status-chip progress">开发中</div>
+              <h3>AI-Enabled Wound Quantification</h3>
+            </div>
+            <p class="hint">按 README 与量化方案推进 Phase 1：先做半自动双轴标定，再实现面积、周长、长宽、Calibration QC 和结构化输出。</p>
+            <a class="action-link" href="/quantification">打开定量页</a>
+          </article>
+          <article class="rollout-item future-item">
+            <div>
+              <div class="status-chip">后续扩展</div>
+              <h3>报告生成与纵向分析</h3>
+            </div>
+            <p class="hint">等上游边界和定量稳定后，再把结构化结果送入 LLM 报告、照护建议和随访趋势分析，逐步形成更完整的临床支持工作台。</p>
+          </article>
         </div>
-      </div>
+      </section>
     </section>
 
-    <section class="card home-process-card">
-      <div class="section-head">
+    <section class="card overview-section docs-shelf-card">
+      <div class="section-head overview-section-head">
         <div>
-          <div class="step-kicker">业务流程</div>
-          <h2>一个病例如何走完整条分析链路</h2>
+          <div class="step-kicker">Reading Guide</div>
+          <h2>如果想快速理解项目，建议按这个顺序阅读文档</h2>
         </div>
       </div>
-      <div class="process-grid">
-        <article class="process-step">
-          <div class="process-index">01</div>
-          <h3>导入图像与病例整理</h3>
-          <p class="hint">输入通常是含 L 型直角尺的真实临床伤口图像。这个阶段关注图像清晰度、视角、尺子可见性以及病例信息是否方便后续连续追踪。</p>
+      <div class="docs-shelf">
+        <article class="docs-shelf-item">
+          <h3>1. 平台全景</h3>
+          <p class="hint">先看 <code>/Users/chao/code/codex/WoundCareAI/README.md</code>，理解四层架构、关键模块和项目整体边界。</p>
         </article>
-        <article class="process-step">
-          <div class="process-index">02</div>
-          <h3>伤口边界确认</h3>
-          <p class="hint">通过 Prompt 标注、SAM2 预标注和人工精修，得到一张连续、可信的 wound mask。这里解决的是“伤口到底在哪里”的核心问题。</p>
+        <article class="docs-shelf-item">
+          <h3>2. 量化路线</h3>
+          <p class="hint">再看 <code>/Users/chao/code/codex/WoundCareAI/docs/perception/quantification/ai_enabled_wound_quantification_plan.md</code>，理解为什么当前优先做半自动双轴标定。</p>
         </article>
-        <article class="process-step">
-          <div class="process-index">03</div>
-          <h3>标尺标定与真实尺寸换算</h3>
-          <p class="hint">基于 L 型直角尺做半自动双轴标定，分别建立水平与垂直方向的毫米-像素换算关系，让后续计算不再停留在像素层面。</p>
+        <article class="docs-shelf-item">
+          <h3>3. 数据与接口口径</h3>
+          <p class="hint">接着看 schema 与 API 文档，把 calibration、measurement 和页面交互统一到同一语言体系下。</p>
         </article>
-        <article class="process-step">
-          <div class="process-index">04</div>
-          <h3>输出临床可解释指标</h3>
-          <p class="hint">将 mask 与标定结果转成面积、周长、长径、宽径等结构化数据，为随访评估、病程比较、报告生成和后续 AI 分析提供统一输入。</p>
-        </article>
-      </div>
-    </section>
-
-    <section class="home-grid home-grid-product">
-      <article class="card module-card product-card">
-        <div class="product-card-head">
-          <div>
-            <div class="step-kicker">核心页面 A</div>
-            <h3>伤口分割标注流水线</h3>
-          </div>
-          <span class="status-chip ready">已可用</span>
-        </div>
-        <p class="hint">这个页面负责把原始临床图片转成可信的创面区域，是整个业务流程的上游入口，也是后续定量分析的前提。</p>
-        <ul class="bullet-list">
-          <li>支持原图 Prompt 标注、SAM2 预标注、人工精修与三图对比</li>
-          <li>适合医生或研究人员先确认伤口边界，再进入定量分析</li>
-          <li>当前已经形成较完整的工作闭环</li>
-        </ul>
-        <div class="module-footer">
-          <a class="primary-entry" href="/segmentation">打开分割标注页</a>
-        </div>
-      </article>
-
-      <article class="card module-card product-card">
-        <div class="product-card-head">
-          <div>
-            <div class="step-kicker">核心页面 B</div>
-            <h3>AI-Enabled Wound Quantification</h3>
-          </div>
-          <span class="status-chip progress">开发中</span>
-        </div>
-        <p class="hint">这个页面负责把创面区域进一步转成临床可记录的数字。当前按照 Phase 1 方案推进，先解决“如何量准”，再逐步增强自动化。</p>
-        <ul class="bullet-list">
-          <li>优先实现 O / X / Y 双轴标定与质量控制</li>
-          <li>输出面积、周长、长宽以及结构化 measurement 数据</li>
-          <li>为后续病程比较、趋势分析和报告生成打基础</li>
-        </ul>
-        <div class="module-footer">
-          <a class="primary-entry" href="/quantification">打开定量分析页</a>
-        </div>
-      </article>
-    </section>
-
-    <section class="card scope-card">
-      <div class="section-head">
-        <div>
-          <div class="step-kicker">当前实施范围</div>
-          <h2>这一阶段，我们重点把这 5 件事做好</h2>
-        </div>
-      </div>
-      <div class="scope-grid">
-        <div class="scope-item">高质量 wound mask</div>
-        <div class="scope-item">半自动双轴标定（O / X / Y）</div>
-        <div class="scope-item">各向异性面积 / 周长 / 长宽计算</div>
-        <div class="scope-item">结构化 JSON / CSV 输出</div>
-        <div class="scope-item">Web 端可视化与质量控制提示</div>
-      </div>
-    </section>
-
-    <section class="card docs-card docs-card-story">
-      <div class="section-head">
-        <div>
-          <div class="step-kicker">文档地图</div>
-          <h2>当前 Markdown 文档分别回答什么问题</h2>
-        </div>
-      </div>
-      <div class="docs-story-grid">
-        <article class="docs-story-item">
-          <h3>总体路线与为什么这样做</h3>
-          <p class="hint">`AI-Enabled Wound Quantification Plan` 说明为什么第一版优先选择半自动双轴标定，以及整个系统如何从 Phase 1 逐步走向临床级几何校正。</p>
-        </article>
-        <article class="docs-story-item">
-          <h3>前后端如何协作</h3>
-          <p class="hint">`Quantification API Spec` 定义页面如何读取 calibration、measurement 与相关图像资源，保证后续开发不出现接口口径漂移。</p>
-        </article>
-        <article class="docs-story-item">
-          <h3>结果字段如何统一</h3>
-          <p class="hint">`Quantification Schema` 固定 calibration 与 measurement 的字段结构，确保面积、周长、长宽结果可追踪、可对比、可复用。</p>
-        </article>
-        <article class="docs-story-item">
-          <h3>开发应该按什么顺序做</h3>
-          <p class="hint">`Implementation Checklist` 与 `README` 负责管理开发顺序：先稳住分割闭环，再推进标定与量化，再逐步增强自动化。</p>
+        <article class="docs-shelf-item">
+          <h3>4. 落地清单</h3>
+          <p class="hint">最后看 implementation checklist，把业务目标拆成可以逐步推进的开发任务。</p>
         </article>
       </div>
     </section>
