@@ -1290,6 +1290,40 @@ code {
   text-align: right;
 }
 
+.platform-focus {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+  margin: -4px 0 18px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  border: 1px solid rgba(15, 159, 110, 0.14);
+  background:
+    linear-gradient(90deg, rgba(15, 159, 110, 0.1), rgba(44, 109, 242, 0.05)),
+    rgba(255, 255, 255, 0.78);
+}
+
+.platform-focus span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.13);
+  color: var(--green-dark);
+  font-size: 12px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.platform-focus p {
+  margin: 0;
+  color: var(--ink-soft);
+  line-height: 1.7;
+  font-size: 14px;
+}
+
 .layer-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1427,6 +1461,11 @@ code {
   .section-side-note {
     text-align: left;
     max-width: none;
+  }
+
+  .platform-focus {
+    grid-template-columns: 1fr;
+    align-items: start;
   }
 
   .overview-hero-copy h2 {
