@@ -779,7 +779,13 @@ code {
   color: var(--green-dark);
 }
 
-.home-body,
+.home-body {
+  display: block;
+  min-height: 100vh;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
 .quant-body {
   overflow: auto;
   grid-template-rows: auto 1fr;
@@ -790,9 +796,14 @@ code {
 }
 
 .home-main {
-  padding: 16px 22px 24px;
+  width: min(100%, 1680px);
+  margin: 0 auto;
+  padding: 18px 22px 32px;
   display: grid;
-  gap: 16px;
+  grid-template-rows: none;
+  align-content: start;
+  gap: 18px;
+  overflow: visible;
 }
 
 .hero-card,
