@@ -89,6 +89,34 @@ h3 {
   color: var(--ink-soft);
 }
 
+.flow-toggle-btn {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 148, 168, 0.22);
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.flow-toggle-btn:hover {
+  border-color: rgba(15, 159, 110, 0.3);
+  color: var(--green-dark);
+  background: rgba(15, 159, 110, 0.05);
+}
+
+.flow-toggle-btn[aria-expanded="true"] {
+  border-color: rgba(15, 159, 110, 0.3);
+  color: var(--green-dark);
+  background: rgba(15, 159, 110, 0.07);
+}
+
 .flow-details {
   grid-column: 1 / -1;
   display: none;

@@ -13,6 +13,7 @@
       <div class="eyebrow">Segmentation Workflow</div>
       <h1>伤口分割标注流水线</h1>
       <div class="hint">按顺序完成：原图 Prompt 标注 → SAM2 预标注 → 人工精修 mask；效果不理想时可反复回到第 1 步调整。</div>
+      <button id="flowToggleBtn" type="button" class="flow-toggle-btn" aria-expanded="false" aria-controls="flowDetails">展开流程说明</button>
     </div>
     <div class="header-actions">
       <nav class="top-nav" aria-label="主导航">
@@ -20,7 +21,6 @@
         <a class="nav-pill active" href="/segmentation">分割标注流水线</a>
         <a class="nav-pill" href="/quantification">伤口定量分析</a>
       </nav>
-      <button id="flowToggleBtn" type="button" aria-expanded="false" aria-controls="flowDetails">展开流程说明</button>
     </div>
     <div id="flowDetails" class="flow-details" aria-hidden="true">
       <ol>
