@@ -245,10 +245,61 @@ main {
   box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.12), inset 0 1px 0 rgba(255,255,255,0.74);
 }
 
+.step-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.step-card-head .step-kicker {
+  margin-bottom: 0;
+}
+
+.step-info-toggle {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  font-style: italic;
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 150ms, border-color 150ms, color 150ms;
+}
+
+.step-info-toggle:hover,
+.step-card.note-open .step-info-toggle {
+  background: rgba(15, 159, 110, 0.10);
+  border-color: var(--green);
+  color: var(--green-dark);
+}
+
+.step-note-wrap {
+  overflow: hidden;
+  max-height: 0;
+  transition: max-height 220ms ease, margin-top 220ms ease;
+  margin-top: 0;
+}
+
+.step-card.note-open .step-note-wrap {
+  max-height: 100px;
+  margin-top: 6px;
+}
+
 .step-note {
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1.5;
 }
 

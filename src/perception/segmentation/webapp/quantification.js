@@ -566,6 +566,15 @@ function initQuantificationPage() {
     showToast('JSON 已下载');
   });
 
+  // Step card info toggle
+  document.querySelectorAll('.step-info-toggle').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const card = btn.closest('.step-card');
+      card.classList.toggle('note-open');
+    });
+  });
+
   fetchRecords().catch((err) => {
     showToast(err.message || '量化页面初始化失败。', 'error');
     status(err.message || '量化页面初始化失败。');
