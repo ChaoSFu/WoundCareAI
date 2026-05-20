@@ -21,6 +21,8 @@ export function initLegacyAnnotator() {
     const refineBrushLabel = document.getElementById("refineBrushLabel");
     const refineOpacityEl = document.getElementById("refineOpacity");
     const refineOpacityLabel = document.getElementById("refineOpacityLabel");
+    const refineBrightnessEl = document.getElementById("refineBrightness");
+    const refineBrightnessLabel = document.getElementById("refineBrightnessLabel");
     const refineButtons = {
       paint: document.getElementById("refinePaintBtn"),
       erase: document.getElementById("refineEraseBtn"),
@@ -1524,6 +1526,11 @@ export function initLegacyAnnotator() {
     refineOpacityEl.oninput = () => {
       refineOpacityLabel.textContent = `${refineOpacityEl.value}%`;
       draw();
+    };
+    refineBrightnessEl.oninput = () => {
+      const v = refineBrightnessEl.value;
+      refineBrightnessLabel.textContent = `${v}%`;
+      canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
     };
     async function saveCurrentPrompt() {
       const record = currentRecord();
