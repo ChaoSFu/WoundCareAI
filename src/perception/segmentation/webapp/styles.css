@@ -89,6 +89,17 @@ h3 {
   color: var(--ink-soft);
 }
 
+.sam2-unavailable-hint {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(244, 161, 26, 0.08);
+  border: 1px solid rgba(244, 161, 26, 0.2);
+  color: #9a6000;
+  white-space: nowrap;
+}
+
 .flow-toggle-btn {
   margin-top: 6px;
   display: inline-flex;
@@ -334,7 +345,8 @@ main {
   text-transform: uppercase;
 }
 
-button:disabled { opacity: 0.48; cursor: wait; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.running:disabled { cursor: wait; }
 button,
 select,
 a.action-link,

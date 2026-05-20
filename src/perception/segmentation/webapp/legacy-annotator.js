@@ -16,6 +16,7 @@ export function initLegacyAnnotator() {
     const refineToolbar = document.getElementById("refineToolbar");
     const stepSavePromptBtn = document.getElementById("stepSavePromptBtn");
     const runSam2Btn = document.getElementById("runSam2Btn");
+    const sam2UnavailableHint = document.getElementById("sam2UnavailableHint");
     const refineBrushSizeEl = document.getElementById("refineBrushSize");
     const refineBrushLabel = document.getElementById("refineBrushLabel");
     const refineOpacityEl = document.getElementById("refineOpacity");
@@ -540,17 +541,17 @@ export function initLegacyAnnotator() {
 
     function setSam2ButtonsRunning(isRunning) {
       runSam2Btn.disabled = isRunning || !runtime.sam2?.enabled;
+      runSam2Btn.classList.toggle("running", isRunning);
       runSam2Btn.textContent = isRunning ? "SAM2 运行中..." : "运行 SAM2 预标注";
     }
 
     function updateSam2ButtonState() {
       const enabled = Boolean(runtime.sam2?.enabled);
       runSam2Btn.disabled = !enabled;
-      if (!enabled) {
-        runSam2Btn.title = "启动服务时需要设置 --sam2-checkpoint 或 SAM2_CHECKPOINT";
-      } else {
-        runSam2Btn.title = "使用当前 Prompt 对当前图片运行 SAM2 预标注";
-      }
+      runSam2Btn.title = enabled
+        ? "使用当前 Prompt 对当前图片运行 SAM2 预标注"
+        : "启动服务时需要设置 --sam2-checkpoint 或 SAM2_CHECKPOINT";
+      if (sam2UnavailableHint) sam2UnavailableHint.hidden = enabled;
     }
 
     function renderRecordCard(record, index) {
