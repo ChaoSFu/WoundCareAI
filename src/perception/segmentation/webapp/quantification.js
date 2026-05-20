@@ -17,7 +17,7 @@ function initQuantificationPage() {
   const prevBtn = document.getElementById('quantPrevBtn');
   const nextBtn = document.getElementById('quantNextBtn');
 
-  const image = new Image();
+  let image = new Image();
   let maskImage = null;
   let records = [];
   let currentIndex = 0;

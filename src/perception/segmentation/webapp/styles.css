@@ -1369,12 +1369,42 @@ code {
 }
 
 .layer-featured {
-  background: linear-gradient(160deg, rgba(240, 253, 247, 0.96) 0%, rgba(249, 251, 253, 0.9) 100%);
-  border-color: rgba(15, 159, 110, 0.2);
+  background: linear-gradient(160deg, rgba(220, 250, 238, 0.98) 0%, rgba(242, 250, 246, 0.95) 100%);
+  border-color: rgba(15, 159, 110, 0.32);
+  box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.07) inset;
+}
+
+.layer-featured .layer-badge {
+  background: linear-gradient(180deg, rgba(15, 159, 110, 0.22), rgba(15, 159, 110, 0.12));
+  color: var(--green-dark);
 }
 
 .layer-featured:hover {
-  border-color: rgba(15, 159, 110, 0.32);
+  border-color: rgba(15, 159, 110, 0.44);
+}
+
+.layer-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.layer-card-head .layer-badge {
+  margin-bottom: 0;
+}
+
+.layer-active-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.14);
+  color: var(--green-dark);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
 }
 
 .layer-badge,
