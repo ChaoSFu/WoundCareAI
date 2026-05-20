@@ -49,7 +49,12 @@
             </div>
             <h3>O / X / Y 双轴标定</h3>
             <div class="step-note-wrap">
-              <p class="step-note">点击直角尺原点、水平点、垂直点，输入真实 mm 距离，计算 scale_x / scale_y。</p>
+              <ul class="step-note-list">
+                <li><b>O</b> 直角尺的角顶（两轴交点）</li>
+                <li><b>X</b> 沿水平刻度方向选一点，与 O 有已知距离</li>
+                <li><b>Y</b> 沿垂直刻度方向选一点，与 O 有已知距离</li>
+                <li>距离越远、角度越接近 90°，精度越高</li>
+              </ul>
             </div>
           </div>
           <div id="quantStepMeasure" class="step-card">
@@ -59,7 +64,11 @@
             </div>
             <h3>面积 / 周长 / 长宽</h3>
             <div class="step-note-wrap">
-              <p class="step-note">按 scale_x / scale_y 计算 area、perimeter、max length、max width。</p>
+              <ul class="step-note-list">
+                <li>标定 → <code>calibrations/{id}.json</code></li>
+                <li>测量 → <code>measurements/{id}.json</code></li>
+                <li>汇总 → <code>measurements_summary.csv</code></li>
+              </ul>
             </div>
           </div>
         </div>
@@ -135,44 +144,6 @@
         <button id="resultDownloadBtn" class="primary" disabled>下载结果 JSON</button>
       </section>
 
-      <section class="quant-bottom-grid">
-        <section class="card quant-card">
-          <div class="step-kicker">标定说明</div>
-          <h2>如何放置 O / X / Y</h2>
-          <ul class="bullet-list">
-            <li><b>O 原点</b>：直角尺的角顶（两轴交点）</li>
-            <li><b>X 轴点</b>：沿水平刻度方向选一点，与 O 有已知距离</li>
-            <li><b>Y 轴点</b>：沿垂直刻度方向选一点，与 O 有已知距离</li>
-            <li>距离越远、角度越接近 90°，标定精度越高</li>
-          </ul>
-        </section>
-        <section class="card quant-card">
-          <div class="step-kicker">输出文件</div>
-          <h2>自动保存位置</h2>
-          <ul class="bullet-list">
-            <li>标定结果 → <code>quantification/calibrations/{image_id}.json</code></li>
-            <li>测量结果 → <code>quantification/measurements/{image_id}.json</code></li>
-            <li>汇总表格 → <code>quantification/measurements_summary.csv</code></li>
-          </ul>
-        </section>
-        <section class="card quant-card">
-          <div class="step-kicker">结构化输出</div>
-          <h2>结果示例</h2>
-          <pre class="schema-preview">{
-  "measurement": {
-    "area_cm2": 0.52,
-    "perimeter_cm": 3.31,
-    "max_length_cm": 1.20,
-    "max_width_cm": 0.80
-  },
-  "calibration": {
-    "scale_x_mm_per_pixel": 0.098,
-    "scale_y_mm_per_pixel": 0.101,
-    "quality_score": 0.92
-  }
-}</pre>
-        </section>
-      </section>
     </main>
   </div>
   <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>

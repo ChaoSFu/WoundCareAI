@@ -292,7 +292,7 @@ main {
 }
 
 .step-card.note-open .step-note-wrap {
-  max-height: 100px;
+  max-height: 160px;
   margin-top: 6px;
 }
 
@@ -301,6 +301,22 @@ main {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.step-note-list {
+  margin: 0;
+  padding-left: 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.step-note-list code {
+  font-size: 11px;
+  background: rgba(15, 159, 110, 0.08);
+  border-radius: 4px;
+  padding: 1px 4px;
+  color: var(--green-dark);
 }
 
 .step-info {
