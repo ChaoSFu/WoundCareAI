@@ -317,6 +317,26 @@ main {
   box-shadow: 0 0 0 3px rgba(44, 109, 242, 0.14);
 }
 
+/* Last column: align tooltip to right edge to avoid viewport overflow */
+.workflow .step-card:last-child .step-info::after {
+  left: auto;
+  right: 0;
+  transform: translateY(-6px);
+}
+.workflow .step-card:last-child .step-info::before {
+  left: auto;
+  right: 7px;
+  transform: translateY(-6px) rotate(45deg);
+}
+.workflow .step-card:last-child .step-info:hover::after,
+.workflow .step-card:last-child .step-info:focus-visible::after {
+  transform: translateY(0);
+}
+.workflow .step-card:last-child .step-info:hover::before,
+.workflow .step-card:last-child .step-info:focus-visible::before {
+  transform: translateY(0) rotate(45deg);
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
