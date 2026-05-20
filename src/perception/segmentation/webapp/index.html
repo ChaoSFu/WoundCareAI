@@ -11,7 +11,7 @@
     <div class="header-copy">
       <div class="eyebrow">WoundCareAI Workspace</div>
       <h1>伤口智能分析工作台</h1>
-      <p class="home-lead">把创面图像、结构化记录、AI 分析和长期随访串成一条连续业务流程，让伤口评估更稳定，记录更规范，后续报告和趋势判断更容易落地。</p>
+      <p class="home-lead">围绕伤口照护场景，把图像采集、临床判断、结构化记录、报告输出和多次随访串成一条连续业务链路，帮助团队把评估做得更一致，把沟通做得更顺畅。</p>
     </div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill active" href="/">项目总览</a>
@@ -24,14 +24,13 @@
     <section class="card overview-hero">
       <div class="overview-hero-copy">
         <div class="step-kicker">Clinical Product Story</div>
-        <h2>看准伤口，量清变化</h2>
-        <p class="hint">根据 README 中的平台定义，这不是单个模型页面，而是一套围绕临床场景组织起来的数字伤口评估平台：上游负责把图像变成可信伤口区域，中游负责把像素换成真实指标，下游再支撑报告生成、照护建议和随访分析。</p>
+        <h2>从一次拍照，走到一次完整照护决策</h2>
+        <p class="hint">这个工作台关注的是一条完整业务链路：让图像先成为可讨论的临床输入，再被整理成统一记录，继续生成报告与建议，最终沉淀为可持续比较的随访结果。</p>
         <div class="overview-chip-row">
-          <span class="overview-chip">图像采集</span>
-          <span class="overview-chip">AI 感知</span>
-          <span class="overview-chip">结构化记录</span>
-          <span class="overview-chip">临床解释</span>
-          <span class="overview-chip">长期随访</span>
+          <span class="overview-chip">图像感知</span>
+          <span class="overview-chip">结构化表示</span>
+          <span class="overview-chip">LLM 报告/建议</span>
+          <span class="overview-chip">纵向随访分析</span>
         </div>
         <div class="overview-actions">
           <a class="primary-entry" href="/segmentation">进入分割标注</a>
@@ -40,12 +39,12 @@
       </div>
       <div class="overview-hero-media">
         <figure class="overview-photo overview-photo-main">
-          <img src="https://images.unsplash.com/photo-1681644399446-8dc9110cc29a?auto=format&fit=crop&w=1080&q=80" alt="临床伤口照护近景" />
-          <figcaption>真实临床现场里，图像质量、标尺位置和人工复核共同决定量化结果的可信度。</figcaption>
+          <img src="/static/assets/hero-clinical-team.jpg" alt="单人医护人员在医院走廊使用平板" />
+          <figcaption>临床现场的第一步，是让单次观察被清晰接住，并进入后续判断与记录流程。</figcaption>
         </figure>
-        <figure class="overview-photo overview-photo-side">
-          <img src="https://images.unsplash.com/photo-1636633762833-5d1658f1e29b?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&ixid=M3w3MjUzNDh8MHwxfHNlYXJjaHw0fHxtZWRpY2FsJTIwYW5hbHl0aWNzJTIwYWJzdHJhY3QlMjBibHVlJTIwYmFja2dyb3VuZHxlbnwwfHx8fDE3Nzk0MjMxMzd8MA&ixlib=rb-4.1.0&q=80&w=1080" alt="测量工具与尺子细节" />
-          <figcaption>标尺标定是把“看起来差不多”变成“可以落到厘米和平方厘米”的关键步骤。</figcaption>
+        <figure class="overview-photo overview-photo-support">
+          <img src="/static/assets/workflow-collab.jpg" alt="单人医护人员在医院走廊查看数字信息" />
+          <figcaption>当观察结果能够被及时查看、及时补充，后续结构化记录和交接沟通就会顺很多。</figcaption>
         </figure>
       </div>
     </section>
@@ -59,53 +58,53 @@
       </div>
       <div class="platform-focus">
         <span>当前落地重点</span>
-        <p>伤口边界确认已形成稳定入口，定量分析正在补齐。平台会先让上游感知和中游结构化记录形成闭环，再自然衔接到报告生成与纵向随访。</p>
+        <p>四层不是孤立模块，而是同一条业务链上的前后节点：越靠前越接近现场观察，越靠后越接近跨人群、跨时间和跨场景的管理决策。</p>
       </div>
       <div class="layer-grid">
         <article class="layer-card layer-perception layer-featured">
           <div class="layer-badge">01</div>
-          <h3>AI 感知模块</h3>
-          <p class="hint">负责从图片中得到伤口边界、几何量化、组织组成和外观估计，是整个平台最贴近图像的一层，也是当前最成熟、最先落地的能力。</p>
+          <h3>图像感知</h3>
+          <p class="hint">这是业务流程的入口。它的职责是把拍摄得到的图像转化为更稳定、更可复核的临床观察基础，让后续讨论建立在相对一致的视觉事实之上。</p>
           <ul class="bullet-list compact-list">
-            <li>已形成伤口分割、人工精修与复核闭环</li>
-            <li>正在推进双轴标定与面积、周长、长宽定量</li>
-            <li>后续可扩展组织成分与外观分析</li>
+            <li>帮助团队先确认“看到的到底是什么”</li>
+            <li>降低不同拍摄条件带来的理解偏差</li>
+            <li>为后续记录、报告和随访提供统一起点</li>
           </ul>
         </article>
         <article class="layer-card layer-schema">
           <div class="layer-badge">02</div>
-          <h3>结构化表示层</h3>
-          <p class="hint">把创面边界、标定参数和测量结果变成统一 JSON 记录，让后续报告、审计和随访分析都建立在一致的数据口径上。</p>
+          <h3>结构化表示</h3>
+          <p class="hint">当观察结果被整理成统一字段后，跨人员、跨时间、跨系统的沟通成本会明显下降。它让“怎么描述这次评估”不再依赖个人习惯。</p>
           <ul class="bullet-list compact-list">
-            <li>统一 wound schema</li>
-            <li>模型输出和人工复核共存</li>
-            <li>方便追踪每次修正来源</li>
+            <li>把关键观察项统一成标准语言</li>
+            <li>让人工判断与系统输出可以放在一起对照</li>
+            <li>为报告、质控和审计保留可追溯依据</li>
           </ul>
         </article>
         <article class="layer-card layer-llm">
           <div class="layer-badge">03</div>
-          <h3>LLM 模块</h3>
-          <p class="hint">基于结构化结果生成报告、照护建议和风险摘要，把算法输出翻译成临床团队更容易使用的表达方式。</p>
+          <h3>LLM 报告/建议</h3>
+          <p class="hint">这一层更关注“怎么把信息讲给人听”。它把结构化结果组织成临床团队容易消费的摘要、报告和建议草稿，减少重复整理与转述。</p>
           <ul class="bullet-list compact-list">
-            <li>自动报告草稿</li>
-            <li>照护建议与复盘说明</li>
-            <li>减少人工整理负担</li>
+            <li>加快报告成稿和交接沟通</li>
+            <li>把关键信息浓缩成更易读的结论</li>
+            <li>支持照护建议、风险提示和复盘说明</li>
           </ul>
         </article>
         <article class="layer-card layer-longitudinal">
           <div class="layer-badge">04</div>
-          <h3>纵向分析模块</h3>
-          <p class="hint">把不同时间点的图像和量化结果串起来，帮助团队看到创面是缩小、停滞还是恶化，并支持随访对比。</p>
+          <h3>纵向随访分析</h3>
+          <p class="hint">真正的业务价值不只在单次评估，而在于连续观察。它把多次记录串成时间轴，帮助团队识别改善、停滞和风险变化。</p>
           <ul class="bullet-list compact-list">
-            <li>面积与周长趋势</li>
-            <li>伤口外观阶段变化</li>
-            <li>异常变化提醒</li>
+            <li>支持同一伤口跨时间点对比</li>
+            <li>帮助判断变化趋势而不是只看单帧结果</li>
+            <li>让随访计划和干预调整更有依据</li>
           </ul>
         </article>
       </div>
       <div class="review-band">
         <div class="review-band-kicker">Human-in-the-loop Review</div>
-        <p>人工复核贯穿整个流程：在感知阶段修正 mask，在定量阶段确认标尺与质量控制，在最终输出阶段审核报告与随访解释。</p>
+        <p>人工复核不是附加步骤，而是贯穿全流程的安全带。无论是图像判断、结构化记录、报告输出还是随访解释，最终都需要回到临床团队的确认与共识。</p>
       </div>
     </section>
 
@@ -114,59 +113,39 @@
         <div class="section-head overview-section-head">
           <div>
             <div class="step-kicker">Clinical Journey</div>
-            <h2>临床使用路径</h2>
+            <h2>业务闭环如何发生</h2>
           </div>
+          <p class="section-side-note">平台不是把一次分析做得更炫，而是把一次记录变成可以被持续使用、持续比较、持续追踪的工作流资产。</p>
+        </div>
+        <div class="journey-intro">
+          <figure class="journey-visual">
+            <img src="/static/assets/hero-analytics.jpg" alt="单人医护人员查看带有数字信息的平板" />
+          </figure>
+          <p class="hint">当图像观察、结构化记录、报告输出和时间序列比较被统一到一个界面中，团队的注意力就能从“信息散落在哪里”回到“这次该如何判断、如何行动、如何追踪结果”。</p>
         </div>
         <div class="journey-grid">
           <article class="journey-step">
             <div class="journey-index">A</div>
-            <h3>病例与图像进入系统</h3>
-            <p class="hint">整理拍摄图像、随访时间点和基础病例上下文，保证后续每张图都能被追溯到正确患者与时间序列。</p>
+            <h3>图像进入工作台</h3>
+            <p class="hint">现场拍摄、基础信息补充和时间点归档，是后续所有判断的入口。先确保图像和上下文被正确接住，后面的分析才有意义。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">B</div>
-            <h3>得到可信伤口区域</h3>
-            <p class="hint">通过 Prompt 标注、SAM2 预标注和人工精修，获得稳定的 wound mask，为定量分析奠定基础。</p>
+            <h3>形成统一观察口径</h3>
+            <p class="hint">图像感知把复杂现场压缩成更一致的观察结果，帮助不同角色在同一张图上建立相近理解，而不是各自凭经验解读。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">C</div>
-            <h3>得到可解释的几何指标</h3>
-            <p class="hint">结合 L 型直角尺进行双轴标定，把像素换成真实长度和面积，输出面积、周长、长径、宽径与质量控制结果。</p>
+            <h3>沉淀为结构化记录</h3>
+            <p class="hint">当观察结果被写入统一字段后，病历补充、团队交接、报告生成和后续复盘都能围绕同一份结构化事实展开。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">D</div>
-            <h3>进入报告与随访分析</h3>
-            <p class="hint">把结构化结果继续交给 LLM 和纵向分析模块，用于报告生成、风险提示以及多时间点趋势追踪。</p>
+            <h3>输出建议并追踪变化</h3>
+            <p class="hint">LLM 报告和随访分析把一次记录延伸成持续管理：前者帮助更快表达结论，后者帮助在多次观察中读懂趋势。</p>
           </article>
         </div>
       </section>
-    </section>
-
-    <section class="card overview-section docs-shelf-card">
-      <div class="section-head overview-section-head">
-        <div>
-          <div class="step-kicker">Reading Guide</div>
-          <h2>文档阅读顺序</h2>
-        </div>
-      </div>
-      <div class="docs-shelf">
-        <article class="docs-shelf-item">
-          <h3>1. 平台全景</h3>
-          <p class="hint">先看 <code>/Users/chao/code/codex/WoundCareAI/README.md</code>，理解四层架构、关键模块和项目整体边界。</p>
-        </article>
-        <article class="docs-shelf-item">
-          <h3>2. 量化路线</h3>
-          <p class="hint">再看 <code>/Users/chao/code/codex/WoundCareAI/docs/perception/quantification/ai_enabled_wound_quantification_plan.md</code>，理解为什么当前优先做半自动双轴标定。</p>
-        </article>
-        <article class="docs-shelf-item">
-          <h3>3. 数据与接口口径</h3>
-          <p class="hint">接着看 schema 与 API 文档，把 calibration、measurement 和页面交互统一到同一语言体系下。</p>
-        </article>
-        <article class="docs-shelf-item">
-          <h3>4. 落地清单</h3>
-          <p class="hint">最后看 implementation checklist，把业务目标拆成可以逐步推进的开发任务。</p>
-        </article>
-      </div>
     </section>
   </main>
 </body>
