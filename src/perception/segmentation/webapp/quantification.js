@@ -6,6 +6,8 @@ function initQuantificationPage() {
   const toastHost = document.getElementById('toastHost');
   const opacityEl = document.getElementById('quantOpacity');
   const opacityLabel = document.getElementById('quantOpacityLabel');
+  const brightnessEl = document.getElementById('quantBrightness');
+  const brightnessLabel = document.getElementById('quantBrightnessLabel');
   const refinedBtn = document.getElementById('quantMaskRefinedBtn');
   const sam2Btn = document.getElementById('quantMaskSam2Btn');
   const openImageBtn = document.getElementById('quantOpenImageBtn');
@@ -551,6 +553,12 @@ function initQuantificationPage() {
   opacityEl.addEventListener('input', () => {
     opacityLabel.textContent = `${opacityEl.value}%`;
     draw();
+  });
+
+  brightnessEl.addEventListener('input', () => {
+    const v = brightnessEl.value;
+    brightnessLabel.textContent = `${v}%`;
+    canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
   });
 
   resultDownloadBtn.addEventListener('click', () => {
