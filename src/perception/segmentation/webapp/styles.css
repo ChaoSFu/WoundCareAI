@@ -827,7 +827,7 @@ code {
 
 .quant-body {
   overflow: auto;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto;
 }
 
 .home-header {
@@ -964,10 +964,14 @@ code {
 
 .quant-layout main {
   grid-template-rows: auto auto auto;
+  overflow: visible;
+  height: auto;
 }
 
 .quant-workspace {
   grid-template-rows: auto auto auto auto auto auto;
+  overflow: visible;
+  height: auto;
 }
 
 .schema-preview {
