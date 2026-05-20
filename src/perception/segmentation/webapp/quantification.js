@@ -555,11 +555,13 @@ function initQuantificationPage() {
     draw();
   });
 
-  brightnessEl.addEventListener('input', () => {
+  function applyBrightness() {
     const v = brightnessEl.value;
     brightnessLabel.textContent = `${v}%`;
     canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
-  });
+  }
+  brightnessEl.addEventListener('input', applyBrightness);
+  applyBrightness(); // apply default on load
 
   resultDownloadBtn.addEventListener('click', () => {
     const data = resultDownloadBtn._data || currentMeasurement;

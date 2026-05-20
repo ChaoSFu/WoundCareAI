@@ -1527,11 +1527,13 @@ export function initLegacyAnnotator() {
       refineOpacityLabel.textContent = `${refineOpacityEl.value}%`;
       draw();
     };
-    refineBrightnessEl.oninput = () => {
+    function applyRefineBrightness() {
       const v = refineBrightnessEl.value;
       refineBrightnessLabel.textContent = `${v}%`;
       canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
-    };
+    }
+    refineBrightnessEl.oninput = applyRefineBrightness;
+    applyRefineBrightness(); // apply default on load
     async function saveCurrentPrompt() {
       const record = currentRecord();
       const response = await fetch("/api/prompts", {
