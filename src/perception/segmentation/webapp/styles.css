@@ -963,15 +963,27 @@ code {
 }
 
 .quant-layout main {
-  grid-template-rows: auto auto auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   overflow: visible;
   height: auto;
+  min-height: 0;
+}
+
+.quant-layout .quant-result-panel,
+.quant-layout .quant-bottom-grid {
+  flex-shrink: 0;
 }
 
 .quant-workspace {
-  grid-template-rows: auto auto auto auto auto auto;
-  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   height: auto;
+  min-height: auto;
+  overflow: hidden;
+  flex-shrink: 0;
 }
 
 .schema-preview {
