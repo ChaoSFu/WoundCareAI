@@ -163,7 +163,10 @@ function initQuantificationPage() {
     canvas.width = naturalWidth;
     canvas.height = naturalHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const bv = Number(brightnessEl.value);
+    if (bv !== 100) ctx.filter = `brightness(${bv}%)`;
     ctx.drawImage(image, 0, 0, naturalWidth, naturalHeight);
+    ctx.filter = 'none';
     if (maskImage?.complete && maskImage.naturalWidth > 0) {
       ctx.save();
       ctx.globalAlpha = Number(opacityEl.value) / 100;
@@ -555,13 +558,10 @@ function initQuantificationPage() {
     draw();
   });
 
-  function applyBrightness() {
-    const v = brightnessEl.value;
-    brightnessLabel.textContent = `${v}%`;
-    canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
-  }
-  brightnessEl.addEventListener('input', applyBrightness);
-  applyBrightness(); // apply default on load
+  brightnessEl.addEventListener('input', () => {
+    brightnessLabel.textContent = `${brightnessEl.value}%`;
+    draw();
+  });
 
   resultDownloadBtn.addEventListener('click', () => {
     const data = resultDownloadBtn._data || currentMeasurement;

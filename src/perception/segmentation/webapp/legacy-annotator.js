@@ -358,19 +358,26 @@ export function initLegacyAnnotator() {
       jsonBox.value = JSON.stringify(prompt, null, 2);
     }
 
-    function drawOriginalScene(offsetX) {
+    function drawBaseImage(offsetX) {
+      const bv = Number(refineBrightnessEl?.value || 100);
+      if (bv !== 100) ctx.filter = `brightness(${bv}%)`;
       ctx.drawImage(image, offsetX, 0);
+      ctx.filter = 'none';
+    }
+
+    function drawOriginalScene(offsetX) {
+      drawBaseImage(offsetX);
     }
 
     function drawAnnotationScene(offsetX) {
-      ctx.drawImage(image, offsetX, 0);
+      drawBaseImage(offsetX);
       drawBox(prompt.bounding_box, "#f59f00", "Box", offsetX);
       if (draftBox) drawBox(draftBox, "#ffdd57", "Draft", offsetX);
       prompt.points.forEach((point) => drawPoint(point.x, point.y, point.is_positive, offsetX));
     }
 
     function drawResultScene(offsetX, { showPrompt = true } = {}) {
-      ctx.drawImage(image, offsetX, 0);
+      drawBaseImage(offsetX);
       if (sam2Mask?.complete && sam2Mask.naturalWidth > 0) {
         drawMaskOverlay(sam2Mask, offsetX, "#00b8d4", currentMaskOverlayAlpha());
       } else {
@@ -383,7 +390,7 @@ export function initLegacyAnnotator() {
     }
 
     function drawRefinedResultScene(offsetX) {
-      ctx.drawImage(image, offsetX, 0);
+      drawBaseImage(offsetX);
       if (refinedMask?.complete && refinedMask.naturalWidth > 0) {
         drawMaskOverlay(refinedMask, offsetX, "#00b8d4", currentMaskOverlayAlpha());
       } else {
@@ -392,7 +399,7 @@ export function initLegacyAnnotator() {
     }
 
     function drawRefineScene(offsetX) {
-      ctx.drawImage(image, offsetX, 0);
+      drawBaseImage(offsetX);
       if (!refineMaskReady) {
         drawNoMaskNotice(offsetX, "当前 mask 尚未加载");
         return;
@@ -1527,13 +1534,10 @@ export function initLegacyAnnotator() {
       refineOpacityLabel.textContent = `${refineOpacityEl.value}%`;
       draw();
     };
-    function applyRefineBrightness() {
-      const v = refineBrightnessEl.value;
-      refineBrightnessLabel.textContent = `${v}%`;
-      canvas.style.filter = v === '100' ? '' : `brightness(${v}%)`;
-    }
-    refineBrightnessEl.oninput = applyRefineBrightness;
-    applyRefineBrightness(); // apply default on load
+    refineBrightnessEl.oninput = () => {
+      refineBrightnessLabel.textContent = `${refineBrightnessEl.value}%`;
+      draw();
+    };
     async function saveCurrentPrompt() {
       const record = currentRecord();
       const response = await fetch("/api/prompts", {
