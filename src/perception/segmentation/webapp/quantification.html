@@ -10,8 +10,8 @@
   <header>
     <div class="header-copy">
       <div class="eyebrow">AI-Enabled Wound Quantification</div>
-      <h1>伤口定量分析 Phase 1 工作台</h1>
-      <div class="hint">当前按 Phase 1 路线开始开发：先做高质量 mask 复用、半自动双轴标定、各向异性几何定量与结构化输出。</div>
+      <h1>伤口定量分析工作台</h1>
+      <div class="hint">半自动双轴标尺标定 → 几何定量计算（面积 / 周长 / 长宽）→ 结构化结果输出。</div>
     </div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill" href="/">项目总览</a>
@@ -32,31 +32,48 @@
     <main>
       <section class="card workspace-card quant-workspace">
         <div class="workflow quant-workflow">
-          <div class="step-card active">
-            <div class="step-kicker">Phase 1 · 输入准备</div>
-            <h3>原图 + 可用 mask</h3>
-            <p class="step-note">优先复用 Web 精修 mask；若没有，再回退到 SAM2 预标注结果。</p>
+          <div id="quantStepInput" class="step-card active">
+            <div class="step-kicker">Step 1 · 输入准备</div>
+            <h3>原图 + Mask</h3>
+            <p class="step-note">优先复用 Web 精修 mask；若无则回退到 SAM2 预标注。</p>
           </div>
-          <div class="step-card">
-            <div class="step-kicker">Phase 1 · 标尺标定</div>
+          <div id="quantStepCalib" class="step-card">
+            <div class="step-kicker">Step 2 · 标尺标定</div>
             <h3>O / X / Y 双轴标定</h3>
-            <p class="step-note">下一步将支持点击直角尺原点、水平点、垂直点，并输入真实毫米距离。</p>
+            <p class="step-note">点击直角尺原点、水平点、垂直点，输入真实 mm 距离，计算 scale_x / scale_y。</p>
           </div>
-          <div class="step-card">
-            <div class="step-kicker">Phase 1 · 几何定量</div>
+          <div id="quantStepMeasure" class="step-card">
+            <div class="step-kicker">Step 3 · 几何定量</div>
             <h3>面积 / 周长 / 长宽</h3>
-            <p class="step-note">在 calibration 完成后，按 scale_x / scale_y 计算 area、perimeter、max length、max width。</p>
+            <p class="step-note">按 scale_x / scale_y 计算 area、perimeter、max length、max width。</p>
           </div>
         </div>
+
         <div class="toolbar">
           <span class="toolbar-label">量化工具</span>
-          <button id="quantMaskRefinedBtn" class="active">优先 Web 精修 mask</button>
-          <button id="quantMaskSam2Btn">仅使用 SAM2 mask</button>
+          <button id="quantMaskRefinedBtn" class="active">优先精修 mask</button>
+          <button id="quantMaskSam2Btn">仅用 SAM2 mask</button>
           <button id="quantOpenImageBtn">打开原图</button>
           <button id="quantOpenMaskBtn">打开当前 mask</button>
-          <button id="quantCalibrationBtn" disabled>开始标尺标定（开发中）</button>
-          <button id="quantMeasureBtn" disabled>执行定量计算（开发中）</button>
+          <button id="quantCalibrationBtn">开始标尺标定</button>
+          <button id="quantMeasureBtn" disabled>执行定量计算</button>
         </div>
+
+        <div id="calibrationToolbar" class="toolbar mode-toolbar" aria-hidden="true">
+          <span class="toolbar-label">标尺标定</span>
+          <span class="tool-group">
+            <button id="calibOriginBtn" class="active">设置 O 原点</button>
+            <button id="calibXBtn">设置 X 轴点</button>
+            <button id="calibYBtn">设置 Y 轴点</button>
+          </span>
+          <label class="field">O→X 实测 <input id="calibRealXInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
+          <label class="field">O→Y 实测 <input id="calibRealYInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
+          <button id="calibComputeBtn" disabled>计算标定</button>
+          <button id="calibSaveBtn" class="primary" disabled>保存标定</button>
+          <button id="calibClearBtn" class="warn">清除点位</button>
+          <button id="calibExitBtn">退出标定</button>
+        </div>
+
         <div class="toolbar">
           <span class="toolbar-label">公共工具</span>
           <button id="quantFitBtn">适配窗口</button>
@@ -67,35 +84,65 @@
           <button id="quantNextBtn">下一张</button>
           <label class="field">Mask 透明度 <input id="quantOpacity" type="range" min="10" max="85" value="85" /> <span id="quantOpacityLabel">85%</span></label>
         </div>
+
         <div id="quantStatus" class="status"></div>
         <div class="canvas-wrap">
           <canvas id="quantCanvas"></canvas>
         </div>
       </section>
+
+      <section id="quantResultPanel" class="card quant-result-panel" hidden>
+        <div class="step-kicker">定量结果</div>
+        <h2>几何测量结果</h2>
+        <div class="result-metrics-grid">
+          <div class="result-metric">
+            <div class="result-metric-value" id="resultArea">—</div>
+            <div class="result-metric-label">面积</div>
+            <div class="result-metric-unit">cm²</div>
+          </div>
+          <div class="result-metric">
+            <div class="result-metric-value" id="resultPerimeter">—</div>
+            <div class="result-metric-label">周长</div>
+            <div class="result-metric-unit">cm</div>
+          </div>
+          <div class="result-metric">
+            <div class="result-metric-value" id="resultLength">—</div>
+            <div class="result-metric-label">最大长度</div>
+            <div class="result-metric-unit">cm</div>
+          </div>
+          <div class="result-metric">
+            <div class="result-metric-value" id="resultWidth">—</div>
+            <div class="result-metric-label">最大宽度</div>
+            <div class="result-metric-unit">cm</div>
+          </div>
+        </div>
+        <p class="result-calib-note" id="resultCalibNote"></p>
+        <button id="resultDownloadBtn" class="primary" disabled>下载结果 JSON</button>
+      </section>
+
       <section class="quant-bottom-grid">
         <section class="card quant-card">
-          <div class="step-kicker">当前开发切片</div>
-          <h2>已接入的页面骨架</h2>
+          <div class="step-kicker">标定说明</div>
+          <h2>如何放置 O / X / Y</h2>
           <ul class="bullet-list">
-            <li>图像列表与原图预览</li>
-            <li>mask 来源切换：`web_refined` / `sam2`</li>
-            <li>mask overlay + 统一透明度控制</li>
-            <li>Phase 1 标尺标定与定量卡片占位</li>
+            <li><b>O 原点</b>：直角尺的角顶（两轴交点）</li>
+            <li><b>X 轴点</b>：沿水平刻度方向选一点，与 O 有已知距离</li>
+            <li><b>Y 轴点</b>：沿垂直刻度方向选一点，与 O 有已知距离</li>
+            <li>距离越远、角度越接近 90°，标定精度越高</li>
           </ul>
         </section>
         <section class="card quant-card">
-          <div class="step-kicker">下一步实现</div>
-          <h2>Phase 1 工程任务</h2>
+          <div class="step-kicker">输出文件</div>
+          <h2>自动保存位置</h2>
           <ul class="bullet-list">
-            <li>新增 O / X / Y 标定模式与点位保存</li>
-            <li>实现 `scale_x_mm_per_pixel` / `scale_y_mm_per_pixel`</li>
-            <li>在 <code>src/perception/quantification.py</code> 中落地 area / perimeter / 长宽计算</li>
-            <li>保存 calibration JSON、measurement JSON 和 CSV 汇总</li>
+            <li>标定结果 → <code>quantification/calibrations/{image_id}.json</code></li>
+            <li>测量结果 → <code>quantification/measurements/{image_id}.json</code></li>
+            <li>汇总表格 → <code>quantification/measurements_summary.csv</code></li>
           </ul>
         </section>
         <section class="card quant-card">
           <div class="step-kicker">结构化输出</div>
-          <h2>目标结果示例</h2>
+          <h2>结果示例</h2>
           <pre class="schema-preview">{
   "measurement": {
     "area_cm2": 0.52,
@@ -104,7 +151,6 @@
     "max_width_cm": 0.80
   },
   "calibration": {
-    "method": "semi_auto_dual_axis_l_ruler",
     "scale_x_mm_per_pixel": 0.098,
     "scale_y_mm_per_pixel": 0.101,
     "quality_score": 0.92

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import json
 import logging
 import os
@@ -90,6 +91,7 @@ class AnnotationServerState:
         sam2_model_config: Path | None,
         sam2_device: str,
         import_output_dir: Path,
+        quant_dir: Path | None = None,
     ) -> None:
         self.manifest_path = manifest_path
         self.refined_output_dir = refined_output_dir
@@ -101,6 +103,7 @@ class AnnotationServerState:
         self.sam2_model_config = sam2_model_config
         self.sam2_device = sam2_device
         self.import_output_dir = import_output_dir
+        self.quant_dir = quant_dir or (refined_output_dir.parent.parent / "quantification")
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
@@ -133,6 +136,8 @@ class AnnotationServerState:
                 "has_web_refined_mask": self.web_refined_mask_path(record.image_id).exists(),
                 "has_web_refined_polygon": self.web_refined_polygon_path(record.image_id).exists(),
                 "has_sam2_polygon": self.polygon_path_for(record.image_id, "sam2", require_exists=False).exists(),
+                "has_calibration": self._calibration_path(record.image_id).exists(),
+                "has_measurement": self._measurement_path(record.image_id).exists(),
                 "is_imported": is_imported,
                 "can_delete": is_imported,
                 "source_filename": image_path.name,
@@ -171,6 +176,103 @@ class AnnotationServerState:
 
     def web_refined_polygon_path(self, image_id: str) -> Path:
         return self.refined_output_dir / f"{image_id}.polygon.json"
+
+    def _calibration_path(self, image_id: str) -> Path:
+        return self.quant_dir / "calibrations" / f"{image_id}.json"
+
+    def _measurement_path(self, image_id: str) -> Path:
+        return self.quant_dir / "measurements" / f"{image_id}.json"
+
+    def load_calibration(self, image_id: str) -> dict[str, object] | None:
+        path = self._calibration_path(image_id)
+        if not path.exists():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def save_calibration(self, image_id: str, calibration: dict[str, object]) -> Path:
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        path = self._calibration_path(image_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            json.dump(calibration, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            tmp = Path(fh.name)
+        tmp.replace(path)
+        return path
+
+    def load_measurement(self, image_id: str) -> dict[str, object] | None:
+        path = self._measurement_path(image_id)
+        if not path.exists():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def compute_and_save_measurement(self, image_id: str, mask_kind: str) -> dict[str, object]:
+        try:
+            import numpy as np
+            from PIL import Image as PILImage
+        except ImportError as exc:
+            raise RuntimeError("numpy and Pillow are required for measurement.") from exc
+        from ..quantification import compute_measurements
+
+        calibration = self.load_calibration(image_id)
+        if calibration is None:
+            raise ValueError(f"No calibration for {image_id}. Please calibrate first.")
+
+        mask_path = self.mask_path_for(image_id, mask_kind)
+        mask_img = PILImage.open(mask_path).convert("L")
+        mask_array = np.array(mask_img) > 127
+
+        measurements = compute_measurements(
+            mask_array,
+            float(calibration["scale_x_mm_per_pixel"]),
+            float(calibration["scale_y_mm_per_pixel"]),
+        )
+        result: dict[str, object] = {
+            "image_id": image_id,
+            "mask_kind": mask_kind,
+            "mask_path": str(mask_path),
+            "measurement": measurements,
+            "calibration": calibration,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        path = self._measurement_path(image_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            json.dump(result, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            tmp = Path(fh.name)
+        tmp.replace(path)
+        self._append_measurement_csv(result)
+        return result
+
+    def _append_measurement_csv(self, result: dict[str, object]) -> None:
+        csv_path = self.quant_dir / "measurements_summary.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not csv_path.exists()
+        m = result["measurement"]
+        c = result["calibration"]
+        with csv_path.open("a", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=[
+                "image_id", "timestamp", "mask_kind",
+                "area_cm2", "perimeter_cm", "max_length_cm", "max_width_cm",
+                "scale_x_mm_per_pixel", "scale_y_mm_per_pixel",
+            ])
+            if write_header:
+                writer.writeheader()
+            writer.writerow({
+                "image_id": result["image_id"],
+                "timestamp": result["timestamp"],
+                "mask_kind": result["mask_kind"],
+                "area_cm2": m["area_cm2"],
+                "perimeter_cm": m["perimeter_cm"],
+                "max_length_cm": m["max_length_cm"],
+                "max_width_cm": m["max_width_cm"],
+                "scale_x_mm_per_pixel": c["scale_x_mm_per_pixel"],
+                "scale_y_mm_per_pixel": c["scale_y_mm_per_pixel"],
+            })
 
     def polygon_path_for(self, image_id: str, kind: str, *, require_exists: bool = True) -> Path:
         if kind == "web_refined":
@@ -516,6 +618,40 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             _raise_bad_request(exc)
         return FileResponse(mask_path)
 
+    @app.get("/api/calibration")
+    def get_calibration(image_id: str) -> JSONResponse:
+        calibration = state.load_calibration(image_id)
+        return JSONResponse({"image_id": image_id, "calibration": calibration})
+
+    @app.post("/api/calibration")
+    async def save_calibration(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            image_id = str(payload["image_id"])
+            calibration = payload["calibration"]
+            if image_id not in state.record_by_image_id:
+                raise ValueError(f"Unknown image_id: {image_id}")
+            state.save_calibration(image_id, calibration)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse({"status": "saved", "image_id": image_id, "calibration": calibration})
+
+    @app.get("/api/measurement")
+    def get_measurement(image_id: str) -> JSONResponse:
+        measurement = state.load_measurement(image_id)
+        return JSONResponse({"image_id": image_id, "measurement": measurement})
+
+    @app.post("/api/measurement")
+    async def run_measurement(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            image_id = str(payload["image_id"])
+            mask_kind = str(payload.get("mask_kind", "web_refined"))
+            result = state.compute_and_save_measurement(image_id, mask_kind)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
+
     @app.get("/polygon")
     def get_polygon(image_id: str, kind: str = "sam2") -> JSONResponse:
         try:
@@ -541,6 +677,7 @@ def build_app(
     sam2_model_config: Path | None,
     sam2_device: str,
     import_output_dir: Path,
+    quant_dir: Path | None = None,
 ) -> FastAPI:
     state = AnnotationServerState(
         manifest_path,
@@ -554,6 +691,7 @@ def build_app(
         sam2_model_config,
         sam2_device,
         import_output_dir,
+        quant_dir,
     )
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
@@ -608,6 +746,12 @@ def parse_args() -> argparse.Namespace:
         default=Path("data/processed/segmentation/imported_images"),
         help="Directory where images imported from the web UI are stored.",
     )
+    parser.add_argument(
+        "--quant-dir",
+        type=Path,
+        default=None,
+        help="Directory for quantification calibration and measurement files (default: data/processed/quantification).",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
     return parser.parse_args()
@@ -628,6 +772,7 @@ def main() -> None:
         args.sam2_model_config,
         args.sam2_device,
         args.import_output_dir,
+        args.quant_dir,
     )
     LOGGER.info("Open http://%s:%s", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

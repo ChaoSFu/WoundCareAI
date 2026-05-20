@@ -10,12 +10,40 @@ function initQuantificationPage() {
   const sam2Btn = document.getElementById('quantMaskSam2Btn');
   const openImageBtn = document.getElementById('quantOpenImageBtn');
   const openMaskBtn = document.getElementById('quantOpenMaskBtn');
+  const calibrationBtn = document.getElementById('quantCalibrationBtn');
+  const measureBtn = document.getElementById('quantMeasureBtn');
   const fitBtn = document.getElementById('quantFitBtn');
   const zoomOutBtn = document.getElementById('quantZoomOutBtn');
   const zoomInBtn = document.getElementById('quantZoomInBtn');
   const actualBtn = document.getElementById('quantActualBtn');
   const prevBtn = document.getElementById('quantPrevBtn');
   const nextBtn = document.getElementById('quantNextBtn');
+
+  // Calibration toolbar
+  const calibToolbar = document.getElementById('calibrationToolbar');
+  const calibOriginBtn = document.getElementById('calibOriginBtn');
+  const calibXBtn = document.getElementById('calibXBtn');
+  const calibYBtn = document.getElementById('calibYBtn');
+  const calibRealXInput = document.getElementById('calibRealXInput');
+  const calibRealYInput = document.getElementById('calibRealYInput');
+  const calibComputeBtn = document.getElementById('calibComputeBtn');
+  const calibSaveBtn = document.getElementById('calibSaveBtn');
+  const calibClearBtn = document.getElementById('calibClearBtn');
+  const calibExitBtn = document.getElementById('calibExitBtn');
+
+  // Step cards
+  const stepInput = document.getElementById('quantStepInput');
+  const stepCalib = document.getElementById('quantStepCalib');
+  const stepMeasure = document.getElementById('quantStepMeasure');
+
+  // Result panel
+  const resultPanel = document.getElementById('quantResultPanel');
+  const resultArea = document.getElementById('resultArea');
+  const resultPerimeter = document.getElementById('resultPerimeter');
+  const resultLength = document.getElementById('resultLength');
+  const resultWidth = document.getElementById('resultWidth');
+  const resultCalibNote = document.getElementById('resultCalibNote');
+  const resultDownloadBtn = document.getElementById('resultDownloadBtn');
 
   let image = new Image();
   let maskImage = null;
@@ -27,6 +55,14 @@ function initQuantificationPage() {
   let fitScale = 1;
   let preferredMaskKind = 'web_refined';
   let currentMaskKind = '';
+
+  // Calibration state
+  let calibMode = false;
+  let calibSubMode = 'O'; // 'O' | 'X' | 'Y'
+  let calibPoints = { O: null, X: null, Y: null };
+  let currentCalibration = null;  // loaded from backend
+  let pendingCalibration = null;  // computed but not yet saved
+  let currentMeasurement = null;
 
   function currentRecord() {
     return records[currentIndex] || null;
@@ -66,6 +102,23 @@ function initQuantificationPage() {
     sam2Btn.classList.toggle('active', preferredMaskKind === 'sam2');
   }
 
+  function updateStepCards() {
+    const hasRecord = !!currentRecord();
+    const hasCalib = !!currentCalibration;
+    const hasMeasure = !!currentMeasurement;
+
+    stepInput.classList.toggle('active', hasRecord);
+    stepInput.classList.toggle('step-done', false);
+
+    stepCalib.classList.toggle('active', calibMode || hasCalib);
+    stepCalib.classList.toggle('step-done', hasCalib && !calibMode);
+
+    stepMeasure.classList.toggle('active', hasMeasure);
+    stepMeasure.classList.toggle('step-done', hasMeasure);
+  }
+
+  // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
+
   function applyCanvasDisplaySize() {
     canvas.style.width = `${canvas.width * zoomScale}px`;
     canvas.style.height = `${canvas.height * zoomScale}px`;
@@ -86,7 +139,7 @@ function initQuantificationPage() {
       wrap.scrollLeft = Math.max(0, canvas.width * zoomScale * ratioX - wrap.clientWidth / 2);
       wrap.scrollTop = Math.max(0, canvas.height * zoomScale * ratioY - wrap.clientHeight / 2);
     }
-    status(`量化预览：${currentRecord()?.image_id || ''} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    status(`${currentRecord()?.image_id || ''} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
   }
 
   function fitToWindow() {
@@ -101,6 +154,8 @@ function initQuantificationPage() {
     wrap.scrollTop = 0;
   }
 
+  // ── Canvas drawing ─────────────────────────────────────────────────────────────
+
   function draw() {
     if (!naturalWidth || !naturalHeight) return;
     canvas.width = naturalWidth;
@@ -113,8 +168,246 @@ function initQuantificationPage() {
       ctx.drawImage(maskImage, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
+    drawCalibOverlay();
     applyCanvasDisplaySize();
   }
+
+  function drawCalibOverlay() {
+    const pts = calibMode
+      ? calibPoints
+      : currentCalibration
+        ? { O: currentCalibration.origin, X: currentCalibration.x_point, Y: currentCalibration.y_point }
+        : null;
+
+    if (!pts) return;
+
+    // Markers are drawn in canvas (image) coords. Use 1/zoomScale to keep a fixed screen size.
+    const R = 9 / zoomScale;
+    const LW = 1.8 / zoomScale;
+    const FS = Math.max(11, 14 / zoomScale);
+
+    ctx.save();
+    ctx.lineWidth = LW;
+
+    // Axis lines from O
+    const lineColors = { X: 'rgba(0, 160, 255, 0.7)', Y: 'rgba(0, 200, 90, 0.7)' };
+    ['X', 'Y'].forEach(key => {
+      if (pts[key] && pts.O) {
+        ctx.strokeStyle = lineColors[key];
+        ctx.setLineDash([5 / zoomScale, 4 / zoomScale]);
+        ctx.beginPath();
+        ctx.moveTo(pts.O.x, pts.O.y);
+        ctx.lineTo(pts[key].x, pts[key].y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    });
+
+    // Dot fills & labels
+    const dotColors = {
+      O: 'rgba(255, 195, 0, 0.92)',
+      X: 'rgba(0, 160, 255, 0.92)',
+      Y: 'rgba(0, 200, 90, 0.92)',
+    };
+    ['O', 'X', 'Y'].forEach(key => {
+      const pt = pts[key];
+      if (!pt) return;
+      ctx.fillStyle = dotColors[key];
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 1.5 / zoomScale;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, R, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#000';
+      ctx.font = `bold ${FS}px sans-serif`;
+      ctx.textBaseline = 'middle';
+      ctx.fillText(key, pt.x + R + 3 / zoomScale, pt.y);
+    });
+
+    ctx.restore();
+  }
+
+  // ── Calibration mode ───────────────────────────────────────────────────────────
+
+  function enterCalibMode() {
+    calibMode = true;
+    calibToolbar.classList.add('open');
+    calibToolbar.setAttribute('aria-hidden', 'false');
+    canvas.style.cursor = 'crosshair';
+    canvas.addEventListener('click', handleCalibClick);
+    setCalibSubMode('O');
+    updateStepCards();
+    status('标定模式：依次点击图像中的 O 原点 → X 轴点 → Y 轴点');
+  }
+
+  function exitCalibMode() {
+    calibMode = false;
+    calibToolbar.classList.remove('open');
+    calibToolbar.setAttribute('aria-hidden', 'true');
+    canvas.style.cursor = '';
+    canvas.removeEventListener('click', handleCalibClick);
+    draw();
+    updateStepCards();
+  }
+
+  function setCalibSubMode(mode) {
+    calibSubMode = mode;
+    calibOriginBtn.classList.toggle('active', mode === 'O');
+    calibXBtn.classList.toggle('active', mode === 'X');
+    calibYBtn.classList.toggle('active', mode === 'Y');
+  }
+
+  function handleCalibClick(event) {
+    const rect = canvas.getBoundingClientRect();
+    const imgX = (event.clientX - rect.left) / zoomScale;
+    const imgY = (event.clientY - rect.top) / zoomScale;
+    calibPoints[calibSubMode] = { x: imgX, y: imgY };
+    draw();
+    updateCalibComputeBtn();
+    // Auto-advance
+    if (calibSubMode === 'O') setCalibSubMode('X');
+    else if (calibSubMode === 'X') setCalibSubMode('Y');
+  }
+
+  function updateCalibComputeBtn() {
+    calibComputeBtn.disabled = !(calibPoints.O && calibPoints.X && calibPoints.Y);
+  }
+
+  function computeCalibration() {
+    const { O, X, Y } = calibPoints;
+    if (!O || !X || !Y) return;
+
+    const dxX = X.x - O.x, dyX = X.y - O.y;
+    const pixDistX = Math.sqrt(dxX * dxX + dyX * dyX);
+    const dxY = Y.x - O.x, dyY = Y.y - O.y;
+    const pixDistY = Math.sqrt(dxY * dxY + dyY * dyY);
+
+    const realXMm = Math.max(1, parseFloat(calibRealXInput.value) || 50);
+    const realYMm = Math.max(1, parseFloat(calibRealYInput.value) || 50);
+
+    const scaleX = realXMm / pixDistX;
+    const scaleY = realYMm / pixDistY;
+    const qualityScore = Math.round(Math.min(1.0, Math.min(pixDistX, pixDistY) / 300) * 100) / 100;
+
+    pendingCalibration = {
+      method: 'semi_auto_dual_axis_l_ruler',
+      origin: O,
+      x_point: X,
+      y_point: Y,
+      real_x_mm: realXMm,
+      real_y_mm: realYMm,
+      pixel_dist_x: Math.round(pixDistX * 10) / 10,
+      pixel_dist_y: Math.round(pixDistY * 10) / 10,
+      scale_x_mm_per_pixel: Math.round(scaleX * 10000) / 10000,
+      scale_y_mm_per_pixel: Math.round(scaleY * 10000) / 10000,
+      quality_score: qualityScore,
+    };
+    calibSaveBtn.disabled = false;
+    status(`标定计算完成：scale_x=${pendingCalibration.scale_x_mm_per_pixel} mm/px · scale_y=${pendingCalibration.scale_y_mm_per_pixel} mm/px · 质量评分=${qualityScore}`);
+    showToast('标定已计算，请点击"保存标定"。');
+  }
+
+  async function saveCalibration() {
+    const record = currentRecord();
+    if (!record || !pendingCalibration) return;
+    try {
+      const resp = await fetch('/api/calibration', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: record.image_id, calibration: pendingCalibration }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '保存标定失败');
+      currentCalibration = pendingCalibration;
+      pendingCalibration = null;
+      calibSaveBtn.disabled = true;
+      measureBtn.disabled = false;
+      calibrationBtn.textContent = '重新标定';
+      exitCalibMode();
+      showToast('标定已保存');
+    } catch (err) {
+      showToast(err.message || '保存标定失败', 'error');
+    }
+  }
+
+  async function loadCalibration(imageId) {
+    try {
+      const resp = await fetch(`/api/calibration?image_id=${encodeURIComponent(imageId)}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        currentCalibration = data.calibration || null;
+      } else {
+        currentCalibration = null;
+      }
+    } catch {
+      currentCalibration = null;
+    }
+    measureBtn.disabled = !currentCalibration;
+    calibrationBtn.textContent = currentCalibration ? '重新标定' : '开始标尺标定';
+  }
+
+  async function loadMeasurement(imageId) {
+    try {
+      const resp = await fetch(`/api/measurement?image_id=${encodeURIComponent(imageId)}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.measurement) {
+          currentMeasurement = data.measurement;
+          displayMeasurement(data.measurement);
+          return;
+        }
+      }
+    } catch { /* ignore */ }
+    currentMeasurement = null;
+    resultPanel.hidden = true;
+    resultDownloadBtn.disabled = true;
+  }
+
+  async function runMeasurement() {
+    const record = currentRecord();
+    if (!record || !currentCalibration) return;
+    measureBtn.disabled = true;
+    measureBtn.classList.add('running');
+    measureBtn.textContent = '计算中…';
+    status('正在执行定量计算…');
+    try {
+      const resp = await fetch('/api/measurement', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: record.image_id, mask_kind: currentMaskKind || 'web_refined' }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '计算失败');
+      const result = await resp.json();
+      currentMeasurement = result;
+      displayMeasurement(result);
+      updateStepCards();
+      showToast('定量计算完成');
+    } catch (err) {
+      showToast(err.message || '定量计算失败', 'error');
+      status(err.message || '定量计算失败');
+    } finally {
+      measureBtn.disabled = false;
+      measureBtn.classList.remove('running');
+      measureBtn.textContent = '执行定量计算';
+    }
+  }
+
+  function displayMeasurement(result) {
+    const m = result.measurement || result;
+    const c = result.calibration || currentCalibration || {};
+    resultArea.textContent = (m.area_cm2 ?? '—').toString();
+    resultPerimeter.textContent = (m.perimeter_cm ?? '—').toString();
+    resultLength.textContent = (m.max_length_cm ?? '—').toString();
+    resultWidth.textContent = (m.max_width_cm ?? '—').toString();
+    resultCalibNote.textContent = c.scale_x_mm_per_pixel
+      ? `标定：scale_x=${c.scale_x_mm_per_pixel} mm/px · scale_y=${c.scale_y_mm_per_pixel} mm/px · 质量评分=${c.quality_score ?? '—'}`
+      : '';
+    resultPanel.hidden = false;
+    resultDownloadBtn.disabled = false;
+    resultDownloadBtn._data = result;
+  }
+
+  // ── Image / mask loading ───────────────────────────────────────────────────────
 
   function openCurrentImage() {
     const record = currentRecord();
@@ -141,8 +434,13 @@ function initQuantificationPage() {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = `record ${index === currentIndex ? 'active' : ''}`;
-      const badges = [record.has_web_refined_mask ? '有精修' : '', record.has_sam2_mask ? '有 SAM2' : ''].filter(Boolean).join(' · ');
-      item.innerHTML = `<div class="record-main"><strong class="record-title">${record.image_id}${badges ? ` · <span class="badge">${badges}</span>` : ''}</strong><small>${record.image_path}</small></div>`;
+      const badges = [
+        record.has_web_refined_mask ? '精修' : '',
+        record.has_sam2_mask ? 'SAM2' : '',
+        record.has_calibration ? '已标定' : '',
+        record.has_measurement ? '已测量' : '',
+      ].filter(Boolean).join(' · ');
+      item.innerHTML = `<div class="record-main"><strong class="record-title">${record.image_id}${badges ? ` <span class="badge">${badges}</span>` : ''}</strong><small>${record.image_path}</small></div>`;
       item.addEventListener('click', () => selectRecord(index));
       recordList.appendChild(item);
     });
@@ -152,11 +450,7 @@ function initQuantificationPage() {
     return new Promise((resolve) => {
       const kind = activeMaskKind(record);
       currentMaskKind = kind;
-      if (!kind) {
-        maskImage = null;
-        resolve();
-        return;
-      }
+      if (!kind) { maskImage = null; resolve(); return; }
       const nextMask = new Image();
       nextMask.onload = () => { maskImage = nextMask; resolve(); };
       nextMask.onerror = () => { maskImage = null; resolve(); };
@@ -164,12 +458,26 @@ function initQuantificationPage() {
     });
   }
 
-  function selectRecord(index) {
+  async function selectRecord(index) {
     currentIndex = index;
     renderRecords();
     const record = currentRecord();
     if (!record) return;
+
+    // Reset state for new record
+    if (calibMode) exitCalibMode();
+    calibPoints = { O: null, X: null, Y: null };
+    pendingCalibration = null;
+    calibSaveBtn.disabled = true;
+    calibComputeBtn.disabled = true;
+    currentMeasurement = null;
+    resultPanel.hidden = true;
+    resultDownloadBtn.disabled = true;
+
     updateMaskButtons(record);
+    await loadCalibration(record.image_id);
+    await loadMeasurement(record.image_id);
+
     image = new Image();
     image.onload = async () => {
       naturalWidth = image.naturalWidth;
@@ -177,37 +485,63 @@ function initQuantificationPage() {
       await loadMask(record);
       draw();
       fitToWindow();
-      status(`量化预览：${record.image_id} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
+      updateStepCards();
+      status(`${record.image_id} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
     };
     image.onerror = () => showToast(`原图加载失败：${record.image_id}`, 'error');
     image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
   }
 
   async function fetchRecords() {
-    const response = await fetch('/api/records');
-    if (!response.ok) throw new Error('无法读取图像列表。');
-    const payload = await response.json();
+    const resp = await fetch('/api/records');
+    if (!resp.ok) throw new Error('无法读取图像列表。');
+    const payload = await resp.json();
     records = payload.records || [];
     renderRecords();
     if (records.length) selectRecord(Math.min(currentIndex, records.length - 1));
   }
+
+  // ── Event wiring ───────────────────────────────────────────────────────────────
 
   refinedBtn.addEventListener('click', async () => {
     preferredMaskKind = 'web_refined';
     updateMaskButtons(currentRecord());
     await loadMask(currentRecord());
     draw();
-    status(`量化预览已切换：优先 Web 精修 mask`);
+    status('已切换：优先 Web 精修 mask');
   });
   sam2Btn.addEventListener('click', async () => {
     preferredMaskKind = 'sam2';
     updateMaskButtons(currentRecord());
     await loadMask(currentRecord());
     draw();
-    status(`量化预览已切换：仅使用 SAM2 mask`);
+    status('已切换：仅使用 SAM2 mask');
   });
   openImageBtn.addEventListener('click', openCurrentImage);
   openMaskBtn.addEventListener('click', openCurrentMask);
+
+  calibrationBtn.addEventListener('click', () => {
+    if (calibMode) exitCalibMode();
+    else enterCalibMode();
+  });
+  measureBtn.addEventListener('click', runMeasurement);
+
+  calibOriginBtn.addEventListener('click', () => setCalibSubMode('O'));
+  calibXBtn.addEventListener('click', () => setCalibSubMode('X'));
+  calibYBtn.addEventListener('click', () => setCalibSubMode('Y'));
+  calibComputeBtn.addEventListener('click', computeCalibration);
+  calibSaveBtn.addEventListener('click', saveCalibration);
+  calibClearBtn.addEventListener('click', () => {
+    calibPoints = { O: null, X: null, Y: null };
+    pendingCalibration = null;
+    calibSaveBtn.disabled = true;
+    calibComputeBtn.disabled = true;
+    setCalibSubMode('O');
+    draw();
+    status('已清除标定点');
+  });
+  calibExitBtn.addEventListener('click', exitCalibMode);
+
   fitBtn.addEventListener('click', fitToWindow);
   zoomOutBtn.addEventListener('click', () => setZoom(zoomScale * 0.85));
   zoomInBtn.addEventListener('click', () => setZoom(zoomScale * 1.15));
@@ -219,9 +553,22 @@ function initQuantificationPage() {
     draw();
   });
 
-  fetchRecords().catch((error) => {
-    showToast(error.message || '量化页面初始化失败。', 'error');
-    status(error.message || '量化页面初始化失败。');
+  resultDownloadBtn.addEventListener('click', () => {
+    const data = resultDownloadBtn._data || currentMeasurement;
+    if (!data) return;
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${currentRecord()?.image_id || 'measurement'}_measurement.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('JSON 已下载');
+  });
+
+  fetchRecords().catch((err) => {
+    showToast(err.message || '量化页面初始化失败。', 'error');
+    status(err.message || '量化页面初始化失败。');
   });
 }
 

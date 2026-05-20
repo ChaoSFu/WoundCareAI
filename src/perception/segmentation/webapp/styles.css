@@ -963,11 +963,11 @@ code {
 }
 
 .quant-layout main {
-  grid-template-rows: auto auto;
+  grid-template-rows: auto auto auto;
 }
 
 .quant-workspace {
-  grid-template-rows: auto auto auto auto;
+  grid-template-rows: auto auto auto auto auto auto;
 }
 
 .schema-preview {
@@ -988,6 +988,94 @@ code {
   right: auto;
   transform: translate(-50%, -50%);
   justify-items: center;
+}
+
+/* ── Quantification result panel ──────────────────────────────────────────── */
+
+.quant-result-panel {
+  margin-bottom: 0;
+}
+
+.quant-result-panel h2 {
+  margin-bottom: 0;
+}
+
+.result-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin: 16px 0 12px;
+}
+
+.result-metric {
+  padding: 20px 16px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(255,255,255,0.92), rgba(247,250,252,0.84));
+  text-align: center;
+}
+
+.result-metric-value {
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  color: var(--green-dark);
+  line-height: 1;
+  margin-bottom: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-metric-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+  margin-bottom: 4px;
+}
+
+.result-metric-unit {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.result-calib-note {
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+/* ── Step card done state ─────────────────────────────────────────────────── */
+
+.step-card.step-done {
+  border-color: rgba(15, 159, 110, 0.44);
+  background: linear-gradient(180deg, rgba(240, 253, 247, 0.98), rgba(248, 251, 253, 0.84));
+}
+
+.step-card.step-done .step-kicker::before {
+  content: "✓ ";
+}
+
+/* ── Number input inside toolbar fields ───────────────────────────────────── */
+
+.field input[type="number"] {
+  width: 68px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  background: rgba(255,255,255,0.9);
+  color: var(--ink);
+  text-align: right;
+}
+
+@media (max-width: 900px) {
+  .result-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 1200px) {
