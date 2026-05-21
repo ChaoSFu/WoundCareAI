@@ -56,38 +56,28 @@
         </div>
 
         <div class="toolbar">
-          <span class="toolbar-label">量化工具</span>
-          <button id="quantOpenImageBtn">打开原图</button>
-          <button id="quantOpenMaskBtn">打开当前 mask</button>
-          <button id="quantCalibrationBtn">开始标尺标定</button>
+          <button id="quantCalibrationBtn">标尺标定</button>
           <button id="quantMeasureBtn" disabled>执行定量计算</button>
+          <span class="toolbar-sep"></span>
+          <button id="quantFitBtn">适配窗口</button>
+          <button id="quantZoomOutBtn">缩小</button>
+          <button id="quantZoomInBtn">放大</button>
+          <label class="field">Mask 透明度 <input id="quantOpacity" type="range" min="10" max="85" value="85" /> <span id="quantOpacityLabel">85%</span></label>
+          <label class="field">亮度 <input id="quantBrightness" type="range" min="80" max="600" value="100" /> <span id="quantBrightnessLabel">100%</span></label>
         </div>
 
         <div id="calibrationToolbar" class="toolbar mode-toolbar" aria-hidden="true">
           <span class="toolbar-label">标尺标定</span>
           <span class="tool-group">
-            <button id="calibOriginBtn" class="active">设置 O 原点</button>
-            <button id="calibXBtn">设置 X 轴点</button>
-            <button id="calibYBtn">设置 Y 轴点</button>
+            <button id="calibOriginBtn" class="active">O 原点</button>
+            <button id="calibXBtn">X 轴点</button>
+            <button id="calibYBtn">Y 轴点</button>
           </span>
-          <label class="field">O→X 实测 <input id="calibRealXInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
-          <label class="field">O→Y 实测 <input id="calibRealYInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
-          <button id="calibComputeBtn" disabled>计算标定</button>
+          <label class="field">O→X <input id="calibRealXInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
+          <label class="field">O→Y <input id="calibRealYInput" type="number" min="1" max="500" value="50" step="0.5" /> mm</label>
           <button id="calibSaveBtn" class="primary" disabled>保存标定</button>
-          <button id="calibClearBtn" class="warn">清除点位</button>
-          <button id="calibExitBtn">退出标定</button>
-        </div>
-
-        <div class="toolbar">
-          <span class="toolbar-label">公共工具</span>
-          <button id="quantFitBtn">适配窗口</button>
-          <button id="quantZoomOutBtn">缩小</button>
-          <button id="quantZoomInBtn">放大</button>
-          <button id="quantActualBtn">100%</button>
-          <button id="quantPrevBtn">上一张</button>
-          <button id="quantNextBtn">下一张</button>
-          <label class="field">Mask 透明度 <input id="quantOpacity" type="range" min="10" max="85" value="85" /> <span id="quantOpacityLabel">85%</span></label>
-          <label class="field">亮度 <input id="quantBrightness" type="range" min="80" max="600" value="100" /> <span id="quantBrightnessLabel">100%</span></label>
+          <button id="calibClearBtn" class="warn">清除</button>
+          <button id="calibExitBtn">退出</button>
         </div>
 
         <div id="quantStatus" class="status"></div>
@@ -121,7 +111,6 @@
             <div class="result-metric-unit">cm</div>
           </div>
         </div>
-        <p class="result-calib-note" id="resultCalibNote"></p>
         <button id="resultDownloadBtn" class="primary" disabled>下载结果 JSON</button>
       </section>
 

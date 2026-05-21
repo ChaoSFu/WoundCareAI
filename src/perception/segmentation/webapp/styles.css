@@ -351,6 +351,7 @@ main {
 }
 
 .toolbar-hidden { display: none !important; }
+.toolbar-sep { width: 1px; height: 22px; background: var(--line-strong); margin: 0 4px; align-self: center; }
 
 .toolbar-label {
   color: var(--ink-soft);

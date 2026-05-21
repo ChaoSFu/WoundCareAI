@@ -8,16 +8,11 @@ function initQuantificationPage() {
   const opacityLabel = document.getElementById('quantOpacityLabel');
   const brightnessEl = document.getElementById('quantBrightness');
   const brightnessLabel = document.getElementById('quantBrightnessLabel');
-  const openImageBtn = document.getElementById('quantOpenImageBtn');
-  const openMaskBtn = document.getElementById('quantOpenMaskBtn');
   const calibrationBtn = document.getElementById('quantCalibrationBtn');
   const measureBtn = document.getElementById('quantMeasureBtn');
   const fitBtn = document.getElementById('quantFitBtn');
   const zoomOutBtn = document.getElementById('quantZoomOutBtn');
   const zoomInBtn = document.getElementById('quantZoomInBtn');
-  const actualBtn = document.getElementById('quantActualBtn');
-  const prevBtn = document.getElementById('quantPrevBtn');
-  const nextBtn = document.getElementById('quantNextBtn');
 
   // Calibration toolbar
   const calibToolbar = document.getElementById('calibrationToolbar');
@@ -26,7 +21,6 @@ function initQuantificationPage() {
   const calibYBtn = document.getElementById('calibYBtn');
   const calibRealXInput = document.getElementById('calibRealXInput');
   const calibRealYInput = document.getElementById('calibRealYInput');
-  const calibComputeBtn = document.getElementById('calibComputeBtn');
   const calibSaveBtn = document.getElementById('calibSaveBtn');
   const calibClearBtn = document.getElementById('calibClearBtn');
   const calibExitBtn = document.getElementById('calibExitBtn');
@@ -42,7 +36,6 @@ function initQuantificationPage() {
   const resultPerimeter = document.getElementById('resultPerimeter');
   const resultLength = document.getElementById('resultLength');
   const resultWidth = document.getElementById('resultWidth');
-  const resultCalibNote = document.getElementById('resultCalibNote');
   const resultDownloadBtn = document.getElementById('resultDownloadBtn');
 
   let image = new Image();
@@ -112,9 +105,6 @@ function initQuantificationPage() {
   function updateToolbarButtons() {
     const hasCalib = !!currentCalibration;
 
-    // Step 1 buttons: mask viewer — hide during calibration
-    openMaskBtn.classList.toggle('toolbar-hidden', calibMode);
-
     // Calibration entry button — hide during calibration (calib toolbar takes over)
     calibrationBtn.classList.toggle('toolbar-hidden', calibMode);
 
@@ -148,7 +138,6 @@ function initQuantificationPage() {
       calibPoints = { O: null, X: null, Y: null };
       pendingCalibration = null;
       calibSaveBtn.disabled = true;
-      calibComputeBtn.disabled = true;
       setCalibSubMode('O');
       draw();
       status('已重置标定点，请重新点击 O → X → Y');
@@ -337,14 +326,11 @@ function initQuantificationPage() {
     const imgY = (event.clientY - rect.top) / zoomScale;
     calibPoints[calibSubMode] = { x: imgX, y: imgY };
     draw();
-    updateCalibComputeBtn();
     // Auto-advance
     if (calibSubMode === 'O') setCalibSubMode('X');
     else if (calibSubMode === 'X') setCalibSubMode('Y');
-  }
-
-  function updateCalibComputeBtn() {
-    calibComputeBtn.disabled = !(calibPoints.O && calibPoints.X && calibPoints.Y);
+    // Auto-compute when all three points are set
+    if (calibPoints.O && calibPoints.X && calibPoints.Y) computeCalibration();
   }
 
   function computeCalibration() {
@@ -377,8 +363,7 @@ function initQuantificationPage() {
       quality_score: qualityScore,
     };
     calibSaveBtn.disabled = false;
-    status(`标定计算完成：scale_x=${pendingCalibration.scale_x_mm_per_pixel} mm/px · scale_y=${pendingCalibration.scale_y_mm_per_pixel} mm/px · 质量评分=${qualityScore}`);
-    showToast('标定已计算，请点击"保存标定"。');
+    status(`标定完成 · 精度评分 ${qualityScore} · 点击"保存标定"确认`);
   }
 
   async function saveCalibration() {
@@ -472,27 +457,12 @@ function initQuantificationPage() {
     resultPerimeter.textContent = (m.perimeter_cm ?? '—').toString();
     resultLength.textContent = (m.max_length_cm ?? '—').toString();
     resultWidth.textContent = (m.max_width_cm ?? '—').toString();
-    resultCalibNote.textContent = c.scale_x_mm_per_pixel
-      ? `标定：scale_x=${c.scale_x_mm_per_pixel} mm/px · scale_y=${c.scale_y_mm_per_pixel} mm/px · 质量评分=${c.quality_score ?? '—'}`
-      : '';
     resultPanel.hidden = false;
     resultDownloadBtn.disabled = false;
     resultDownloadBtn._data = result;
   }
 
   // ── Image / mask loading ───────────────────────────────────────────────────────
-
-  function openCurrentImage() {
-    const record = currentRecord();
-    if (!record) return;
-    window.open(`/image?image_id=${encodeURIComponent(record.image_id)}`, '_blank', 'noopener');
-  }
-
-  function openCurrentMask() {
-    const record = currentRecord();
-    if (!record || !currentMaskKind) return;
-    window.open(`/mask?kind=${encodeURIComponent(currentMaskKind)}&image_id=${encodeURIComponent(record.image_id)}`, '_blank', 'noopener');
-  }
 
   function renderRecords() {
     recordList.innerHTML = '';
@@ -542,7 +512,6 @@ function initQuantificationPage() {
     calibPoints = { O: null, X: null, Y: null };
     pendingCalibration = null;
     calibSaveBtn.disabled = true;
-    calibComputeBtn.disabled = true;
     currentMeasurement = null;
     resultPanel.hidden = true;
     resultDownloadBtn.disabled = true;
@@ -579,9 +548,6 @@ function initQuantificationPage() {
 
   // ── Event wiring ───────────────────────────────────────────────────────────────
 
-  openImageBtn.addEventListener('click', openCurrentImage);
-  openMaskBtn.addEventListener('click', openCurrentMask);
-
   calibrationBtn.addEventListener('click', () => {
     if (calibMode) exitCalibMode();
     else enterCalibMode();
@@ -591,13 +557,17 @@ function initQuantificationPage() {
   calibOriginBtn.addEventListener('click', () => setCalibSubMode('O'));
   calibXBtn.addEventListener('click', () => setCalibSubMode('X'));
   calibYBtn.addEventListener('click', () => setCalibSubMode('Y'));
-  calibComputeBtn.addEventListener('click', computeCalibration);
+  calibRealXInput.addEventListener('input', () => {
+    if (calibPoints.O && calibPoints.X && calibPoints.Y) computeCalibration();
+  });
+  calibRealYInput.addEventListener('input', () => {
+    if (calibPoints.O && calibPoints.X && calibPoints.Y) computeCalibration();
+  });
   calibSaveBtn.addEventListener('click', saveCalibration);
   calibClearBtn.addEventListener('click', () => {
     calibPoints = { O: null, X: null, Y: null };
     pendingCalibration = null;
     calibSaveBtn.disabled = true;
-    calibComputeBtn.disabled = true;
     setCalibSubMode('O');
     draw();
     status('已清除标定点');
@@ -607,9 +577,6 @@ function initQuantificationPage() {
   fitBtn.addEventListener('click', fitToWindow);
   zoomOutBtn.addEventListener('click', () => setZoom(zoomScale * 0.85));
   zoomInBtn.addEventListener('click', () => setZoom(zoomScale * 1.15));
-  actualBtn.addEventListener('click', () => setZoom(1));
-  prevBtn.addEventListener('click', () => { if (currentIndex > 0) selectRecord(currentIndex - 1); });
-  nextBtn.addEventListener('click', () => { if (currentIndex < records.length - 1) selectRecord(currentIndex + 1); });
   opacityEl.addEventListener('input', () => {
     opacityLabel.textContent = `${opacityEl.value}%`;
     draw();
