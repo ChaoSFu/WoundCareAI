@@ -8,8 +8,6 @@ function initQuantificationPage() {
   const opacityLabel = document.getElementById('quantOpacityLabel');
   const brightnessEl = document.getElementById('quantBrightness');
   const brightnessLabel = document.getElementById('quantBrightnessLabel');
-  const refinedBtn = document.getElementById('quantMaskRefinedBtn');
-  const sam2Btn = document.getElementById('quantMaskSam2Btn');
   const openImageBtn = document.getElementById('quantOpenImageBtn');
   const openMaskBtn = document.getElementById('quantOpenMaskBtn');
   const calibrationBtn = document.getElementById('quantCalibrationBtn');
@@ -55,7 +53,6 @@ function initQuantificationPage() {
   let naturalHeight = 0;
   let zoomScale = 1;
   let fitScale = 1;
-  let preferredMaskKind = 'web_refined';
   let currentMaskKind = '';
 
   // Calibration state
@@ -89,19 +86,9 @@ function initQuantificationPage() {
 
   function activeMaskKind(record) {
     if (!record) return '';
-    if (preferredMaskKind === 'web_refined' && record.has_web_refined_mask) return 'web_refined';
-    if (record.has_sam2_mask) return 'sam2';
+    // Always use web-refined mask — quantification requires human-confirmed mask
     if (record.has_web_refined_mask) return 'web_refined';
     return '';
-  }
-
-  function updateMaskButtons(record) {
-    const hasRefined = !!record?.has_web_refined_mask;
-    const hasSam2 = !!record?.has_sam2_mask;
-    refinedBtn.disabled = !hasRefined;
-    sam2Btn.disabled = !hasSam2;
-    refinedBtn.classList.toggle('active', preferredMaskKind === 'web_refined');
-    sam2Btn.classList.toggle('active', preferredMaskKind === 'sam2');
   }
 
   function updateStepCards() {
@@ -125,16 +112,14 @@ function initQuantificationPage() {
   function updateToolbarButtons() {
     const hasCalib = !!currentCalibration;
 
-    // Step 1 buttons: mask source + mask viewer — hide during calibration
-    const step1Btns = [refinedBtn, sam2Btn, openMaskBtn];
-    step1Btns.forEach(b => b.classList.toggle('toolbar-hidden', calibMode));
+    // Step 1 buttons: mask viewer — hide during calibration
+    openMaskBtn.classList.toggle('toolbar-hidden', calibMode);
 
     // Calibration entry button — hide during calibration (calib toolbar takes over)
     calibrationBtn.classList.toggle('toolbar-hidden', calibMode);
 
     // Measure button — only show when calibration exists and not in calibration mode
     measureBtn.classList.toggle('toolbar-hidden', !hasCalib || calibMode);
-    // (keep disabled state for the button logic, just also hide when irrelevant)
     measureBtn.disabled = !hasCalib;
   }
 
@@ -199,7 +184,7 @@ function initQuantificationPage() {
       wrap.scrollLeft = Math.max(0, canvas.width * zoomScale * ratioX - wrap.clientWidth / 2);
       wrap.scrollTop = Math.max(0, canvas.height * zoomScale * ratioY - wrap.clientHeight / 2);
     }
-    status(`${currentRecord()?.image_id || ''} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    status(`${currentRecord()?.image_id || ''} · ${currentMaskKind ? '精修 mask 已加载' : '暂无精修 mask'} · 缩放 ${Math.round(zoomScale * 100)}%`);
   }
 
   function fitToWindow() {
@@ -562,7 +547,6 @@ function initQuantificationPage() {
     resultPanel.hidden = true;
     resultDownloadBtn.disabled = true;
 
-    updateMaskButtons(record);
     await loadCalibration(record.image_id);
     await loadMeasurement(record.image_id);
 
@@ -574,7 +558,11 @@ function initQuantificationPage() {
       draw();
       fitToWindow();
       updateStepCards();
-      status(`${record.image_id} · mask=${currentMaskKind || 'none'} · 缩放 ${Math.round(zoomScale * 100)}%`);
+      if (!currentMaskKind) {
+        status(`${record.image_id} · 暂无精修 mask，请先在分割页完成人工精修后再量化`);
+      } else {
+        status(`${record.image_id} · 精修 mask 已加载 · 缩放 ${Math.round(zoomScale * 100)}%`);
+      }
     };
     image.onerror = () => showToast(`原图加载失败：${record.image_id}`, 'error');
     image.src = `/image?image_id=${encodeURIComponent(record.image_id)}&t=${Date.now()}`;
@@ -591,20 +579,6 @@ function initQuantificationPage() {
 
   // ── Event wiring ───────────────────────────────────────────────────────────────
 
-  refinedBtn.addEventListener('click', async () => {
-    preferredMaskKind = 'web_refined';
-    updateMaskButtons(currentRecord());
-    await loadMask(currentRecord());
-    draw();
-    status('已切换：优先 Web 精修 mask');
-  });
-  sam2Btn.addEventListener('click', async () => {
-    preferredMaskKind = 'sam2';
-    updateMaskButtons(currentRecord());
-    await loadMask(currentRecord());
-    draw();
-    status('已切换：仅使用 SAM2 mask');
-  });
   openImageBtn.addEventListener('click', openCurrentImage);
   openMaskBtn.addEventListener('click', openCurrentMask);
 
