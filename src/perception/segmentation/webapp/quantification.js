@@ -158,15 +158,40 @@ function initQuantificationPage() {
 
   // ── Canvas drawing ─────────────────────────────────────────────────────────────
 
+  /** Build a 256-entry gamma LUT for shadow-lifting brightness adjustment.
+   *  gamma < 1 lifts shadows; at bv=100 gamma=1 (no change). */
+  function buildBrightnessLUT(bv) {
+    const lut = new Uint8Array(256);
+    if (bv === 100) {
+      for (let i = 0; i < 256; i++) lut[i] = i;
+    } else {
+      const gamma = Math.pow(100 / bv, 0.6);
+      for (let i = 0; i < 256; i++) {
+        lut[i] = Math.min(255, Math.round(255 * Math.pow(i / 255, gamma)));
+      }
+    }
+    return lut;
+  }
+
   function draw() {
     if (!naturalWidth || !naturalHeight) return;
     canvas.width = naturalWidth;
     canvas.height = naturalHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const bv = Number(brightnessEl.value);
-    if (bv !== 100) ctx.filter = `brightness(${bv}%)`;
     ctx.drawImage(image, 0, 0, naturalWidth, naturalHeight);
-    ctx.filter = 'none';
+
+    // Gamma-based brightness (works cross-browser, lifts shadows effectively)
+    const bv = Number(brightnessEl.value);
+    if (bv !== 100) {
+      const lut = buildBrightnessLUT(bv);
+      const imageData = ctx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const d = imageData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
+
     if (maskImage?.complete && maskImage.naturalWidth > 0) {
       ctx.save();
       ctx.globalAlpha = Number(opacityEl.value) / 100;

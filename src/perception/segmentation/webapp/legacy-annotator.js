@@ -358,11 +358,29 @@ export function initLegacyAnnotator() {
       jsonBox.value = JSON.stringify(prompt, null, 2);
     }
 
+    function buildBrightnessLUT(bv) {
+      const lut = new Uint8Array(256);
+      if (bv === 100) { for (let i = 0; i < 256; i++) lut[i] = i; }
+      else {
+        const gamma = Math.pow(100 / bv, 0.6);
+        for (let i = 0; i < 256; i++)
+          lut[i] = Math.min(255, Math.round(255 * Math.pow(i / 255, gamma)));
+      }
+      return lut;
+    }
+
     function drawBaseImage(offsetX) {
-      const bv = Number(refineBrightnessEl?.value || 100);
-      if (bv !== 100) ctx.filter = `brightness(${bv}%)`;
       ctx.drawImage(image, offsetX, 0);
-      ctx.filter = 'none';
+      const bv = Number(refineBrightnessEl?.value || 100);
+      if (bv !== 100) {
+        const lut = buildBrightnessLUT(bv);
+        const imageData = ctx.getImageData(offsetX, 0, naturalWidth, naturalHeight);
+        const d = imageData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+        }
+        ctx.putImageData(imageData, offsetX, 0);
+      }
     }
 
     function drawOriginalScene(offsetX) {
