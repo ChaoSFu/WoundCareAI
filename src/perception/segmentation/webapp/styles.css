@@ -578,7 +578,9 @@ a.action-link.disabled {
   border: 1px solid rgba(17, 24, 39, 0.5);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.04);
   overscroll-behavior: contain;
+  cursor: grab;
 }
+.canvas-wrap:active { cursor: grabbing; }
 
 canvas {
   display: block;

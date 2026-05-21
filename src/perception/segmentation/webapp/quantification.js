@@ -517,6 +517,53 @@ function initQuantificationPage() {
   fitBtn.addEventListener('click', fitToWindow);
   zoomOutBtn.addEventListener('click', () => setZoom(zoomScale * 0.85));
   zoomInBtn.addEventListener('click', () => setZoom(zoomScale * 1.15));
+
+  // ── Pinch / Ctrl+wheel zoom (cursor-centred) ─────────────────────────────────
+  const wrap = canvas.parentElement;
+  wrap.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    const rect = wrap.getBoundingClientRect();
+    // Cursor in canvas logical coordinates before zoom
+    const cursorCX = (e.clientX - rect.left + wrap.scrollLeft) / zoomScale;
+    const cursorCY = (e.clientY - rect.top  + wrap.scrollTop)  / zoomScale;
+    setZoom(zoomScale * (e.deltaY < 0 ? 1.12 : 1 / 1.12), { keepCenter: false });
+    // Re-anchor scroll so the point under the cursor stays fixed
+    wrap.scrollLeft = cursorCX * zoomScale - (e.clientX - rect.left);
+    wrap.scrollTop  = cursorCY * zoomScale - (e.clientY - rect.top);
+  }, { passive: false });
+
+  // ── Drag-to-pan ───────────────────────────────────────────────────────────────
+  // Works in all modes. In calibration mode a plain click still places a point
+  // because the browser suppresses the click event when the pointer has moved.
+  let panState = null;
+  wrap.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    panState = { x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop, dragging: false };
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!panState) return;
+    const dx = e.clientX - panState.x;
+    const dy = e.clientY - panState.y;
+    if (!panState.dragging && Math.hypot(dx, dy) < 5) return;
+    panState.dragging = true;
+    wrap.scrollLeft = panState.sl - dx;
+    wrap.scrollTop  = panState.st - dy;
+    wrap.style.cursor = 'grabbing';
+    canvas.style.cursor = 'grabbing';
+  });
+  document.addEventListener('mouseup', () => {
+    if (panState?.dragging) {
+      wrap.style.cursor = '';
+      canvas.style.cursor = calibMode ? 'crosshair' : '';
+    }
+    panState = null;
+  });
+
+  // ── Window resize → re-fit ────────────────────────────────────────────────────
+  window.addEventListener('resize', () => {
+    if (Math.abs(zoomScale - fitScale) < 0.02) requestAnimationFrame(fitToWindow);
+  });
   opacityEl.addEventListener('input', () => {
     opacityLabel.textContent = `${opacityEl.value}%`;
     draw();
