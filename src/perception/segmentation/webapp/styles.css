@@ -460,6 +460,9 @@ a.action-link.disabled {
 
 .record.active {
   outline: none;
+  /* Override button.active dark bg — records use a light green highlight */
+  background: rgba(236, 253, 245, 0.96) !important;
+  color: var(--ink) !important;
   border-color: rgba(15, 159, 110, 0.5);
   box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.14), 0 12px 26px rgba(16,24,40,0.08);
 }
@@ -472,8 +475,15 @@ a.action-link.disabled {
 .record-title {
   min-width: 0;
   display: block;
-  line-height: 1.35;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
   color: var(--ink);
+}
+
+.record-title b {
+  font-size: 14px;
+  font-weight: 750;
 }
 
 .record-delete {
@@ -492,11 +502,13 @@ a.action-link.disabled {
 
 .record small {
   display: block;
+  font-size: 10.5px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  margin-top: 4px;
+  margin-top: 2px;
+  opacity: 0.75;
 }
 
 .record .badge { color: var(--green); font-weight: 800; }

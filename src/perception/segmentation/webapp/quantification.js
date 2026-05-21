@@ -417,13 +417,32 @@ function initQuantificationPage() {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = `record ${index === currentIndex ? 'active' : ''}`;
-      const badges = [
-        record.has_web_refined_mask ? '精修' : '',
-        record.has_sam2_mask ? 'SAM2' : '',
-        record.has_calibration ? '已标定' : '',
-        record.has_measurement ? '已测量' : '',
-      ].filter(Boolean).join(' · ');
-      item.innerHTML = `<div class="record-main"><strong class="record-title">${record.image_id}${badges ? ` <span class="badge">${badges}</span>` : ''}</strong><small>${record.image_path}</small></div>`;
+
+      // Title line: bold ID + inline status text + achievement badge
+      const titleLine = document.createElement('div');
+      titleLine.className = 'record-title';
+      const idEl = document.createElement('b');
+      idEl.textContent = record.image_id;
+      titleLine.appendChild(idEl);
+      if (record.has_web_refined_mask) titleLine.append(' · 精修');
+      if (record.has_calibration) titleLine.append(' · 已标定');
+      if (record.has_measurement) {
+        titleLine.append(' · ');
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = '已测量';
+        titleLine.appendChild(badge);
+      }
+
+      const subtitle = document.createElement('small');
+      subtitle.textContent = record.image_path || '';
+
+      const meta = document.createElement('div');
+      meta.className = 'record-main';
+      meta.appendChild(titleLine);
+      meta.appendChild(subtitle);
+
+      item.appendChild(meta);
       item.addEventListener('click', () => selectRecord(index));
       recordList.appendChild(item);
     });
