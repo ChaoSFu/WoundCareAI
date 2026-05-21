@@ -117,6 +117,25 @@ function initQuantificationPage() {
 
     stepMeasure.classList.toggle('active', hasMeasure);
     stepMeasure.classList.toggle('step-done', hasMeasure);
+
+    updateToolbarButtons();
+  }
+
+  /** Show/hide toolbar buttons based on current step context. */
+  function updateToolbarButtons() {
+    const hasCalib = !!currentCalibration;
+
+    // Step 1 buttons: mask source + mask viewer — hide during calibration
+    const step1Btns = [refinedBtn, sam2Btn, openMaskBtn];
+    step1Btns.forEach(b => b.classList.toggle('toolbar-hidden', calibMode));
+
+    // Calibration entry button — hide during calibration (calib toolbar takes over)
+    calibrationBtn.classList.toggle('toolbar-hidden', calibMode);
+
+    // Measure button — only show when calibration exists and not in calibration mode
+    measureBtn.classList.toggle('toolbar-hidden', !hasCalib || calibMode);
+    // (keep disabled state for the button logic, just also hide when irrelevant)
+    measureBtn.disabled = !hasCalib;
   }
 
   // Step card click: Step 2 → re-calibrate, Step 3 → re-measure

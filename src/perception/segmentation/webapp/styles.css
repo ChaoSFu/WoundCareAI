@@ -350,6 +350,8 @@ main {
   background: linear-gradient(180deg, rgba(255,255,255,0.92), rgba(247,250,252,0.84));
 }
 
+.toolbar-hidden { display: none !important; }
+
 .toolbar-label {
   color: var(--ink-soft);
   font-size: 12px;
