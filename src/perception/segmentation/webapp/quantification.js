@@ -119,6 +119,27 @@ function initQuantificationPage() {
     stepMeasure.classList.toggle('step-done', hasMeasure);
   }
 
+  // Step card click: Step 2 → re-calibrate, Step 3 → re-measure
+  function bindStepCardClick(el, action) {
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('.step-info')) return; // let tooltip button handle itself
+      action();
+    });
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); action(); }
+    });
+  }
+
+  bindStepCardClick(stepCalib, () => {
+    if (!currentRecord()) return;
+    if (!calibMode) enterCalibMode();
+  });
+
+  bindStepCardClick(stepMeasure, () => {
+    if (currentCalibration) runMeasurement();
+    else showToast('请先完成标尺标定', 'error');
+  });
+
   // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
 
   function applyCanvasDisplaySize() {

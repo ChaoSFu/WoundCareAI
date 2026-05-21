@@ -32,21 +32,21 @@
     <main>
       <section class="card workspace-card quant-workspace">
         <div class="workflow quant-workflow">
-          <div id="quantStepInput" class="step-card active">
+          <div id="quantStepInput" class="step-card step-entry active" tabindex="0" role="button" aria-label="Step 1 输入准备">
             <div class="step-heading">
               <div class="step-kicker">Step 1 · 输入准备</div>
               <button type="button" class="step-info" aria-label="查看 Step 1 说明" data-tooltip="优先复用 Web 精修 mask；若无则回退到 SAM2 预标注。">!</button>
             </div>
             <h3>原图 + Mask</h3>
           </div>
-          <div id="quantStepCalib" class="step-card">
+          <div id="quantStepCalib" class="step-card step-entry" tabindex="0" role="button" aria-label="Step 2 标尺标定 — 点击重新标定">
             <div class="step-heading">
               <div class="step-kicker">Step 2 · 标尺标定</div>
               <button type="button" class="step-info" aria-label="查看 Step 2 说明" data-tooltip="O: 直角尺角顶 · X: 水平方向取点 · Y: 垂直方向取点。输入真实 mm 距离后自动计算比例。距离越远、越接近 90°，精度越高。">!</button>
             </div>
             <h3>O / X / Y 双轴标定</h3>
           </div>
-          <div id="quantStepMeasure" class="step-card">
+          <div id="quantStepMeasure" class="step-card step-entry" tabindex="0" role="button" aria-label="Step 3 几何定量 — 点击重新测量">
             <div class="step-heading">
               <div class="step-kicker">Step 3 · 几何定量</div>
               <button type="button" class="step-info" aria-label="查看 Step 3 说明" data-tooltip="结果保存至 calibrations/{id}.json、measurements/{id}.json 及 measurements_summary.csv。">!</button>
