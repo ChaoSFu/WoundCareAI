@@ -25,11 +25,6 @@ function initQuantificationPage() {
   const calibClearBtn = document.getElementById('calibClearBtn');
   const calibExitBtn = document.getElementById('calibExitBtn');
 
-  // Step cards
-  const stepInput = document.getElementById('quantStepInput');
-  const stepCalib = document.getElementById('quantStepCalib');
-  const stepMeasure = document.getElementById('quantStepMeasure');
-
   // Result panel
   const resultPanel = document.getElementById('quantResultPanel');
   const resultArea = document.getElementById('resultArea');
@@ -84,23 +79,6 @@ function initQuantificationPage() {
     return '';
   }
 
-  function updateStepCards() {
-    const hasRecord = !!currentRecord();
-    const hasCalib = !!currentCalibration;
-    const hasMeasure = !!currentMeasurement;
-
-    stepInput.classList.toggle('active', hasRecord);
-    stepInput.classList.toggle('step-done', false);
-
-    stepCalib.classList.toggle('active', calibMode || hasCalib);
-    stepCalib.classList.toggle('step-done', hasCalib && !calibMode);
-
-    stepMeasure.classList.toggle('active', hasMeasure);
-    stepMeasure.classList.toggle('step-done', hasMeasure);
-
-    updateToolbarButtons();
-  }
-
   /** Show/hide toolbar buttons based on current step context. */
   function updateToolbarButtons() {
     const hasCalib = !!currentCalibration;
@@ -112,44 +90,6 @@ function initQuantificationPage() {
     measureBtn.classList.toggle('toolbar-hidden', !hasCalib || calibMode);
     measureBtn.disabled = !hasCalib;
   }
-
-  // Step card click: Step 2 → re-calibrate, Step 3 → re-measure
-  function bindStepCardClick(el, action) {
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('.step-info')) return; // let tooltip button handle itself
-      action();
-    });
-    el.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); action(); }
-    });
-  }
-
-  // Step 1: exit calibration mode (if active) and return to normal view
-  bindStepCardClick(stepInput, () => {
-    if (calibMode) exitCalibMode();
-  });
-
-  // Step 2: enter calibration; if already in calibration mode, reset points to restart
-  bindStepCardClick(stepCalib, () => {
-    if (!currentRecord()) return;
-    if (!calibMode) {
-      enterCalibMode();
-    } else {
-      calibPoints = { O: null, X: null, Y: null };
-      pendingCalibration = null;
-      calibSaveBtn.disabled = true;
-      setCalibSubMode('O');
-      draw();
-      status('已重置标定点，请重新点击 O → X → Y');
-    }
-  });
-
-  // Step 3: re-run measurement; prompt if calibration is missing
-  bindStepCardClick(stepMeasure, () => {
-    if (calibMode) exitCalibMode();
-    if (currentCalibration) runMeasurement();
-    else showToast('请先完成标尺标定', 'error');
-  });
 
   // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
 
@@ -299,7 +239,7 @@ function initQuantificationPage() {
     canvas.style.cursor = 'crosshair';
     canvas.addEventListener('click', handleCalibClick);
     setCalibSubMode('O');
-    updateStepCards();
+    updateToolbarButtons();
     status('标定模式：依次点击图像中的 O 原点 → X 轴点 → Y 轴点');
   }
 
@@ -310,7 +250,7 @@ function initQuantificationPage() {
     canvas.style.cursor = '';
     canvas.removeEventListener('click', handleCalibClick);
     draw();
-    updateStepCards();
+    updateToolbarButtons();
   }
 
   function setCalibSubMode(mode) {
@@ -438,7 +378,7 @@ function initQuantificationPage() {
       const result = await resp.json();
       currentMeasurement = result;
       displayMeasurement(result);
-      updateStepCards();
+      updateToolbarButtons();
       showToast('定量计算完成');
     } catch (err) {
       showToast(err.message || '定量计算失败', 'error');
@@ -526,7 +466,7 @@ function initQuantificationPage() {
       await loadMask(record);
       draw();
       fitToWindow();
-      updateStepCards();
+      updateToolbarButtons();
       if (!currentMaskKind) {
         status(`${record.image_id} · 暂无精修 mask，请先在分割页完成人工精修后再量化`);
       } else {
