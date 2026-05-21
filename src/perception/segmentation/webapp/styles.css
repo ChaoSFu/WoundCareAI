@@ -434,13 +434,13 @@ a.action-link.disabled {
 
 .record-list {
   display: grid;
-  gap: 10px;
+  gap: 6px;
   max-height: calc(100vh - 140px);
   overflow: auto;
 }
 
 .record {
-  padding: 12px 12px;
+  padding: 8px 10px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -981,28 +981,53 @@ code {
   margin-bottom: 10px;
 }
 
+/* ── Quantification page: single-viewport layout ─────────────────────────── */
+
+/* aside: fill grid row, card fills aside, list scrolls inside */
+.quant-body aside {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  height: 100%;
+}
+.quant-aside-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.quant-aside-card .record-list {
+  flex: 1;
+  overflow-y: auto;
+  max-height: none;
+}
+
+/* main: single flex column, fills the grid column */
 .quant-layout main {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  overflow: visible;
-  height: auto;
+  overflow: hidden;
+  height: 100%;
   min-height: 0;
 }
 
-.quant-layout .quant-result-panel,
-.quant-layout .quant-bottom-grid {
-  flex-shrink: 0;
-}
-
+/* workspace: fills main, canvas stretches inside */
 .quant-workspace {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  height: auto;
-  min-height: auto;
   overflow: hidden;
-  flex-shrink: 0;
+}
+
+/* canvas fills remaining workspace space */
+.quant-body .canvas-wrap {
+  flex: 1;
+  min-height: 160px;
+  height: auto;
+  max-height: none;
 }
 
 .schema-preview {
@@ -1025,61 +1050,53 @@ code {
   justify-items: center;
 }
 
-/* ── Quantification result panel ──────────────────────────────────────────── */
+/* ── Quantification result strip (inside workspace card) ──────────────────── */
 
-.quant-result-panel {
-  margin-bottom: 0;
-}
-
-.quant-result-panel h2 {
-  margin-bottom: 0;
-}
-
-.result-metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-  margin: 16px 0 12px;
-}
-
-.result-metric {
-  padding: 20px 16px;
+.quant-result-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 10px 16px;
   border-radius: 18px;
   border: 1px solid var(--line);
   background: linear-gradient(180deg, rgba(255,255,255,0.92), rgba(247,250,252,0.84));
-  text-align: center;
 }
 
-.result-metric-value {
-  font-size: 30px;
+.result-strip-metric {
+  flex: 1;
+  text-align: center;
+  padding: 2px 10px;
+}
+
+.result-strip-value {
+  font-size: 26px;
   font-weight: 800;
   letter-spacing: -0.04em;
   color: var(--green-dark);
   line-height: 1;
-  margin-bottom: 8px;
   font-variant-numeric: tabular-nums;
 }
 
-.result-metric-label {
+.result-strip-label {
   font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--ink-soft);
-  margin-bottom: 4px;
+  margin-top: 4px;
 }
 
-.result-metric-unit {
-  font-size: 12px;
+.result-strip-unit {
   color: var(--muted);
-  font-weight: 700;
+  font-weight: 600;
 }
 
-.result-calib-note {
-  margin: 0 0 14px;
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.6;
+.result-strip-sep {
+  width: 1px;
+  height: 36px;
+  background: var(--line-strong);
+  flex-shrink: 0;
 }
 
 /* ── Step card done state ─────────────────────────────────────────────────── */
@@ -1108,9 +1125,8 @@ code {
 }
 
 @media (max-width: 900px) {
-  .result-metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  .quant-result-strip { flex-wrap: wrap; }
+  .result-strip-sep { display: none; }
 }
 
 @media (max-width: 1200px) {

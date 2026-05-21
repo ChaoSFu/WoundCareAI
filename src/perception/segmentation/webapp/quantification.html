@@ -21,7 +21,7 @@
   </header>
   <div class="layout quant-layout">
     <aside>
-      <section class="card">
+      <section class="card quant-aside-card">
         <div class="aside-header">
           <h2>图像列表</h2>
           <span class="status-chip progress">Phase 1</span>
@@ -60,36 +60,30 @@
         <div class="canvas-wrap">
           <canvas id="quantCanvas"></canvas>
         </div>
-      </section>
 
-      <section id="quantResultPanel" class="card quant-result-panel" hidden>
-        <div class="step-kicker">定量结果</div>
-        <h2>几何测量结果</h2>
-        <div class="result-metrics-grid">
-          <div class="result-metric">
-            <div class="result-metric-value" id="resultArea">—</div>
-            <div class="result-metric-label">面积</div>
-            <div class="result-metric-unit">cm²</div>
+        <div id="quantResultPanel" class="quant-result-strip" hidden>
+          <div class="result-strip-metric">
+            <div class="result-strip-value" id="resultArea">—</div>
+            <div class="result-strip-label">面积 <span class="result-strip-unit">cm²</span></div>
           </div>
-          <div class="result-metric">
-            <div class="result-metric-value" id="resultPerimeter">—</div>
-            <div class="result-metric-label">周长</div>
-            <div class="result-metric-unit">cm</div>
+          <div class="result-strip-sep"></div>
+          <div class="result-strip-metric">
+            <div class="result-strip-value" id="resultPerimeter">—</div>
+            <div class="result-strip-label">周长 <span class="result-strip-unit">cm</span></div>
           </div>
-          <div class="result-metric">
-            <div class="result-metric-value" id="resultLength">—</div>
-            <div class="result-metric-label">最大长度</div>
-            <div class="result-metric-unit">cm</div>
+          <div class="result-strip-sep"></div>
+          <div class="result-strip-metric">
+            <div class="result-strip-value" id="resultLength">—</div>
+            <div class="result-strip-label">最大长度 <span class="result-strip-unit">cm</span></div>
           </div>
-          <div class="result-metric">
-            <div class="result-metric-value" id="resultWidth">—</div>
-            <div class="result-metric-label">最大宽度</div>
-            <div class="result-metric-unit">cm</div>
+          <div class="result-strip-sep"></div>
+          <div class="result-strip-metric">
+            <div class="result-strip-value" id="resultWidth">—</div>
+            <div class="result-strip-label">最大宽度 <span class="result-strip-unit">cm</span></div>
           </div>
+          <button id="resultDownloadBtn" class="primary" disabled>下载 JSON</button>
         </div>
-        <button id="resultDownloadBtn" class="primary" disabled>下载结果 JSON</button>
       </section>
-
     </main>
   </div>
   <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
