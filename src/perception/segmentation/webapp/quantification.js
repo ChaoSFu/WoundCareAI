@@ -130,12 +130,30 @@ function initQuantificationPage() {
     });
   }
 
-  bindStepCardClick(stepCalib, () => {
-    if (!currentRecord()) return;
-    if (!calibMode) enterCalibMode();
+  // Step 1: exit calibration mode (if active) and return to normal view
+  bindStepCardClick(stepInput, () => {
+    if (calibMode) exitCalibMode();
   });
 
+  // Step 2: enter calibration; if already in calibration mode, reset points to restart
+  bindStepCardClick(stepCalib, () => {
+    if (!currentRecord()) return;
+    if (!calibMode) {
+      enterCalibMode();
+    } else {
+      calibPoints = { O: null, X: null, Y: null };
+      pendingCalibration = null;
+      calibSaveBtn.disabled = true;
+      calibComputeBtn.disabled = true;
+      setCalibSubMode('O');
+      draw();
+      status('已重置标定点，请重新点击 O → X → Y');
+    }
+  });
+
+  // Step 3: re-run measurement; prompt if calibration is missing
   bindStepCardClick(stepMeasure, () => {
+    if (calibMode) exitCalibMode();
     if (currentCalibration) runMeasurement();
     else showToast('请先完成标尺标定', 'error');
   });
