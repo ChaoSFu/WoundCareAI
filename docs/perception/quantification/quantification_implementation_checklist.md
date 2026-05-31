@@ -4,27 +4,33 @@
 
 ## Milestone 0：方案冻结
 
-- [ ] 确认 Phase 1 只做半自动双轴标定，不追求全自动
-- [ ] 确认输入 mask 优先使用 `web_refined`，无精修时可回退到 `sam2`
+- [x] 确认 Phase 1 只做半自动双轴标定，不追求全自动
+- [x] 确认输入 mask 固定使用 `web_refined`（量化必须经过人工精修，不回退到 `sam2`）
 - [ ] 确认面积 / 周长 / 长宽的计算口径
 - [ ] 确认 calibration / measurement 输出 JSON schema
 
-## Milestone 1：前端交互
+## Milestone 1：前端交互 ✅
 
-目标：在现有 Web 工具中增加标尺标定与结果展示。
+目标：在独立量化页面实现完整的标尺标定与结果展示闭环。
 
-- [ ] 新增“标尺标定模式”入口
-- [ ] 支持点击 `O / X / Y` 三点
-- [ ] 支持输入 `horizontal_real_mm` / `vertical_real_mm`
-- [ ] 页面展示标定线、标定点、标定质量提示
-- [ ] 页面展示 measurement result card
-- [ ] 支持切换使用 `sam2` 或 `web_refined` mask 做定量
+- [x] 新增”标尺标定模式”入口（`quantCalibrationBtn`，进入后由标定子工具栏接管）
+- [x] 支持点击 `O / X / Y` 三点（自动依序切换，三点到位后自动计算）
+- [x] 支持输入 `O→X` / `O→Y` 真实毫米距离（`calibRealXInput` / `calibRealYInput`）
+- [x] 页面常驻展示标定点（O/X/Y 彩色圆点）和轴线（虚线）
+- [x] 计算并显示 `quality_score`，保存时写入标定 JSON
+- [x] 结果以紧凑条带（`quant-result-strip`）展示在画布下方，含面积 / 周长 / 最大长宽
+- [x] 固定使用 `web_refined` mask，移除 mask 来源切换按钮
+- [x] 单视口布局：无需滚动，工具栏 → 画布 → 结果条一屏完成
+- [x] Ctrl/⌘+滚轮 / 双指捏合缩放（光标为锚点）
+- [x] 拖拽平移
+- [x] 亮度调节（gamma LUT 实现，有效提亮暗图阴影）
+- [x] 上下文感知工具栏（标定模式下隐藏无关按钮）
 
 相关文件：
 
-- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/index.html`
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/quantification.html`
+- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/quantification.js`
 - `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/styles.css`
-- `/Users/chao/code/codex/WoundCareAI/src/perception/segmentation/webapp/legacy-annotator.js`
 
 ## Milestone 2：后端 API
 
