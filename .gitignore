@@ -4,11 +4,17 @@ __pycache__/
 *.pyo
 *.pyd
 *.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
 
 # Virtual environments
 .venv/
 venv/
 ENV/
+env/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -20,9 +26,26 @@ ENV/
 
 # Model weights and artifacts
 *.pth
+*.pt
 *.ckpt
 *.h5
 *.onnx
+*.safetensors
+*.bin
+checkpoints/
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Type checking
+.mypy_cache/
+
+# Secrets / env
+.env
+.env.*
+!.env.example
 
 # Logs
 logs/
