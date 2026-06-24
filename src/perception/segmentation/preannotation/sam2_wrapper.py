@@ -278,8 +278,11 @@ class SAM2Wrapper(LazyTorchWrapper):
         """Convert a config file path under the `sam2` package into a Hydra spec."""
 
         parts = path.resolve().parts
+        if "configs" in parts:
+            configs_index = parts.index("configs")
+            return "/".join(parts[configs_index:])
         if "sam2" in parts:
-            sam2_index = parts.index("sam2")
+            sam2_index = len(parts) - 1 - parts[::-1].index("sam2")
             relative_parts = parts[sam2_index + 1 :]
             if relative_parts:
                 return "/".join(relative_parts)
