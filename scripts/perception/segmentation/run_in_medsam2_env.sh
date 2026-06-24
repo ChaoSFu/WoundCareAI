@@ -8,6 +8,17 @@ PYTHON_BIN="${MEDSAM2_PYTHON_BIN:-}"
 
 cd "$ROOT_DIR"
 
+if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+  VENV_BIN_PATH="${VIRTUAL_ENV%/}/bin"
+  PATH=":${PATH}:"
+  PATH="${PATH//:${VENV_BIN_PATH}:/:}"
+  PATH="${PATH#:}"
+  PATH="${PATH%:}"
+  unset VIRTUAL_ENV
+fi
+unset PYTHONPATH
+unset PYTHONHOME
+
 if [[ -n "$PYTHON_BIN" ]]; then
   if [[ ! -x "$PYTHON_BIN" ]]; then
     echo "MedSAM2 environment python not found: $PYTHON_BIN" >&2
