@@ -176,6 +176,9 @@ class SAM2Wrapper(LazyTorchWrapper):
                     exc,
                 )
                 raise RuntimeError(f"SAM2 native inference failed: {exc}") from exc
+        if status.checkpoint_exists:
+            reasons = ", ".join(status.reasons) or "native backend unavailable"
+            raise RuntimeError(f"SAM2 checkpoint is configured but native backend is unavailable: {reasons}")
 
         LOGGER.warning("Using placeholder SAM2 behavior for %s (%s).", image_path, ", ".join(status.reasons))
         mask = build_prompt_seed_mask(image_shape, prompt)
