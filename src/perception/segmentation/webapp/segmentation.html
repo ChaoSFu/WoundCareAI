@@ -87,11 +87,16 @@
           <button id="stepSavePromptBtn" class="primary">保存 Prompt</button>
           <a id="openImageLink" class="action-link" href="#" target="_blank" rel="noreferrer">打开原图</a>
         </div>
-        <div id="preannotationToolbar" class="toolbar mode-toolbar" aria-hidden="true">
-          <span class="toolbar-label">预标注工具</span>
-          <button id="runSam2Btn" class="primary">运行 SAM2 预标注</button>
-          <button id="stepResultBtn">查看结果</button>
-          <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
+        <div id="preannotationToolbar" class="toolbar mode-toolbar preannotation-toolbar" aria-hidden="true">
+          <div class="toolbar-copy">
+            <span class="toolbar-label">预标注</span>
+            <span class="toolbar-hint">使用当前 Box / 正点 / 负点生成本图 SAM2 mask。</span>
+          </div>
+          <div class="toolbar-actions">
+            <button id="runSam2Btn" class="primary">运行 SAM2 预标注</button>
+            <button id="stepResultBtn">查看结果</button>
+            <a id="openSam2MaskLink" class="action-link disabled" href="#" target="_blank" rel="noreferrer">打开 SAM2 mask</a>
+          </div>
           <span id="sam2UnavailableHint" class="sam2-unavailable-hint" hidden>SAM2 未配置，启动时需设置 --sam2-checkpoint</span>
         </div>
         <div id="refineToolbar" class="toolbar mode-toolbar" aria-hidden="true">

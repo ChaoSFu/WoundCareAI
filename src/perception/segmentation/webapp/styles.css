@@ -362,6 +362,46 @@ main {
   text-transform: uppercase;
 }
 
+.toolbar-copy {
+  display: inline-grid;
+  gap: 3px;
+  min-width: 220px;
+}
+
+.toolbar-copy .toolbar-label {
+  margin-right: 0;
+}
+
+.toolbar-hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.toolbar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.preannotation-toolbar {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.9fr) auto minmax(220px, 1fr);
+  gap: 12px;
+  align-items: center;
+  min-height: 64px;
+  padding: 12px 14px;
+}
+
+.preannotation-toolbar .toolbar-actions {
+  justify-content: center;
+}
+
+.preannotation-toolbar .sam2-unavailable-hint {
+  justify-self: end;
+}
+
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.running:disabled { cursor: wait; }
 button,
@@ -669,6 +709,16 @@ code {
 
   .workflow {
     grid-template-columns: 1fr;
+  }
+
+  .preannotation-toolbar {
+    grid-template-columns: 1fr;
+    align-items: start;
+  }
+
+  .preannotation-toolbar .toolbar-actions,
+  .preannotation-toolbar .sam2-unavailable-hint {
+    justify-self: start;
   }
 }
 
