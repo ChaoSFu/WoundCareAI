@@ -475,12 +475,15 @@ a.action-link.disabled {
 .record-list {
   display: grid;
   gap: 6px;
+  align-content: start;
+  grid-auto-rows: max-content;
   max-height: calc(100vh - 140px);
   overflow: auto;
 }
 
 .record {
-  padding: 8px 10px;
+  min-height: 58px;
+  padding: 9px 10px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -839,6 +842,8 @@ code {
 .record-group-body {
   display: grid;
   gap: 8px;
+  align-content: start;
+  grid-auto-rows: max-content;
 }
 
 .toast-host {

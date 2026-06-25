@@ -586,23 +586,31 @@ export function initLegacyAnnotator() {
       item.className = `record ${index === currentIndex ? "active" : ""}`;
       const meta = document.createElement("div");
       meta.className = "record-main";
-      const marked = record.prompt && (record.prompt.bounding_box || record.prompt.points?.length) ? "已标" : "未标";
-      const result = record.has_sam2_mask ? "有结果" : "无结果";
       const titleLine = document.createElement("div");
       titleLine.className = "record-title";
       const title = document.createElement("b");
       title.textContent = record.image_id;
       titleLine.appendChild(title);
-      titleLine.append(` · ${marked} · ${result}`);
-      if (record.has_web_refined_mask) {
-        titleLine.append(" · ");
-        const badge = document.createElement("span");
-        badge.className = "badge";
-        badge.textContent = "已修正";
-        titleLine.appendChild(badge);
+      const badgeItems = [];
+      if (record.prompt && (record.prompt.bounding_box || record.prompt.points?.length)) badgeItems.push("已标");
+      if (record.has_sam2_mask) badgeItems.push("有结果");
+      if (record.has_web_refined_mask) badgeItems.push("已修正");
+      if (badgeItems.length) {
+        const statusWrap = document.createElement("span");
+        statusWrap.className = "record-badges";
+        badgeItems.forEach((label) => {
+          const badge = document.createElement("span");
+          badge.className = "badge";
+          badge.textContent = label;
+          statusWrap.appendChild(badge);
+        });
+        titleLine.appendChild(statusWrap);
       }
       const subtitle = document.createElement("small");
-      subtitle.textContent = record.image_path || "";
+      const fullPath = record.image_path || "";
+      subtitle.textContent = fullPath ? "悬停查看原图路径" : "暂无原图路径";
+      subtitle.title = fullPath;
+      item.title = fullPath ? `原图路径：${fullPath}` : record.image_id;
       meta.appendChild(titleLine);
       meta.appendChild(subtitle);
       item.appendChild(meta);
