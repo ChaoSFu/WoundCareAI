@@ -46,6 +46,7 @@ htmlcov/
 .env
 .env.*
 !.env.example
+configs/storage.local.yaml
 
 # Logs
 logs/

@@ -19,14 +19,35 @@ the server logs a warning.
 
 ## Runtime Configuration
 
-Use environment variables in production:
+Use a local config file on the server:
+
+```bash
+cp configs/storage.local.example.yaml configs/storage.local.yaml
+nano configs/storage.local.yaml
+```
+
+Example `configs/storage.local.yaml`:
+
+```yaml
+storage:
+  root: /data/code/WoundCareAI
+
+database:
+  url: postgresql://woundcare:change-me@127.0.0.1:5432/woundcareai
+```
+
+`configs/storage.local.yaml` is ignored by Git and should hold the real
+password. At startup the service reads `configs/storage.yaml`, then overrides it
+with `configs/storage.local.yaml` when present.
+
+You can still override config with environment variables or flags when needed:
 
 ```bash
 export WOUNDCARE_DATABASE_URL='postgresql://woundcare:change-me@127.0.0.1:5432/woundcareai'
 export WOUNDCARE_STORAGE_ROOT='/data/code/WoundCareAI'
 ```
 
-Or pass flags:
+Or:
 
 ```bash
 python scripts/perception/segmentation/launch_prompt_annotator.py \

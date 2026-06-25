@@ -27,6 +27,65 @@ from src.storage.clinical_db import ClinicalDatabase
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
+DEFAULT_STORAGE_CONFIG = Path("configs/storage.yaml")
+
+
+def _deep_merge(left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
+    """Return a shallow-recursive merge where right-side values win."""
+
+    merged = dict(left)
+    for key, value in right.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def load_storage_config(config_path: Path) -> dict[str, object]:
+    """Load storage config plus optional sibling `*.local.yaml` overrides."""
+
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError("PyYAML is required to read storage config.") from exc
+
+    def read_yaml(path: Path) -> dict[str, object]:
+        if not path.exists():
+            return {}
+        with path.open("r", encoding="utf-8") as handle:
+            payload = yaml.safe_load(handle) or {}
+        if not isinstance(payload, dict):
+            raise ValueError(f"Storage config must be a mapping: {path}")
+        return payload
+
+    config = read_yaml(config_path)
+    local_path = config_path.with_name(f"{config_path.stem}.local{config_path.suffix}")
+    return _deep_merge(config, read_yaml(local_path))
+
+
+def resolve_storage_runtime_config(args: argparse.Namespace) -> tuple[str, Path]:
+    """Resolve DB URL and storage root from CLI, env, and YAML config."""
+
+    config = load_storage_config(args.storage_config)
+    database_config = config.get("database", {})
+    storage_config = config.get("storage", {})
+    if not isinstance(database_config, dict):
+        database_config = {}
+    if not isinstance(storage_config, dict):
+        storage_config = {}
+
+    database_env = str(database_config.get("url_env") or "WOUNDCARE_DATABASE_URL")
+    storage_env = str(storage_config.get("root_env") or "WOUNDCARE_STORAGE_ROOT")
+    database_url = (
+        args.database_url
+        or os.environ.get(database_env)
+        or str(database_config.get("url") or "")
+    )
+    storage_root_value = (
+        str(args.storage_root) if args.storage_root is not None else ""
+    ) or os.environ.get(storage_env) or str(storage_config.get("root") or ".")
+    return database_url, Path(storage_root_value)
 
 
 class PromptStore:
@@ -855,15 +914,21 @@ def parse_args() -> argparse.Namespace:
         help="Directory for quantification calibration and measurement files (default: data/processed/quantification).",
     )
     parser.add_argument(
+        "--storage-config",
+        type=Path,
+        default=Path(os.environ.get("WOUNDCARE_STORAGE_CONFIG", DEFAULT_STORAGE_CONFIG)),
+        help="YAML config for database URL and storage root. A sibling *.local.yaml file is loaded if present.",
+    )
+    parser.add_argument(
         "--database-url",
-        default=os.environ.get("WOUNDCARE_DATABASE_URL", ""),
-        help="Optional PostgreSQL DSN for syncing clinical records (e.g. postgresql://user:pass@host:5432/db).",
+        default="",
+        help="Optional PostgreSQL DSN override. If omitted, configs/storage*.yaml and env vars are used.",
     )
     parser.add_argument(
         "--storage-root",
         type=Path,
-        default=Path(os.environ.get("WOUNDCARE_STORAGE_ROOT", ".")),
-        help="Storage root used to convert absolute file paths into relative storage_uri values.",
+        default=None,
+        help="Storage root override used to convert absolute file paths into relative storage_uri values.",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
@@ -873,7 +938,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
-    clinical_db = ClinicalDatabase.from_optional_config(args.database_url, args.storage_root)
+    database_url, storage_root = resolve_storage_runtime_config(args)
+    clinical_db = ClinicalDatabase.from_optional_config(database_url, storage_root)
     app = build_app(
         args.manifest,
         args.prompts_json,

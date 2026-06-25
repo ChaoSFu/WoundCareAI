@@ -2,9 +2,10 @@ storage:
   # Absolute file prefix kept outside database rows. Database storage_uri values
   # are stored relative to this root whenever possible.
   root: /data/code/WoundCareAI
+  root_env: WOUNDCARE_STORAGE_ROOT
 
 database:
-  # Prefer setting WOUNDCARE_DATABASE_URL in production so credentials are not
-  # committed. Example:
-  # postgresql://woundcare:change-me@127.0.0.1:5432/woundcareai
+  # Keep this empty in committed config. Put real credentials in
+  # configs/storage.local.yaml on the server, or set WOUNDCARE_DATABASE_URL.
+  url: ""
   url_env: WOUNDCARE_DATABASE_URL

@@ -1,0 +1,5 @@
+storage:
+  root: /data/code/WoundCareAI
+
+database:
+  url: postgresql://woundcare:change-me@127.0.0.1:5432/woundcareai
