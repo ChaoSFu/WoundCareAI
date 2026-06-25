@@ -51,6 +51,8 @@ function initQuantificationPage() {
   let calibPoints = { O: null, X: null, Y: null };
   let currentCalibration = null;  // loaded from backend
   let pendingCalibration = null;  // computed but not yet saved
+  let calibrationSaveTimer = null;
+  let calibrationSaveSeq = 0;
   let currentMeasurement = null;
 
   function currentRecord() {
@@ -304,6 +306,7 @@ function initQuantificationPage() {
     calibToolbar.setAttribute('aria-hidden', 'false');
     canvas.style.cursor = 'crosshair';
     canvas.addEventListener('click', handleCalibClick);
+    calibSaveBtn.textContent = currentCalibration ? '更新标定' : '保存标定';
     setCalibSubMode('O');
     updateToolbarButtons();
     status('标定模式：依次点击图像中的 O 原点 → X 轴点 → Y 轴点');
@@ -369,28 +372,58 @@ function initQuantificationPage() {
       quality_score: qualityScore,
     };
     calibSaveBtn.disabled = false;
-    status(`标定完成 · 精度评分 ${qualityScore} · 点击"保存标定"确认`);
+    calibSaveBtn.textContent = '保存标定';
+    status(`标定完成 · 精度评分 ${qualityScore} · 正在自动保存到服务端…`);
+    scheduleAutoSaveCalibration();
   }
 
-  async function saveCalibration() {
+  function markCurrentRecordCalibrated() {
+    const record = currentRecord();
+    if (!record) return;
+    record.has_calibration = true;
+    renderRecords();
+  }
+
+  function scheduleAutoSaveCalibration() {
+    window.clearTimeout(calibrationSaveTimer);
+    calibrationSaveTimer = window.setTimeout(() => {
+      saveCalibration({ stayInMode: true, silent: true });
+    }, 350);
+  }
+
+  async function saveCalibration({ stayInMode = false, silent = false } = {}) {
     const record = currentRecord();
     if (!record || !pendingCalibration) return;
+    const imageId = record.image_id;
+    const calibrationToSave = pendingCalibration;
+    const saveSeq = ++calibrationSaveSeq;
+    calibSaveBtn.disabled = true;
+    calibSaveBtn.textContent = '保存中…';
     try {
       const resp = await fetch('/api/calibration', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image_id: record.image_id, calibration: pendingCalibration }),
+        body: JSON.stringify({ image_id: imageId, calibration: calibrationToSave }),
       });
       if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '保存标定失败');
-      currentCalibration = pendingCalibration;
-      pendingCalibration = null;
+      const result = await resp.json();
+      if (saveSeq !== calibrationSaveSeq || currentRecord()?.image_id !== imageId) return;
+      currentCalibration = result.calibration || calibrationToSave;
+      if (pendingCalibration === calibrationToSave) pendingCalibration = null;
       calibSaveBtn.disabled = true;
+      calibSaveBtn.textContent = '已保存';
       measureBtn.disabled = false;
       calibrationBtn.textContent = '重新标定';
-      exitCalibMode();
-      showToast('标定已保存');
+      markCurrentRecordCalibrated();
+      draw();
+      status(`${imageId} · 标定已保存到服务端 · 缩放 ${Math.round(zoomScale * 100)}%`);
+      if (!stayInMode) exitCalibMode();
+      if (!silent) showToast('标定已保存');
     } catch (err) {
+      calibSaveBtn.disabled = false;
+      calibSaveBtn.textContent = '重试保存';
       showToast(err.message || '保存标定失败', 'error');
+      status(err.message || '保存标定失败');
     }
   }
 
@@ -534,8 +567,10 @@ function initQuantificationPage() {
 
     // Reset state for new record
     if (calibMode) exitCalibMode();
+    window.clearTimeout(calibrationSaveTimer);
     calibPoints = { O: null, X: null, Y: null };
     pendingCalibration = null;
+    calibSaveBtn.textContent = '保存标定';
     calibSaveBtn.disabled = true;
     currentMeasurement = null;
     resultPanel.hidden = true;

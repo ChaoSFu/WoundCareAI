@@ -193,6 +193,8 @@ class AnnotationServerState:
     def save_calibration(self, image_id: str, calibration: dict[str, object]) -> Path:
         if image_id not in self.record_by_image_id:
             raise KeyError(image_id)
+        calibration = dict(calibration)
+        calibration["server_saved_at"] = datetime.now().isoformat(timespec="seconds")
         path = self._calibration_path(image_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
@@ -631,10 +633,16 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             calibration = payload["calibration"]
             if image_id not in state.record_by_image_id:
                 raise ValueError(f"Unknown image_id: {image_id}")
-            state.save_calibration(image_id, calibration)
+            calibration_path = state.save_calibration(image_id, calibration)
+            calibration = state.load_calibration(image_id) or calibration
         except Exception as exc:
             _raise_bad_request(exc)
-        return JSONResponse({"status": "saved", "image_id": image_id, "calibration": calibration})
+        return JSONResponse({
+            "status": "saved",
+            "image_id": image_id,
+            "calibration": calibration,
+            "calibration_path": str(calibration_path),
+        })
 
     @app.get("/api/measurement")
     def get_measurement(image_id: str) -> JSONResponse:
