@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,8 @@ class MedSAM2Wrapper(LazyTorchWrapper):
         torch = self._safe_import("torch")
         if torch is None:
             raise RuntimeError("torch is required for MedSAM2 inference.")
+        if self._env_flag("MEDSAM2_DISABLE_CUDNN") or self._env_flag("SAM2_DISABLE_CUDNN"):
+            torch.backends.cudnn.enabled = False
 
         self._register_omegaconf_resolvers()
 
@@ -83,6 +86,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             "model_config_spec": config_spec,
             "device": status.resolved_device,
             "use_half_precision": self.use_half_precision and status.resolved_device == "cuda",
+            "cudnn_enabled": bool(torch.backends.cudnn.enabled),
             "backend_module_candidates": self.backend_module_candidates(),
         }
 
@@ -140,6 +144,7 @@ class MedSAM2Wrapper(LazyTorchWrapper):
                     "model_config_spec": model["model_config_spec"],
                     "device": model["device"],
                     "use_half_precision": model["use_half_precision"],
+                    "cudnn_enabled": model["cudnn_enabled"],
                     "backend_module_candidates": model["backend_module_candidates"],
                 },
                 "status": "native_image_predictor",
@@ -225,6 +230,11 @@ class MedSAM2Wrapper(LazyTorchWrapper):
             if relative_parts:
                 return "/".join(relative_parts)
         return str(path)
+
+    def _env_flag(self, name: str) -> bool:
+        """Read a permissive boolean flag from the process environment."""
+
+        return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
     def _register_omegaconf_resolvers(self) -> None:
         """Register custom OmegaConf resolvers used by MedSAM2 configs."""

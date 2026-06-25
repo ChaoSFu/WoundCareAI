@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,8 @@ class SAM2Wrapper(LazyTorchWrapper):
         torch = self._safe_import("torch")
         if torch is None:
             raise RuntimeError("torch is required for SAM2 inference.")
+        if self._env_flag("SAM2_DISABLE_CUDNN"):
+            torch.backends.cudnn.enabled = False
 
         config_spec, resolved_config_path = self._resolve_model_config_spec()
         if config_spec is None:
@@ -71,6 +74,7 @@ class SAM2Wrapper(LazyTorchWrapper):
             "model_config_spec": config_spec,
             "device": status.resolved_device,
             "use_half_precision": self.use_half_precision and status.resolved_device == "cuda",
+            "cudnn_enabled": bool(torch.backends.cudnn.enabled),
             "backend_module_candidates": self.backend_module_candidates(),
         }
 
@@ -141,6 +145,7 @@ class SAM2Wrapper(LazyTorchWrapper):
                 "model_config_spec": model["model_config_spec"],
                 "device": model["device"],
                 "use_half_precision": model["use_half_precision"],
+                "cudnn_enabled": model["cudnn_enabled"],
                 "backend_module_candidates": model["backend_module_candidates"],
             },
             "crop_box": crop_box,
@@ -287,6 +292,11 @@ class SAM2Wrapper(LazyTorchWrapper):
             if relative_parts:
                 return "/".join(relative_parts)
         return str(path)
+
+    def _env_flag(self, name: str) -> bool:
+        """Read a permissive boolean flag from the process environment."""
+
+        return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
     def _build_auto_prompt(self, image: np.ndarray) -> tuple[PromptBundle, dict[str, object]]:
         """Detect a likely wound ROI and convert it into a prompt bundle."""
