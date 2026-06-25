@@ -643,6 +643,14 @@ canvas {
   flex: none;
 }
 
+.quant-canvas-overlay {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  margin: 0;
+  box-shadow: none;
+}
+
 .hint,
 .status,
 li {
@@ -1111,6 +1119,10 @@ code {
 .quant-body canvas {
   border-radius: 12px;
   box-shadow: 0 18px 42px rgba(16, 24, 40, 0.16);
+}
+
+.quant-body .quant-canvas-overlay {
+  box-shadow: none;
 }
 
 .schema-preview {

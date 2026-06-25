@@ -2,6 +2,8 @@ function initQuantificationPage() {
   const recordList = document.getElementById('quantRecordList');
   const canvas = document.getElementById('quantCanvas');
   const ctx = canvas.getContext('2d');
+  const overlayCanvas = document.getElementById('quantOverlayCanvas');
+  const overlayCtx = overlayCanvas.getContext('2d');
   const statusEl = document.getElementById('quantStatus');
   const toastHost = document.getElementById('toastHost');
   const opacityEl = document.getElementById('quantOpacity');
@@ -97,10 +99,26 @@ function initQuantificationPage() {
     const displayWidth = canvas.width * zoomScale;
     const displayHeight = canvas.height * zoomScale;
     const wrap = canvas.parentElement;
+    const marginLeft = Math.max(0, (wrap.clientWidth - displayWidth) / 2);
+    const marginTop = Math.max(0, (wrap.clientHeight - displayHeight) / 2);
     canvas.style.width = `${displayWidth}px`;
     canvas.style.height = `${displayHeight}px`;
-    canvas.style.marginLeft = `${Math.max(0, (wrap.clientWidth - displayWidth) / 2)}px`;
-    canvas.style.marginTop = `${Math.max(0, (wrap.clientHeight - displayHeight) / 2)}px`;
+    canvas.style.marginLeft = `${marginLeft}px`;
+    canvas.style.marginTop = `${marginTop}px`;
+    syncOverlayDisplay(displayWidth, displayHeight, marginLeft, marginTop);
+  }
+
+  function syncOverlayDisplay(displayWidth, displayHeight, marginLeft, marginTop) {
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = displayWidth * displayHeight > 8000000 ? 1 : Math.min(rawDpr, 2);
+    overlayCanvas.style.width = `${displayWidth}px`;
+    overlayCanvas.style.height = `${displayHeight}px`;
+    overlayCanvas.style.left = `${marginLeft}px`;
+    overlayCanvas.style.top = `${marginTop}px`;
+    overlayCanvas.width = Math.max(1, Math.round(displayWidth * dpr));
+    overlayCanvas.height = Math.max(1, Math.round(displayHeight * dpr));
+    overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    overlayCtx.clearRect(0, 0, displayWidth, displayHeight);
   }
 
   function setZoom(scale, { keepCenter = true } = {}) {
@@ -175,8 +193,8 @@ function initQuantificationPage() {
       ctx.drawImage(maskImage, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
-    drawCalibOverlay();
     applyCanvasDisplaySize();
+    drawCalibOverlay();
   }
 
   function drawCalibOverlay() {
@@ -188,29 +206,33 @@ function initQuantificationPage() {
 
     if (!pts) return;
 
-    // Markers are drawn in image coords, then CSS-scaled with the canvas.
-    // Convert desired screen pixels back into image pixels so O/X/Y stay readable
-    // at both fit-to-window and zoomed-in scales.
-    const screenPx = (px) => px / Math.max(zoomScale, 0.08);
-    const R = screenPx(8);
-    const LW = screenPx(2);
-    const FS = screenPx(13);
-    const labelGap = screenPx(5);
+    const displayWidth = naturalWidth * zoomScale;
+    const displayHeight = naturalHeight * zoomScale;
+    overlayCtx.clearRect(0, 0, displayWidth, displayHeight);
+    const toView = (pt) => ({ x: pt.x * zoomScale, y: pt.y * zoomScale });
+    const R = 8;
+    const LW = 2;
+    const FS = 13;
+    const labelGap = 7;
 
-    ctx.save();
-    ctx.lineWidth = LW;
+    overlayCtx.save();
+    overlayCtx.lineWidth = LW;
+    overlayCtx.lineCap = 'round';
+    overlayCtx.lineJoin = 'round';
 
     // Axis lines from O
     const lineColors = { X: 'rgba(0, 160, 255, 0.7)', Y: 'rgba(0, 200, 90, 0.7)' };
     ['X', 'Y'].forEach(key => {
       if (pts[key] && pts.O) {
-        ctx.strokeStyle = lineColors[key];
-        ctx.setLineDash([screenPx(6), screenPx(5)]);
-        ctx.beginPath();
-        ctx.moveTo(pts.O.x, pts.O.y);
-        ctx.lineTo(pts[key].x, pts[key].y);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        const start = toView(pts.O);
+        const end = toView(pts[key]);
+        overlayCtx.strokeStyle = lineColors[key];
+        overlayCtx.setLineDash([6, 5]);
+        overlayCtx.beginPath();
+        overlayCtx.moveTo(start.x, start.y);
+        overlayCtx.lineTo(end.x, end.y);
+        overlayCtx.stroke();
+        overlayCtx.setLineDash([]);
       }
     });
 
@@ -223,24 +245,55 @@ function initQuantificationPage() {
     ['O', 'X', 'Y'].forEach(key => {
       const pt = pts[key];
       if (!pt) return;
-      ctx.fillStyle = dotColors[key];
-      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-      ctx.lineWidth = 1.5 / zoomScale;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, R, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(10, 18, 28, 0.94)';
-      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-      ctx.lineWidth = screenPx(3);
-      ctx.font = `bold ${FS}px sans-serif`;
-      ctx.textBaseline = 'middle';
-      const labelX = pt.x + R + labelGap;
-      ctx.strokeText(key, labelX, pt.y);
-      ctx.fillText(key, labelX, pt.y);
+      const viewPt = toView(pt);
+      overlayCtx.fillStyle = dotColors[key];
+      overlayCtx.strokeStyle = 'rgba(255,255,255,0.95)';
+      overlayCtx.lineWidth = 2;
+      overlayCtx.beginPath();
+      overlayCtx.arc(viewPt.x, viewPt.y, R, 0, Math.PI * 2);
+      overlayCtx.fill();
+      overlayCtx.stroke();
+      drawMarkerLabel(key, viewPt, displayWidth, displayHeight, R + labelGap);
     });
 
-    ctx.restore();
+    overlayCtx.restore();
+  }
+
+  function drawMarkerLabel(label, point, displayWidth, displayHeight, offset) {
+    overlayCtx.font = `800 ${13}px sans-serif`;
+    overlayCtx.textBaseline = 'middle';
+    const metrics = overlayCtx.measureText(label);
+    const padX = 7;
+    const boxW = Math.ceil(metrics.width + padX * 2);
+    const boxH = 21;
+    const labelX = Math.min(Math.max(point.x + offset, 4), Math.max(4, displayWidth - boxW - 4));
+    const labelY = Math.min(Math.max(point.y - boxH / 2, 4), Math.max(4, displayHeight - boxH - 4));
+    overlayCtx.fillStyle = 'rgba(255,255,255,0.92)';
+    overlayCtx.strokeStyle = 'rgba(15, 23, 42, 0.18)';
+    overlayCtx.lineWidth = 1;
+    roundedRect(overlayCtx, labelX, labelY, boxW, boxH, 7);
+    overlayCtx.fill();
+    overlayCtx.stroke();
+    overlayCtx.fillStyle = 'rgba(10, 18, 28, 0.96)';
+    overlayCtx.fillText(label, labelX + padX, labelY + boxH / 2);
+  }
+
+  function roundedRect(targetCtx, x, y, width, height, radius) {
+    targetCtx.beginPath();
+    if (targetCtx.roundRect) {
+      targetCtx.roundRect(x, y, width, height, radius);
+      return;
+    }
+    targetCtx.moveTo(x + radius, y);
+    targetCtx.lineTo(x + width - radius, y);
+    targetCtx.quadraticCurveTo(x + width, y, x + width, y + radius);
+    targetCtx.lineTo(x + width, y + height - radius);
+    targetCtx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+    targetCtx.lineTo(x + radius, y + height);
+    targetCtx.quadraticCurveTo(x, y + height, x, y + height - radius);
+    targetCtx.lineTo(x, y + radius);
+    targetCtx.quadraticCurveTo(x, y, x + radius, y);
+    targetCtx.closePath();
   }
 
   // ── Calibration mode ───────────────────────────────────────────────────────────
