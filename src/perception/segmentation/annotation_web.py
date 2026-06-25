@@ -23,6 +23,7 @@ import uvicorn
 from .manifest import IMAGE_SUFFIXES, SegmentationManifestRecord, load_manifest, save_manifest
 from .polygons import save_polygon_json
 from .prompts import PromptBundle
+from src.storage.clinical_db import ClinicalDatabase
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
@@ -92,6 +93,7 @@ class AnnotationServerState:
         sam2_device: str,
         import_output_dir: Path,
         quant_dir: Path | None = None,
+        clinical_db: ClinicalDatabase | None = None,
     ) -> None:
         self.manifest_path = manifest_path
         self.refined_output_dir = refined_output_dir
@@ -104,9 +106,59 @@ class AnnotationServerState:
         self.sam2_device = sam2_device
         self.import_output_dir = import_output_dir
         self.quant_dir = quant_dir or (refined_output_dir.parent.parent / "quantification")
+        self.clinical_db = clinical_db
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
+        self._initialize_clinical_db()
+
+    def _initialize_clinical_db(self) -> None:
+        if self.clinical_db is None:
+            return
+        try:
+            self.clinical_db.initialize()
+            self.clinical_db.sync_manifest_records(self.records)
+            self._sync_existing_artifacts_to_db()
+            LOGGER.info("Clinical database sync enabled.")
+        except Exception as exc:
+            LOGGER.warning("Clinical database sync disabled after initialization failure: %s", exc)
+            self.clinical_db = None
+
+    def _sync_clinical_db(self, description: str, callback) -> None:
+        """Best-effort database sync that never blocks the file-backed workflow."""
+
+        if self.clinical_db is None:
+            return
+        try:
+            callback(self.clinical_db)
+        except Exception as exc:
+            LOGGER.warning("Clinical database sync failed for %s: %s", description, exc)
+
+    def _sync_existing_artifacts_to_db(self) -> None:
+        """Sync file-backed artifacts that are not fully represented in the manifest."""
+
+        if self.clinical_db is None:
+            return
+        for image_id, prompt in self.prompt_store.prompts.items():
+            self.clinical_db.save_prompt(image_id, prompt)
+        for record in self.records:
+            image_id = record.image_id
+            web_mask = self.web_refined_mask_path(image_id)
+            if web_mask.exists():
+                polygon_path = self.web_refined_polygon_path(image_id)
+                self.clinical_db.save_mask(
+                    image_id,
+                    "web_refined",
+                    web_mask,
+                    polygon_path=polygon_path if polygon_path.exists() else None,
+                    created_by="web",
+                )
+            calibration = self.load_calibration(image_id)
+            if calibration is not None:
+                self.clinical_db.save_calibration(image_id, calibration)
+            measurement = self.load_measurement(image_id)
+            if measurement is not None:
+                self.clinical_db.save_measurement(measurement)
 
     def records_payload(self) -> list[dict[str, object]]:
         payloads = []
@@ -202,6 +254,10 @@ class AnnotationServerState:
             fh.write("\n")
             tmp = Path(fh.name)
         tmp.replace(path)
+        self._sync_clinical_db(
+            f"calibration {image_id}",
+            lambda db: db.save_calibration(image_id, calibration),
+        )
         return path
 
     def load_measurement(self, image_id: str) -> dict[str, object] | None:
@@ -248,6 +304,10 @@ class AnnotationServerState:
             tmp = Path(fh.name)
         tmp.replace(path)
         self._append_measurement_csv(result)
+        self._sync_clinical_db(
+            f"measurement {image_id}",
+            lambda db: db.save_measurement(result),
+        )
         return result
 
     def _append_measurement_csv(self, result: dict[str, object]) -> None:
@@ -314,6 +374,16 @@ class AnnotationServerState:
         if polygon_payload is not None:
             polygon_path = self.web_refined_polygon_path(image_id)
             save_polygon_json(polygon_payload, polygon_path)
+        self._sync_clinical_db(
+            f"web refined mask {image_id}",
+            lambda db: db.save_mask(
+                image_id,
+                "web_refined",
+                destination,
+                polygon_path=polygon_path,
+                created_by="web",
+            ),
+        )
         return destination, polygon_path
 
     def sam2_runtime_payload(self) -> dict[str, object]:
@@ -401,6 +471,19 @@ class AnnotationServerState:
                 break
         self.record_by_image_id = {item.image_id: item for item in self.records}
         save_manifest(self.records, self.manifest_path)
+        if updated_record.sam2_mask_path:
+            self._sync_clinical_db(
+                f"sam2 mask {image_id}",
+                lambda db: db.save_mask(
+                    image_id,
+                    "sam2",
+                    Path(updated_record.sam2_mask_path),
+                    polygon_path=Path(updated_record.sam2_mask_path).with_suffix(".polygon.json"),
+                    model_name="SAM2",
+                    model_checkpoint=self.sam2_checkpoint,
+                    created_by="sam2",
+                ),
+            )
         return {
             "status": "completed",
             "image_id": image_id,
@@ -462,6 +545,10 @@ class AnnotationServerState:
             self.records.append(record)
             self.record_by_image_id[image_id] = record
             imported.append(record)
+            self._sync_clinical_db(
+                f"imported image {image_id}",
+                lambda db, imported_record=record: db.upsert_imported_record(imported_record),
+            )
         save_manifest(self.records, self.manifest_path)
         return {
             "status": "imported",
@@ -496,6 +583,7 @@ class AnnotationServerState:
         self.records = [item for item in self.records if item.image_id != image_id]
         self.record_by_image_id = {item.image_id: item for item in self.records}
         self.prompt_store.delete_prompt(image_id)
+        self._sync_clinical_db(f"delete image {image_id}", lambda db: db.delete_image(image_id))
         save_manifest(self.records, self.manifest_path)
 
         for path in cleanup_paths:
@@ -558,6 +646,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
                 "points": payload.get("points", []),
             })
             state.prompt_store.save_prompt(image_id, prompt)
+            state._sync_clinical_db(
+                f"prompt {image_id}",
+                lambda db: db.save_prompt(image_id, prompt),
+            )
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse({"status": "saved", "image_id": image_id})
@@ -686,6 +778,7 @@ def build_app(
     sam2_device: str,
     import_output_dir: Path,
     quant_dir: Path | None = None,
+    clinical_db: ClinicalDatabase | None = None,
 ) -> FastAPI:
     state = AnnotationServerState(
         manifest_path,
@@ -700,6 +793,7 @@ def build_app(
         sam2_device,
         import_output_dir,
         quant_dir,
+        clinical_db,
     )
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
@@ -760,6 +854,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Directory for quantification calibration and measurement files (default: data/processed/quantification).",
     )
+    parser.add_argument(
+        "--database-url",
+        default=os.environ.get("WOUNDCARE_DATABASE_URL", ""),
+        help="Optional PostgreSQL DSN for syncing clinical records (e.g. postgresql://user:pass@host:5432/db).",
+    )
+    parser.add_argument(
+        "--storage-root",
+        type=Path,
+        default=Path(os.environ.get("WOUNDCARE_STORAGE_ROOT", ".")),
+        help="Storage root used to convert absolute file paths into relative storage_uri values.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host. Use 0.0.0.0 for remote SSH access.")
     parser.add_argument("--port", type=int, default=7861, help="Bind port.")
     return parser.parse_args()
@@ -768,6 +873,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
+    clinical_db = ClinicalDatabase.from_optional_config(args.database_url, args.storage_root)
     app = build_app(
         args.manifest,
         args.prompts_json,
@@ -781,6 +887,7 @@ def main() -> None:
         args.sam2_device,
         args.import_output_dir,
         args.quant_dir,
+        clinical_db,
     )
     LOGGER.info("Open http://%s:%s", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

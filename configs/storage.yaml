@@ -1,0 +1,10 @@
+storage:
+  # Absolute file prefix kept outside database rows. Database storage_uri values
+  # are stored relative to this root whenever possible.
+  root: /data/code/WoundCareAI
+
+database:
+  # Prefer setting WOUNDCARE_DATABASE_URL in production so credentials are not
+  # committed. Example:
+  # postgresql://woundcare:change-me@127.0.0.1:5432/woundcareai
+  url_env: WOUNDCARE_DATABASE_URL
