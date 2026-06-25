@@ -514,7 +514,11 @@ a.action-link.disabled {
 
 .record-title {
   min-width: 0;
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  justify-content: center;
+  flex-wrap: wrap;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.4;
@@ -549,9 +553,27 @@ a.action-link.disabled {
   white-space: nowrap;
   margin-top: 2px;
   opacity: 0.75;
+  text-align: center;
 }
 
-.record .badge { color: var(--green); font-weight: 800; }
+.record-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.record .badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 18px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.1);
+  color: var(--green-dark);
+  font-size: 11px;
+  font-weight: 800;
+}
 
 .record-empty {
   padding: 16px 14px;
