@@ -94,8 +94,13 @@ function initQuantificationPage() {
   // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
 
   function applyCanvasDisplaySize() {
-    canvas.style.width = `${canvas.width * zoomScale}px`;
-    canvas.style.height = `${canvas.height * zoomScale}px`;
+    const displayWidth = canvas.width * zoomScale;
+    const displayHeight = canvas.height * zoomScale;
+    const wrap = canvas.parentElement;
+    canvas.style.width = `${displayWidth}px`;
+    canvas.style.height = `${displayHeight}px`;
+    canvas.style.marginLeft = `${Math.max(0, (wrap.clientWidth - displayWidth) / 2)}px`;
+    canvas.style.marginTop = `${Math.max(0, (wrap.clientHeight - displayHeight) / 2)}px`;
   }
 
   function setZoom(scale, { keepCenter = true } = {}) {
