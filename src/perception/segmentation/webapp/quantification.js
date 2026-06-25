@@ -113,7 +113,7 @@ function initQuantificationPage() {
     const ratioX = centerX / oldWidth;
     const ratioY = centerY / oldHeight;
     zoomScale = Math.max(0.08, Math.min(4, scale));
-    applyCanvasDisplaySize();
+    draw();
     if (keepCenter) {
       wrap.scrollLeft = Math.max(0, canvas.width * zoomScale * ratioX - wrap.clientWidth / 2);
       wrap.scrollTop = Math.max(0, canvas.height * zoomScale * ratioY - wrap.clientHeight / 2);
@@ -188,10 +188,14 @@ function initQuantificationPage() {
 
     if (!pts) return;
 
-    // Markers are drawn in canvas (image) coords. Use 1/zoomScale to keep a fixed screen size.
-    const R = 9 / zoomScale;
-    const LW = 1.8 / zoomScale;
-    const FS = Math.max(11, 14 / zoomScale);
+    // Markers are drawn in image coords, then CSS-scaled with the canvas.
+    // Convert desired screen pixels back into image pixels so O/X/Y stay readable
+    // at both fit-to-window and zoomed-in scales.
+    const screenPx = (px) => px / Math.max(zoomScale, 0.08);
+    const R = screenPx(8);
+    const LW = screenPx(2);
+    const FS = screenPx(13);
+    const labelGap = screenPx(5);
 
     ctx.save();
     ctx.lineWidth = LW;
@@ -201,7 +205,7 @@ function initQuantificationPage() {
     ['X', 'Y'].forEach(key => {
       if (pts[key] && pts.O) {
         ctx.strokeStyle = lineColors[key];
-        ctx.setLineDash([5 / zoomScale, 4 / zoomScale]);
+        ctx.setLineDash([screenPx(6), screenPx(5)]);
         ctx.beginPath();
         ctx.moveTo(pts.O.x, pts.O.y);
         ctx.lineTo(pts[key].x, pts[key].y);
@@ -226,10 +230,14 @@ function initQuantificationPage() {
       ctx.arc(pt.x, pt.y, R, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#000';
+      ctx.fillStyle = 'rgba(10, 18, 28, 0.94)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = screenPx(3);
       ctx.font = `bold ${FS}px sans-serif`;
       ctx.textBaseline = 'middle';
-      ctx.fillText(key, pt.x + R + 3 / zoomScale, pt.y);
+      const labelX = pt.x + R + labelGap;
+      ctx.strokeText(key, labelX, pt.y);
+      ctx.fillText(key, labelX, pt.y);
     });
 
     ctx.restore();
