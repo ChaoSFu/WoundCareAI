@@ -345,7 +345,7 @@ function initQuantificationPage() {
     if (calibPoints.O && calibPoints.X && calibPoints.Y) computeCalibration();
   }
 
-  function computeCalibration() {
+  function computeCalibration({ autoSave = !activeAutoCandidate } = {}) {
     const { O, X, Y } = calibPoints;
     if (!O || !X || !Y) return;
 
@@ -390,8 +390,12 @@ function initQuantificationPage() {
     }
     calibSaveBtn.disabled = false;
     calibSaveBtn.textContent = '保存标定';
-    status(`标定完成 · 精度评分 ${qualityScore} · 正在自动保存到服务端…`);
-    scheduleAutoSaveCalibration();
+    if (autoSave) {
+      status(`标定完成 · 精度评分 ${qualityScore} · 正在自动保存到服务端…`);
+      scheduleAutoSaveCalibration();
+    } else {
+      status(`已生成自动标定候选 · 精度评分 ${qualityScore} · 请目视确认后点击“保存标定”`);
+    }
   }
 
   function markCurrentRecordCalibrated() {
@@ -478,11 +482,11 @@ function initQuantificationPage() {
         Y: candidate.y_point,
       };
       setCalibSubMode('O');
-      computeCalibration();
+      computeCalibration({ autoSave: false });
       draw();
       const score = candidate.quality_score != null ? ` · 识别置信 ${candidate.quality_score}` : '';
-      status(`已自动填入标尺候选点${score}，请目视确认后再执行定量计算`);
-      showToast('已填入自动标定候选点');
+      status(`已自动填入标尺候选点${score}，请目视确认后点击“保存标定”`);
+      showToast('已填入自动候选点，请确认后保存');
     } catch (err) {
       showToast(err.message || '自动识别标尺失败，请手动标定', 'error');
       status(err.message || '自动识别标尺失败，请手动标定');

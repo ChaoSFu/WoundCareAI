@@ -153,7 +153,11 @@ def detect_l_ruler_calibration(
     min_rgb = rgb.min(axis=2)
     saturation = (max_rgb - min_rgb) / (max_rgb + 1e-6)
 
-    paper_mask = (saturation < 0.20) & (max_rgb > 0.34) & (gray < 235)
+    # Prefer bright, low-saturation ruler material. The previous relaxed mask
+    # could absorb skin or background in dim photos and create bad candidates.
+    paper_mask = (saturation < 0.24) & (gray > 105) & (gray < 245)
+    if paper_mask.mean() < 0.01:
+        paper_mask = (saturation < 0.28) & (gray > 85) & (gray < 245)
     col_ratio = paper_mask.mean(axis=0)
     row_ratio = paper_mask.mean(axis=1)
     try:
@@ -198,34 +202,29 @@ def detect_l_ruler_calibration(
 
     used_edge_fallback = len(vertical_edges) < height * 0.08 or len(horizontal_edges) < width * 0.08
     if used_edge_fallback:
-        # Some clinical photos have glare, skin-colored rulers, or cropped axes.
-        # Return an editable low-confidence candidate instead of failing the UI.
-        vertical_line = (0.0, float(vx1))
-        horizontal_line = (0.0, float(hy0))
-        origin_x, origin_y = float(vx1), float(hy0)
-    else:
-        vertical_line = _fit_line_x_from_y(vertical_edges)
-        horizontal_line = _fit_line_y_from_x(horizontal_edges)
-        origin_x, origin_y = _intersection(vertical_line, horizontal_line)
+        raise ValueError(
+            "Unable to reliably trace ruler edges. Please use manual calibration for this image."
+        )
+
+    vertical_line = _fit_line_x_from_y(vertical_edges)
+    horizontal_line = _fit_line_y_from_x(horizontal_edges)
+    origin_x, origin_y = _intersection(vertical_line, horizontal_line)
 
     dark_mask = (gray < 105) & (saturation < 0.55)
     h_strip = dark_mask[max(0, hy0 - 8) : min(height, hy0 + max(45, (hy1 - hy0) // 2)), max(0, int(origin_x)) : width]
     v_strip = dark_mask[0 : min(height, int(origin_y)), max(0, vx1 - max(45, (vx1 - vx0) // 2)) : min(width, vx1 + 20)]
-    used_tick_fallback = False
     try:
         tick_x, tick_conf_x = _estimate_tick_spacing(h_strip.mean(axis=0), 5, max(12, min(45, width // 16)))
-    except ValueError:
-        used_tick_fallback = True
-        visible_x = max(40.0, min(float(width) - origin_x - 8.0, float(width) * 0.45))
-        tick_x = visible_x / max(1.0, real_x_mm)
-        tick_conf_x = 0.05
+    except ValueError as exc:
+        raise ValueError(
+            "Unable to reliably estimate horizontal ruler tick spacing. Please use manual calibration."
+        ) from exc
     try:
         tick_y, tick_conf_y = _estimate_tick_spacing(v_strip.mean(axis=1), 5, max(12, min(45, height // 16)))
-    except ValueError:
-        used_tick_fallback = True
-        visible_y = max(40.0, min(origin_y - 8.0, float(height) * 0.45))
-        tick_y = visible_y / max(1.0, real_y_mm)
-        tick_conf_y = 0.05
+    except ValueError as exc:
+        raise ValueError(
+            "Unable to reliably estimate vertical ruler tick spacing. Please use manual calibration."
+        ) from exc
 
     ux, uy = _unit_from_horizontal_line(horizontal_line)
     vx, vy = _unit_from_vertical_line(vertical_line)
@@ -241,10 +240,6 @@ def detect_l_ruler_calibration(
         }
 
     quality = min(1.0, max(0.0, (v_score + h_score) / 2.0 * 0.6 + (tick_conf_x + tick_conf_y) / 2.0 * 0.4))
-    if used_edge_fallback:
-        quality *= 0.45
-    if used_tick_fallback:
-        quality *= 0.65
     quality = round(quality, 3)
     return {
         "method": "auto_l_ruler_candidate",
@@ -265,8 +260,8 @@ def detect_l_ruler_calibration(
             "tick_confidence_y": round(tick_conf_y, 3),
             "ruler_band_score_x": round(float(h_score), 3),
             "ruler_band_score_y": round(float(v_score), 3),
-            "used_edge_fallback": used_edge_fallback,
-            "used_tick_fallback": used_tick_fallback,
+            "used_edge_fallback": False,
+            "used_tick_fallback": False,
             "note": "Candidate only; visually confirm before measurement.",
         },
     }
