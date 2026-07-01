@@ -87,38 +87,30 @@ scripts/perception/segmentation/launch_prompt_annotator.sh \
 如果希望在 Web 页面中直接点击按钮运行 SAM2，需要同时提供 SAM2 官方环境和 checkpoint：
 
 ```bash
-SAM2_CONDA_ENV=wound-sam2-official \
-SAM2_CHECKPOINT=/home/fuchao/code/external/sam2/checkpoints/sam2.1_hiera_tiny.pt \
-scripts/perception/segmentation/launch_prompt_annotator.sh \
-  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
-  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
-  --refined-output-dir data/processed/segmentation/refined_masks_web \
-  --sam2-output-dir data/processed/segmentation/preannotations/sam2_prompted \
-  --sam2-metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
-  --sam2-results-json data/processed/segmentation/preannotations/sam2_prompted_web_results.json \
-  --sam2-device cuda \
-  --host 127.0.0.1 \
-  --port 7861
+scripts/perception/segmentation/start_server.sh
 ```
 
-也可以不用环境变量，直接传入：
+服务器脚本默认使用：
 
 ```bash
-scripts/perception/segmentation/launch_prompt_annotator.sh \
-  --manifest data/processed/segmentation/manifest_sam2_prompted.csv \
-  --prompts-json data/processed/segmentation/prompts/wound_prompts.json \
-  --refined-output-dir data/processed/segmentation/refined_masks_web \
-  --sam2-conda-env wound-sam2-official \
-  --sam2-checkpoint /home/fuchao/code/external/sam2/checkpoints/sam2.1_hiera_tiny.pt \
-  --sam2-output-dir data/processed/segmentation/preannotations/sam2_prompted \
-  --sam2-metadata-dir data/processed/segmentation/preannotations/sam2_prompted_metadata \
-  --sam2-results-json data/processed/segmentation/preannotations/sam2_prompted_web_results.json \
-  --sam2-device cuda \
-  --host 127.0.0.1 \
-  --port 7861
+BASE_CONDA_ENV=wound-base
+SAM2_CONDA_ENV=wound-sam2-official
+SAM2_CHECKPOINT=/data/models_home/sam2/checkpoints/sam2.1_hiera_large.pt
+SAM2_MODEL_CONFIG=/data/code/external/sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml
+HOST=127.0.0.1
+PORT=7861
 ```
 
-建议使用 `manifest_sam2_prompted.csv` 作为交互式工作 manifest。页面触发 SAM2 后会把当前图片的 `sam2_mask_path` 写回该 manifest，方便后续继续查看、合并展示和人工精修。
+如果模型或端口不同，可以用环境变量覆盖：
+
+```bash
+SAM2_CHECKPOINT=/path/to/sam2.1_hiera_large.pt \
+SAM2_MODEL_CONFIG=/path/to/sam2.1_hiera_l.yaml \
+PORT=7861 \
+scripts/perception/segmentation/start_server.sh
+```
+
+脚本会在启动前检查 manifest、prompt JSON、SAM2 checkpoint、SAM2 model config 和 storage config 是否存在，避免页面启动后才显示 “SAM2 未配置”。
 
 本机浏览器打开首页：
 
