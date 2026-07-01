@@ -11,6 +11,7 @@ function initQuantificationPage() {
   const brightnessEl = document.getElementById('quantBrightness');
   const brightnessLabel = document.getElementById('quantBrightnessLabel');
   const calibrationBtn = document.getElementById('quantCalibrationBtn');
+  const autoCalibrationBtn = document.getElementById('quantAutoCalibrationBtn');
   const measureBtn = document.getElementById('quantMeasureBtn');
   const fitBtn = document.getElementById('quantFitBtn');
   const zoomOutBtn = document.getElementById('quantZoomOutBtn');
@@ -89,6 +90,7 @@ function initQuantificationPage() {
 
     // Calibration entry button — hide during calibration (calib toolbar takes over)
     calibrationBtn.classList.toggle('toolbar-hidden', calibMode);
+    autoCalibrationBtn.classList.toggle('toolbar-hidden', calibMode);
 
     // Measure button — only show when calibration exists and not in calibration mode
     measureBtn.classList.toggle('toolbar-hidden', !hasCalib || calibMode);
@@ -427,6 +429,53 @@ function initQuantificationPage() {
     }
   }
 
+  async function runAutoCalibration() {
+    const record = currentRecord();
+    if (!record) return;
+    autoCalibrationBtn.disabled = true;
+    autoCalibrationBtn.textContent = '识别中…';
+    status('正在识别图片中的 L 形标尺…');
+    try {
+      const realXMm = Math.max(1, parseFloat(calibRealXInput.value) || 50);
+      const realYMm = Math.max(1, parseFloat(calibRealYInput.value) || 50);
+      const resp = await fetch('/api/calibration/auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image_id: record.image_id,
+          real_x_mm: realXMm,
+          real_y_mm: realYMm,
+        }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '自动识别失败');
+      const result = await resp.json();
+      const candidate = result.calibration || {};
+      if (!candidate.origin || !candidate.x_point || !candidate.y_point) {
+        throw new Error('自动识别没有返回完整的 O/X/Y 候选点');
+      }
+      if (!calibMode) enterCalibMode();
+      calibRealXInput.value = candidate.real_x_mm || realXMm;
+      calibRealYInput.value = candidate.real_y_mm || realYMm;
+      calibPoints = {
+        O: candidate.origin,
+        X: candidate.x_point,
+        Y: candidate.y_point,
+      };
+      setCalibSubMode('O');
+      computeCalibration();
+      draw();
+      const score = candidate.quality_score != null ? ` · 识别置信 ${candidate.quality_score}` : '';
+      status(`已自动填入标尺候选点${score}，请目视确认后再执行定量计算`);
+      showToast('已填入自动标定候选点');
+    } catch (err) {
+      showToast(err.message || '自动识别标尺失败，请手动标定', 'error');
+      status(err.message || '自动识别标尺失败，请手动标定');
+    } finally {
+      autoCalibrationBtn.disabled = false;
+      autoCalibrationBtn.textContent = '自动识别标尺';
+    }
+  }
+
   async function loadCalibration(imageId) {
     try {
       const resp = await fetch(`/api/calibration?image_id=${encodeURIComponent(imageId)}`);
@@ -621,6 +670,7 @@ function initQuantificationPage() {
     if (calibMode) exitCalibMode();
     else enterCalibMode();
   });
+  autoCalibrationBtn.addEventListener('click', runAutoCalibration);
   measureBtn.addEventListener('click', runMeasurement);
 
   calibOriginBtn.addEventListener('click', () => setCalibSubMode('O'));

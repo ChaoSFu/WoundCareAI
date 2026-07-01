@@ -319,6 +319,24 @@ class AnnotationServerState:
         )
         return path
 
+    def auto_detect_calibration(
+        self,
+        image_id: str,
+        real_x_mm: float = 50.0,
+        real_y_mm: float = 50.0,
+    ) -> dict[str, object]:
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        from ..ruler_detection import detect_l_ruler_calibration
+
+        calibration = detect_l_ruler_calibration(
+            self.image_path_for(image_id),
+            real_x_mm=real_x_mm,
+            real_y_mm=real_y_mm,
+        )
+        calibration["image_id"] = image_id
+        return calibration
+
     def load_measurement(self, image_id: str) -> dict[str, object] | None:
         path = self._measurement_path(image_id)
         if not path.exists():
@@ -793,6 +811,22 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             "image_id": image_id,
             "calibration": calibration,
             "calibration_path": str(calibration_path),
+        })
+
+    @app.post("/api/calibration/auto")
+    async def auto_detect_calibration(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            image_id = str(payload["image_id"])
+            real_x_mm = float(payload.get("real_x_mm", 50))
+            real_y_mm = float(payload.get("real_y_mm", 50))
+            calibration = state.auto_detect_calibration(image_id, real_x_mm, real_y_mm)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse({
+            "status": "candidate",
+            "image_id": image_id,
+            "calibration": calibration,
         })
 
     @app.get("/api/measurement")
