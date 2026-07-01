@@ -79,8 +79,29 @@ data/processed/segmentation/imported_images/08-02.jpg
 - `segmentation_prompts`: prompt history.
 - `masks`: SAM2/manual/refined masks and polygon URIs.
 - `calibrations`: ruler calibration points and mm-per-pixel scales.
+- `calibration_candidates`: auto-detected ruler candidates, detector metadata,
+  review status, and error metrics after human confirmation. This table is the
+  seed dataset for future ruler/keypoint model training.
 - `measurements`: area/perimeter/length/width measurements linked to image,
   mask, and calibration.
+
+## Ruler Calibration Digitalization
+
+The quantification page stores both the machine proposal and the final reviewed
+calibration:
+
+- Auto detection creates a `calibration_candidates` row with `candidate_id`,
+  `detector_name`, `detector_version`, O/X/Y candidate points, inferred
+  `scale_x_mm_per_pixel`, `scale_y_mm_per_pixel`, `quality_score`, and raw
+  detection metadata.
+- When the user confirms or adjusts the points, the final calibration is stored
+  in `calibrations` with `auto_candidate_id` pointing back to the candidate.
+- The database marks the candidate as `accepted` and records `point_error_px`
+  plus `scale_error_ratio`, which can later be used to train and evaluate a
+  keypoint/ruler detection model.
+
+This keeps the clinical measurement workflow usable today while accumulating a
+supervised dataset for better automation.
 
 ## Follow-Up Query Example
 

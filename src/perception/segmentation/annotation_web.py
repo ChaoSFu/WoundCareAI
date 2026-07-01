@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import uuid
 from datetime import datetime
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -294,6 +295,10 @@ class AnnotationServerState:
     def _measurement_path(self, image_id: str) -> Path:
         return self.quant_dir / "measurements" / f"{image_id}.json"
 
+    def _calibration_candidate_path(self, candidate_id: str) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate_id)
+        return self.quant_dir / "calibration_candidates" / f"{safe_id}.json"
+
     def load_calibration(self, image_id: str) -> dict[str, object] | None:
         path = self._calibration_path(image_id)
         if not path.exists():
@@ -305,6 +310,8 @@ class AnnotationServerState:
         if image_id not in self.record_by_image_id:
             raise KeyError(image_id)
         calibration = dict(calibration)
+        if calibration.get("auto_candidate_id") and not calibration.get("method"):
+            calibration["method"] = "semi_auto_dual_axis_l_ruler_from_auto_candidate"
         calibration["server_saved_at"] = datetime.now().isoformat(timespec="seconds")
         path = self._calibration_path(image_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,6 +323,29 @@ class AnnotationServerState:
         self._sync_clinical_db(
             f"calibration {image_id}",
             lambda db: db.save_calibration(image_id, calibration),
+        )
+        return path
+
+    def save_calibration_candidate(self, image_id: str, candidate: dict[str, object]) -> Path:
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        candidate = dict(candidate)
+        candidate_id = str(candidate.get("candidate_id") or f"{image_id}-{uuid.uuid4().hex}")
+        candidate["candidate_id"] = candidate_id
+        candidate["image_id"] = image_id
+        candidate["status"] = candidate.get("status") or "proposed"
+        candidate["created_at"] = candidate.get("created_at") or datetime.now().isoformat(timespec="seconds")
+        candidate["storage_image_uri"] = self.record_by_image_id[image_id].image_path
+        path = self._calibration_candidate_path(candidate_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            json.dump(candidate, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            tmp = Path(fh.name)
+        tmp.replace(path)
+        self._sync_clinical_db(
+            f"calibration candidate {image_id}",
+            lambda db: db.save_calibration_candidate(image_id, candidate),
         )
         return path
 
@@ -334,7 +364,12 @@ class AnnotationServerState:
             real_x_mm=real_x_mm,
             real_y_mm=real_y_mm,
         )
+        calibration["candidate_id"] = f"{image_id}-{uuid.uuid4().hex}"
+        calibration["auto_candidate_id"] = calibration["candidate_id"]
+        calibration["detector_name"] = "l_ruler_projection"
+        calibration["detector_version"] = "heuristic-v1"
         calibration["image_id"] = image_id
+        self.save_calibration_candidate(image_id, calibration)
         return calibration
 
     def load_measurement(self, image_id: str) -> dict[str, object] | None:

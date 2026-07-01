@@ -52,6 +52,7 @@ function initQuantificationPage() {
   let calibPoints = { O: null, X: null, Y: null };
   let currentCalibration = null;  // loaded from backend
   let pendingCalibration = null;  // computed but not yet saved
+  let activeAutoCandidate = null; // auto candidate used as the editable baseline
   let calibrationSaveTimer = null;
   let calibrationSaveSeq = 0;
   let currentMeasurement = null;
@@ -361,7 +362,7 @@ function initQuantificationPage() {
     const qualityScore = Math.round(Math.min(1.0, Math.min(pixDistX, pixDistY) / 300) * 100) / 100;
 
     pendingCalibration = {
-      method: 'semi_auto_dual_axis_l_ruler',
+      method: activeAutoCandidate ? 'semi_auto_dual_axis_l_ruler_from_auto_candidate' : 'semi_auto_dual_axis_l_ruler',
       origin: O,
       x_point: X,
       y_point: Y,
@@ -373,6 +374,20 @@ function initQuantificationPage() {
       scale_y_mm_per_pixel: Math.round(scaleY * 10000) / 10000,
       quality_score: qualityScore,
     };
+    if (activeAutoCandidate) {
+      pendingCalibration.auto_candidate_id = activeAutoCandidate.candidate_id || activeAutoCandidate.auto_candidate_id;
+      pendingCalibration.auto_candidate = {
+        origin: activeAutoCandidate.origin,
+        x_point: activeAutoCandidate.x_point,
+        y_point: activeAutoCandidate.y_point,
+        scale_x_mm_per_pixel: activeAutoCandidate.scale_x_mm_per_pixel,
+        scale_y_mm_per_pixel: activeAutoCandidate.scale_y_mm_per_pixel,
+        quality_score: activeAutoCandidate.quality_score,
+      };
+      pendingCalibration.detection = activeAutoCandidate.detection || {};
+      pendingCalibration.detector_name = activeAutoCandidate.detector_name || 'l_ruler_projection';
+      pendingCalibration.detector_version = activeAutoCandidate.detector_version || 'heuristic-v1';
+    }
     calibSaveBtn.disabled = false;
     calibSaveBtn.textContent = '保存标定';
     status(`标定完成 · 精度评分 ${qualityScore} · 正在自动保存到服务端…`);
@@ -454,6 +469,7 @@ function initQuantificationPage() {
         throw new Error('自动识别没有返回完整的 O/X/Y 候选点');
       }
       if (!calibMode) enterCalibMode();
+      activeAutoCandidate = candidate;
       calibRealXInput.value = candidate.real_x_mm || realXMm;
       calibRealYInput.value = candidate.real_y_mm || realYMm;
       calibPoints = {
@@ -628,6 +644,7 @@ function initQuantificationPage() {
     window.clearTimeout(calibrationSaveTimer);
     calibPoints = { O: null, X: null, Y: null };
     pendingCalibration = null;
+    activeAutoCandidate = null;
     calibSaveBtn.textContent = '保存标定';
     calibSaveBtn.disabled = true;
     currentMeasurement = null;
@@ -686,6 +703,7 @@ function initQuantificationPage() {
   calibClearBtn.addEventListener('click', () => {
     calibPoints = { O: null, X: null, Y: null };
     pendingCalibration = null;
+    activeAutoCandidate = null;
     calibSaveBtn.disabled = true;
     setCalibSubMode('O');
     draw();

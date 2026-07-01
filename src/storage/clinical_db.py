@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS masks (
 CREATE TABLE IF NOT EXISTS calibrations (
     id BIGSERIAL PRIMARY KEY,
     image_id TEXT NOT NULL REFERENCES wound_images(id) ON DELETE CASCADE,
+    method TEXT,
+    auto_candidate_id TEXT,
     origin JSONB NOT NULL,
     x_point JSONB NOT NULL,
     y_point JSONB NOT NULL,
@@ -94,6 +96,29 @@ CREATE TABLE IF NOT EXISTS calibrations (
     scale_y_mm_per_pixel DOUBLE PRECISION NOT NULL,
     quality_score DOUBLE PRECISION,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS calibration_candidates (
+    id TEXT PRIMARY KEY,
+    image_id TEXT NOT NULL REFERENCES wound_images(id) ON DELETE CASCADE,
+    detector_name TEXT NOT NULL,
+    detector_version TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    origin JSONB NOT NULL,
+    x_point JSONB NOT NULL,
+    y_point JSONB NOT NULL,
+    real_x_mm DOUBLE PRECISION NOT NULL,
+    real_y_mm DOUBLE PRECISION NOT NULL,
+    scale_x_mm_per_pixel DOUBLE PRECISION NOT NULL,
+    scale_y_mm_per_pixel DOUBLE PRECISION NOT NULL,
+    quality_score DOUBLE PRECISION,
+    detection_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    candidate_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reviewed_calibration_id BIGINT REFERENCES calibrations(id) ON DELETE SET NULL,
+    point_error_px DOUBLE PRECISION,
+    scale_error_ratio DOUBLE PRECISION,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS measurements (
@@ -114,9 +139,13 @@ CREATE INDEX IF NOT EXISTS idx_measurements_image_time ON measurements(image_id,
 CREATE INDEX IF NOT EXISTS idx_visits_patient_date ON visits(patient_id, visit_date);
 
 ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS source_key TEXT;
+ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS method TEXT;
+ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS auto_candidate_id TEXT;
+ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS detection_metadata JSONB;
 ALTER TABLE measurements ADD COLUMN IF NOT EXISTS source_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calibrations_source_key ON calibrations(source_key) WHERE source_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_measurements_source_key ON measurements(source_key) WHERE source_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_calibration_candidates_image_time ON calibration_candidates(image_id, created_at);
 """
 
 
@@ -230,19 +259,22 @@ class ClinicalDatabase:
 
     def save_calibration(self, image_id: str, calibration: dict[str, Any]) -> None:
         with self._connect() as conn:
-            conn.execute(
+            calibration_id = conn.execute(
                 """
                 INSERT INTO calibrations (
-                    image_id, origin, x_point, y_point,
+                    image_id, method, auto_candidate_id, origin, x_point, y_point,
                     real_x_mm, real_y_mm,
                     scale_x_mm_per_pixel, scale_y_mm_per_pixel,
-                    quality_score, source_key
+                    quality_score, detection_metadata, source_key
                 )
-                VALUES (%s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s)
                 ON CONFLICT (source_key) WHERE source_key IS NOT NULL DO NOTHING
+                RETURNING id
                 """,
                 (
                     image_id,
+                    str(calibration.get("method") or ""),
+                    calibration.get("auto_candidate_id"),
                     self._json(calibration["origin"]),
                     self._json(calibration["x_point"]),
                     self._json(calibration["y_point"]),
@@ -251,7 +283,60 @@ class ClinicalDatabase:
                     float(calibration["scale_x_mm_per_pixel"]),
                     float(calibration["scale_y_mm_per_pixel"]),
                     self._optional_float(calibration.get("quality_score")),
+                    self._json(calibration.get("detection") or {}),
                     self._source_key("calibration", image_id, calibration),
+                ),
+            ).fetchone()
+            if calibration_id is None:
+                calibration_id = conn.execute(
+                    "SELECT id FROM calibrations WHERE source_key = %s",
+                    (self._source_key("calibration", image_id, calibration),),
+                ).fetchone()
+            if calibration.get("auto_candidate_id") and calibration_id is not None:
+                self._mark_candidate_reviewed(conn, str(calibration["auto_candidate_id"]), calibration_id[0], calibration)
+            conn.commit()
+
+    def save_calibration_candidate(self, image_id: str, candidate: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO calibration_candidates (
+                    id, image_id, detector_name, detector_version, status,
+                    origin, x_point, y_point,
+                    real_x_mm, real_y_mm,
+                    scale_x_mm_per_pixel, scale_y_mm_per_pixel,
+                    quality_score, detection_metadata, candidate_payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                ON CONFLICT (id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    origin = EXCLUDED.origin,
+                    x_point = EXCLUDED.x_point,
+                    y_point = EXCLUDED.y_point,
+                    real_x_mm = EXCLUDED.real_x_mm,
+                    real_y_mm = EXCLUDED.real_y_mm,
+                    scale_x_mm_per_pixel = EXCLUDED.scale_x_mm_per_pixel,
+                    scale_y_mm_per_pixel = EXCLUDED.scale_y_mm_per_pixel,
+                    quality_score = EXCLUDED.quality_score,
+                    detection_metadata = EXCLUDED.detection_metadata,
+                    candidate_payload = EXCLUDED.candidate_payload
+                """,
+                (
+                    str(candidate["candidate_id"]),
+                    image_id,
+                    str(candidate.get("detector_name") or candidate.get("method") or "auto_l_ruler"),
+                    str(candidate.get("detector_version") or "heuristic-v1"),
+                    str(candidate.get("status") or "proposed"),
+                    self._json(candidate["origin"]),
+                    self._json(candidate["x_point"]),
+                    self._json(candidate["y_point"]),
+                    float(candidate["real_x_mm"]),
+                    float(candidate["real_y_mm"]),
+                    float(candidate["scale_x_mm_per_pixel"]),
+                    float(candidate["scale_y_mm_per_pixel"]),
+                    self._optional_float(candidate.get("quality_score")),
+                    self._json(candidate.get("detection") or {}),
+                    self._json(candidate),
                 ),
             )
             conn.commit()
@@ -448,6 +533,64 @@ class ClinicalDatabase:
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()[:16]
         return f"{kind}:{image_id}:{digest}"
+
+    def _mark_candidate_reviewed(
+        self,
+        conn: Any,
+        candidate_id: str,
+        calibration_id: int,
+        calibration: dict[str, Any],
+    ) -> None:
+        row = conn.execute(
+            "SELECT origin, x_point, y_point, scale_x_mm_per_pixel, scale_y_mm_per_pixel FROM calibration_candidates WHERE id = %s",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            return
+        candidate_points = {
+            "origin": row[0],
+            "x_point": row[1],
+            "y_point": row[2],
+        }
+        final_points = {
+            "origin": calibration.get("origin") or {},
+            "x_point": calibration.get("x_point") or {},
+            "y_point": calibration.get("y_point") or {},
+        }
+        errors = []
+        for key, candidate_point in candidate_points.items():
+            final_point = final_points.get(key) or {}
+            try:
+                dx = float(candidate_point["x"]) - float(final_point["x"])
+                dy = float(candidate_point["y"]) - float(final_point["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            errors.append((dx * dx + dy * dy) ** 0.5)
+        point_error_px = sum(errors) / len(errors) if errors else None
+
+        scale_errors = []
+        for idx, key in enumerate(("scale_x_mm_per_pixel", "scale_y_mm_per_pixel"), start=3):
+            try:
+                candidate_scale = float(row[idx])
+                final_scale = float(calibration[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if final_scale > 0:
+                scale_errors.append(abs(candidate_scale - final_scale) / final_scale)
+        scale_error_ratio = sum(scale_errors) / len(scale_errors) if scale_errors else None
+
+        conn.execute(
+            """
+            UPDATE calibration_candidates
+            SET status = 'accepted',
+                reviewed_calibration_id = %s,
+                point_error_px = %s,
+                scale_error_ratio = %s,
+                reviewed_at = now()
+            WHERE id = %s
+            """,
+            (calibration_id, point_error_px, scale_error_ratio, candidate_id),
+        )
 
     def _optional_float(self, value: Any) -> float | None:
         if value is None or value == "":
