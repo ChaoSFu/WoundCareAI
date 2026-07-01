@@ -13,6 +13,19 @@ git pull origin main
 scripts/perception/segmentation/start_server.sh
 ```
 
+Restart an already-running service on the same port:
+
+```bash
+scripts/perception/segmentation/start_server.sh restart
+```
+
+Check or stop the service:
+
+```bash
+scripts/perception/segmentation/start_server.sh status
+scripts/perception/segmentation/start_server.sh stop
+```
+
 Defaults used by the script:
 
 ```bash

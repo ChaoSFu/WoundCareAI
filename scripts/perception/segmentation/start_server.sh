@@ -3,6 +3,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+ACTION="${1:-start}"
+
+if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" ]]; then
+  shift || true
+else
+  ACTION="start"
+fi
 
 cd "$ROOT_DIR"
 
@@ -39,6 +46,59 @@ require_dir_parent() {
   local path="$1"
   mkdir -p "$(dirname "$path")"
 }
+
+port_pids() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true
+    return
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp "sport = :${PORT}" 2>/dev/null \
+      | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' \
+      | sort -u
+    return
+  fi
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -n tcp "$PORT" 2>/dev/null || true
+  fi
+}
+
+stop_server() {
+  local pids
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -z "$pids" ]]; then
+    echo "No WoundCareAI server process is listening on port ${PORT}."
+    return 0
+  fi
+
+  echo "Stopping process(es) listening on port ${PORT}: ${pids}"
+  kill $pids 2>/dev/null || true
+  sleep 1
+
+  local remaining
+  remaining="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -n "$remaining" ]]; then
+    echo "Process(es) still running, sending SIGKILL: ${remaining}"
+    kill -9 $remaining 2>/dev/null || true
+  fi
+}
+
+if [[ "$ACTION" == "status" ]]; then
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -z "$pids" ]]; then
+    echo "No process is listening on port ${PORT}."
+  else
+    echo "Process(es) listening on port ${PORT}: ${pids}"
+  fi
+  exit 0
+fi
+
+if [[ "$ACTION" == "stop" || "$ACTION" == "restart" ]]; then
+  stop_server
+  if [[ "$ACTION" == "stop" ]]; then
+    exit 0
+  fi
+fi
 
 require_file "manifest" "$MANIFEST"
 require_file "prompts JSON" "$PROMPTS_JSON"

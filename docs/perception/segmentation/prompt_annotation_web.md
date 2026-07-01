@@ -90,6 +90,12 @@ scripts/perception/segmentation/launch_prompt_annotator.sh \
 scripts/perception/segmentation/start_server.sh
 ```
 
+如果已经有旧服务占用同一个端口，直接重启：
+
+```bash
+scripts/perception/segmentation/start_server.sh restart
+```
+
 服务器脚本默认使用：
 
 ```bash
