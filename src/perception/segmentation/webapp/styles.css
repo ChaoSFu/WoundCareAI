@@ -1345,7 +1345,7 @@ code {
 
 .data-controls {
   display: grid;
-  grid-template-columns: repeat(3, minmax(140px, 1fr)) minmax(130px, 0.6fr) auto;
+  grid-template-columns: repeat(3, minmax(140px, 1fr));
   gap: 10px;
   align-items: end;
   margin: 10px 0 12px;
@@ -1360,8 +1360,7 @@ code {
   letter-spacing: 0.04em;
 }
 
-.data-controls input,
-.data-controls select {
+.data-controls input {
   border: 1px solid var(--line-strong);
   border-radius: 12px;
   padding: 9px 10px;
@@ -1391,6 +1390,23 @@ code {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   background: rgba(248, 251, 253, 0.92);
+}
+
+.data-sort-header {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.data-sort-header:hover,
+.data-sort-header.active {
+  color: var(--green-dark);
 }
 
 .data-table td small {

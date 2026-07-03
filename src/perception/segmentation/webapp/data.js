@@ -12,8 +12,7 @@ function initDataPage() {
   const filterPatient = document.getElementById('filterPatient');
   const filterWound = document.getElementById('filterWound');
   const filterKeyword = document.getElementById('filterKeyword');
-  const sortField = document.getElementById('sortField');
-  const sortDirectionBtn = document.getElementById('sortDirectionBtn');
+  const sortHeaders = Array.from(document.querySelectorAll('.data-sort-header'));
   const previewModal = document.getElementById('dataPreviewModal');
   const previewClose = document.getElementById('dataPreviewClose');
   const previewTitle = document.getElementById('dataPreviewTitle');
@@ -24,6 +23,7 @@ function initDataPage() {
   let selectedFiles = [];
   let allRecords = [];
   let measurementByImage = new Map();
+  let sortState = { field: 'visit_id', direction: 'asc' };
 
   function status(message) {
     statusEl.textContent = message;
@@ -157,8 +157,8 @@ function initDataPage() {
     const patient = normalized(filterPatient.value);
     const wound = normalized(filterWound.value);
     const keyword = normalized(filterKeyword.value);
-    const field = sortField.value;
-    const direction = sortDirectionBtn.dataset.direction === 'desc' ? -1 : 1;
+    const field = sortState.field;
+    const direction = sortState.direction === 'desc' ? -1 : 1;
     return allRecords
       .filter((record) => {
         const haystack = normalized([
@@ -190,7 +190,19 @@ function initDataPage() {
 
   function renderCurrentRecords() {
     renderRecords(currentFilteredRecords());
+    updateSortHeaders();
     status(`当前显示 ${currentFilteredRecords().length} / ${allRecords.length} 张图片。`);
+  }
+
+  function updateSortHeaders() {
+    sortHeaders.forEach((button) => {
+      const active = button.dataset.sort === sortState.field;
+      button.classList.toggle('active', active);
+      button.dataset.direction = active ? sortState.direction : '';
+      const baseLabel = button.dataset.label || button.textContent.replace(/[↑↓]/g, '').trim();
+      button.dataset.label = baseLabel;
+      button.textContent = active ? `${baseLabel} ${sortState.direction === 'asc' ? '↑' : '↓'}` : baseLabel;
+    });
   }
 
   async function deleteRecord(record) {
@@ -293,15 +305,18 @@ function initDataPage() {
 
   input.addEventListener('change', () => setFiles(input.files));
   uploadBtn.addEventListener('click', uploadFiles);
-  [filterPatient, filterWound, filterKeyword, sortField].forEach((control) => {
+  [filterPatient, filterWound, filterKeyword].forEach((control) => {
     control.addEventListener('input', renderCurrentRecords);
     control.addEventListener('change', renderCurrentRecords);
   });
-  sortDirectionBtn.addEventListener('click', () => {
-    const next = sortDirectionBtn.dataset.direction === 'asc' ? 'desc' : 'asc';
-    sortDirectionBtn.dataset.direction = next;
-    sortDirectionBtn.textContent = next === 'asc' ? '升序' : '倒序';
-    renderCurrentRecords();
+  sortHeaders.forEach((button) => {
+    button.dataset.label = button.textContent.trim();
+    button.addEventListener('click', () => {
+      const field = button.dataset.sort;
+      const direction = sortState.field === field && sortState.direction === 'asc' ? 'desc' : 'asc';
+      sortState = { field, direction };
+      renderCurrentRecords();
+    });
   });
   previewClose.addEventListener('click', () => { previewModal.hidden = true; });
   previewModal.addEventListener('click', (event) => {

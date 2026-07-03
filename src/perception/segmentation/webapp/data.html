@@ -68,31 +68,18 @@
           <label>患者 <input id="filterPatient" type="search" placeholder="P0001" /></label>
           <label>伤口 <input id="filterWound" type="search" placeholder="W01" /></label>
           <label>关键词 <input id="filterKeyword" type="search" placeholder="图片 / 随访 / 路径" /></label>
-          <label>排序
-            <select id="sortField">
-              <option value="visit_id">随访</option>
-              <option value="patient_id">患者</option>
-              <option value="wound_id">伤口</option>
-              <option value="image_id">图片</option>
-              <option value="status">状态</option>
-              <option value="area_cm2">面积</option>
-              <option value="max_length_cm">最大长度</option>
-              <option value="max_width_cm">最大宽度</option>
-            </select>
-          </label>
-          <button id="sortDirectionBtn" type="button" data-direction="asc">升序</button>
         </div>
         <div class="data-table-wrap">
           <table class="data-table">
             <thead>
               <tr>
                 <th>预览</th>
-                <th>患者</th>
-                <th>伤口</th>
-                <th>随访</th>
-                <th>图片</th>
-                <th>定量结果</th>
-                <th>状态</th>
+                <th><button class="data-sort-header" type="button" data-sort="patient_id">患者</button></th>
+                <th><button class="data-sort-header" type="button" data-sort="wound_id">伤口</button></th>
+                <th><button class="data-sort-header" type="button" data-sort="visit_id">随访</button></th>
+                <th><button class="data-sort-header" type="button" data-sort="image_id">图片</button></th>
+                <th><button class="data-sort-header" type="button" data-sort="area_cm2">定量结果</button></th>
+                <th><button class="data-sort-header" type="button" data-sort="status">状态</button></th>
                 <th>操作</th>
               </tr>
             </thead>
