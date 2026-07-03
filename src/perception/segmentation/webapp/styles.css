@@ -1236,16 +1236,16 @@ code {
 
 .data-ingest-card {
   display: grid;
-  grid-template-columns: minmax(520px, 1fr) minmax(360px, 0.72fr);
-  gap: 18px;
+  grid-template-columns: minmax(620px, 1fr) minmax(380px, 0.72fr);
+  gap: 24px;
   align-items: center;
-  padding: 18px;
+  padding: 20px 22px;
 }
 
 .data-rule-compact {
   display: grid;
-  grid-template-columns: minmax(280px, 0.78fr) 1fr;
-  gap: 14px;
+  grid-template-columns: minmax(280px, 0.7fr) minmax(320px, 1fr);
+  gap: 18px;
   align-items: center;
 }
 
@@ -1253,23 +1253,36 @@ code {
   min-width: 0;
 }
 
+.data-rule-compact h2 {
+  margin-bottom: 10px;
+}
+
+.data-rule-format {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.5;
+}
+
 .data-rule-example {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 10px 0 0;
+  margin: 12px 0 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
 }
 
 .data-rule-example code {
   display: inline-flex;
   max-width: 100%;
-  padding: 6px 10px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.92);
-  color: #ecfeff;
+  padding: 5px 8px;
+  border: 1px solid rgba(129, 148, 168, 0.26);
+  border-radius: 10px;
+  background: rgba(248, 250, 252, 0.9);
+  color: var(--ink);
   letter-spacing: 0.02em;
   white-space: nowrap;
   overflow: hidden;
@@ -1285,9 +1298,9 @@ code {
 .data-rule-grid span,
 .data-file {
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: rgba(255,255,255,0.72);
-  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255,255,255,0.66);
+  padding: 8px 9px;
   color: var(--ink-soft);
   font-size: 12px;
   font-weight: 700;
@@ -1299,16 +1312,31 @@ code {
 
 .data-drop {
   display: grid;
+  grid-template-rows: auto auto auto;
   place-items: center;
+  align-content: center;
   text-align: center;
-  gap: 6px;
-  min-height: 118px;
+  gap: 7px;
+  min-height: 124px;
   border: 1.5px dashed rgba(15, 159, 110, 0.42);
   border-radius: 18px;
   background:
     radial-gradient(circle at 28% 12%, rgba(16, 185, 129, 0.14), transparent 32%),
     linear-gradient(180deg, rgba(240, 253, 247, 0.9), rgba(255,255,255,0.82));
   cursor: pointer;
+}
+
+.data-drop-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.1);
+  color: var(--green-dark);
+  font-size: 20px;
+  font-weight: 850;
+  line-height: 1;
 }
 
 .data-drop.dragging {
@@ -1321,8 +1349,9 @@ code {
   color: var(--ink);
 }
 
-.data-drop span {
+.data-drop span:not(.data-drop-mark) {
   color: var(--muted);
+  font-size: 12px;
   font-weight: 700;
 }
 
@@ -1333,7 +1362,7 @@ code {
 
 .data-upload-panel {
   display: grid;
-  gap: 10px;
+  gap: 12px;
 }
 
 .data-upload-actions {
