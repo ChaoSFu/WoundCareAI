@@ -39,14 +39,16 @@
         </div>
       </div>
       <div class="data-upload-compact">
-        <label id="dataUploadDrop" class="data-drop" for="dataUploadInput">
-          <input id="dataUploadInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
-          <strong>选择图片或拖拽到这里</strong>
-          <span>符合规范后写入 manifest 并同步数据库</span>
-        </label>
-        <div class="data-upload-actions">
-          <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
-          <div id="dataStatus" class="status"></div>
+        <div class="data-upload-panel">
+          <label id="dataUploadDrop" class="data-drop" for="dataUploadInput">
+            <input id="dataUploadInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
+            <strong>选择图片或拖拽到这里</strong>
+            <span>符合规范后写入 manifest 并同步数据库</span>
+          </label>
+          <div class="data-upload-actions">
+            <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
+            <div id="dataStatus" class="status"></div>
+          </div>
         </div>
       </div>
       <div id="dataUploadPreview" class="data-upload-preview"></div>

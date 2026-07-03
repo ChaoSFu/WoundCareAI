@@ -1302,9 +1302,9 @@ code {
   place-items: center;
   text-align: center;
   gap: 5px;
-  min-height: 116px;
+  min-height: 96px;
   border: 1.5px dashed rgba(15, 159, 110, 0.42);
-  border-radius: 18px;
+  border-radius: 16px;
   background:
     radial-gradient(circle at 28% 12%, rgba(16, 185, 129, 0.14), transparent 32%),
     linear-gradient(180deg, rgba(240, 253, 247, 0.9), rgba(255,255,255,0.82));
@@ -1328,8 +1328,14 @@ code {
 
 .data-upload-compact {
   display: grid;
+  align-items: stretch;
+  min-height: 100%;
+}
+
+.data-upload-panel {
+  display: grid;
   grid-template-rows: 1fr auto;
-  gap: 8px;
+  gap: 10px;
   min-height: 100%;
   padding: 10px;
   border: 1px solid rgba(15, 159, 110, 0.18);
@@ -1340,14 +1346,17 @@ code {
 .data-upload-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 10px;
   flex-wrap: wrap;
+  padding: 0 2px;
 }
 
 .data-upload-actions .status {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 150px;
+  color: var(--ink-soft);
+  font-weight: 800;
 }
 
 .data-upload-preview {
