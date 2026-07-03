@@ -1231,76 +1231,87 @@ code {
 .data-main {
   padding: 14px 22px 24px;
   display: grid;
+  grid-template-rows: auto auto;
+  align-content: start;
   gap: 12px;
+  overflow: auto;
 }
 
 .data-ingest-card {
   display: grid;
-  grid-template-columns: minmax(620px, 1fr) minmax(380px, 0.72fr);
-  gap: 24px;
-  align-items: center;
-  padding: 20px 22px;
+  gap: 16px;
+  padding: 20px;
 }
 
-.data-rule-compact {
-  display: grid;
-  grid-template-columns: minmax(280px, 0.7fr) minmax(320px, 1fr);
-  gap: 18px;
-  align-items: center;
-}
-
-.data-rule-compact > * {
-  min-width: 0;
-}
-
-.data-rule-compact h2 {
-  margin-bottom: 10px;
-}
-
-.data-rule-format {
-  margin: 0;
-  color: var(--ink-soft);
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1.5;
-}
-
-.data-rule-example {
+.data-ingest-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin: 12px 0 0;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 800;
+  justify-content: space-between;
+  gap: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
 }
 
-.data-rule-example code {
-  display: inline-flex;
-  max-width: 100%;
-  padding: 5px 8px;
-  border: 1px solid rgba(129, 148, 168, 0.26);
-  border-radius: 10px;
-  background: rgba(248, 250, 252, 0.9);
-  color: var(--ink);
-  letter-spacing: 0.02em;
-  white-space: nowrap;
+.data-ingest-head h2 {
+  margin-bottom: 6px;
+}
+
+.data-ingest-body {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(420px, 1.05fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+.data-rule-panel {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(248, 250, 252, 0.72);
+}
+
+.data-rule-line {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+.data-rule-line span {
+  color: var(--muted);
+}
+
+.data-rule-line code {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 9px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.92);
+  border: 1px solid rgba(129, 148, 168, 0.24);
+  color: var(--ink);
 }
 
 .data-rule-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 7px;
 }
 
 .data-rule-grid span,
 .data-file {
   border: 1px solid var(--line);
-  border-radius: 12px;
-  background: rgba(255,255,255,0.66);
-  padding: 8px 9px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.72);
+  padding: 7px 8px;
   color: var(--ink-soft);
   font-size: 12px;
   font-weight: 700;
@@ -1316,8 +1327,8 @@ code {
   place-items: center;
   align-content: center;
   text-align: center;
-  gap: 7px;
-  min-height: 124px;
+  gap: 6px;
+  min-height: 100%;
   border: 1.5px dashed rgba(15, 159, 110, 0.42);
   border-radius: 18px;
   background:
@@ -1355,45 +1366,31 @@ code {
   font-weight: 700;
 }
 
-.data-upload-compact {
-  display: grid;
-  align-items: center;
-}
-
 .data-upload-panel {
   display: grid;
-  gap: 12px;
+  min-height: 158px;
 }
 
 .data-upload-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 14px;
+  justify-content: flex-end;
+  gap: 12px;
   flex-wrap: wrap;
-  padding: 0 2px 0 4px;
-}
-
-.data-upload-actions strong {
-  display: block;
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 900;
 }
 
 .data-upload-actions .status {
-  flex: 0 1 auto;
+  flex: 1 1 180px;
   min-width: 0;
-  margin-top: 2px;
   color: var(--ink-soft);
   font-size: 12px;
   font-weight: 800;
+  text-align: right;
 }
 
 .data-upload-preview {
   display: grid;
   gap: 8px;
-  grid-column: 1 / -1;
   max-height: 112px;
   overflow: auto;
 }
@@ -1619,12 +1616,25 @@ code {
 @media (max-width: 900px) {
   .quant-result-strip { flex-wrap: wrap; }
   .result-strip-sep { display: none; }
-  .data-ingest-card,
-  .data-rule-compact,
+  .data-ingest-body,
   .data-rule-grid,
   .data-controls,
   .data-preview-grid {
     grid-template-columns: 1fr;
+  }
+
+  .data-ingest-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .data-upload-actions {
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  .data-upload-actions .status {
+    text-align: left;
   }
 }
 
@@ -1632,7 +1642,8 @@ code {
   .hero-grid,
   .home-grid,
   .quant-bottom-grid,
-  .roadmap-grid {
+  .roadmap-grid,
+  .data-ingest-body {
     grid-template-columns: 1fr;
   }
 }

@@ -24,29 +24,36 @@
 
   <main class="data-main">
     <section class="card data-ingest-card">
-      <div class="data-rule-compact">
+      <div class="data-ingest-head">
         <div>
-          <div class="step-kicker">Upload Rule</div>
+          <div class="step-kicker">Upload & Rule</div>
           <h2>上传图片并按统一命名入库</h2>
-          <p class="data-rule-format">{patient_id}_{wound_id}_{visit_id}_{image_id}.{image_type}</p>
-          <p class="data-rule-example">示例：<code>P0001_W01_V2026040201_I01.jpg</code></p>
+          <p class="hint">上传时自动校验命名，并同步写入 manifest 与数据库。</p>
         </div>
-        <div class="data-rule-grid">
-          <span>patient_id：患者匿名编号，例如 P0001</span>
-          <span>wound_id：同一患者的伤口编号，例如 W01</span>
-          <span>visit_id：VYYYYMMDDXX，例如 V2026040201</span>
-          <span>image_id：同一次随访内图片编号，例如 I01</span>
+        <div class="data-upload-actions">
+          <div id="dataStatus" class="status"></div>
+          <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
         </div>
       </div>
-      <div class="data-upload-compact">
-        <div class="data-upload-panel">
-          <div class="data-upload-actions">
-            <div>
-              <strong>图片导入</strong>
-              <div id="dataStatus" class="status"></div>
-            </div>
-            <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
+
+      <div class="data-ingest-body">
+        <div class="data-rule-panel">
+          <div class="data-rule-line">
+            <span>格式</span>
+            <code>{patient_id}_{wound_id}_{visit_id}_{image_id}.{image_type}</code>
           </div>
+          <div class="data-rule-line">
+            <span>示例</span>
+            <code>P0001_W01_V2026040201_I01.jpg</code>
+          </div>
+          <div class="data-rule-grid">
+            <span>patient_id：患者匿名编号，例如 P0001</span>
+            <span>wound_id：同一患者的伤口编号，例如 W01</span>
+            <span>visit_id：VYYYYMMDDXX，例如 V2026040201</span>
+            <span>image_id：同一次随访内图片编号，例如 I01</span>
+          </div>
+        </div>
+        <div class="data-upload-panel">
           <label id="dataUploadDrop" class="data-drop" for="dataUploadInput">
             <input id="dataUploadInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
             <span class="data-drop-mark">+</span>
@@ -55,6 +62,7 @@
           </label>
         </div>
       </div>
+
       <div id="dataUploadPreview" class="data-upload-preview"></div>
     </section>
 
