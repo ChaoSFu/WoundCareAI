@@ -1229,22 +1229,30 @@ code {
 }
 
 .data-main {
-  padding: 18px 22px 28px;
+  padding: 14px 22px 24px;
   display: grid;
-  gap: 16px;
+  gap: 12px;
 }
 
-.data-rule-card {
+.data-ingest-card {
   display: grid;
-  grid-template-columns: minmax(280px, 0.85fr) 1.15fr;
-  gap: 18px;
+  grid-template-columns: minmax(520px, 1fr) minmax(360px, 0.72fr);
+  gap: 16px;
+  align-items: center;
+  padding: 18px;
+}
+
+.data-rule-compact {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.78fr) 1fr;
+  gap: 14px;
   align-items: center;
 }
 
 .filename-example {
   display: inline-flex;
-  margin-top: 8px;
-  padding: 9px 12px;
+  margin-top: 6px;
+  padding: 7px 10px;
   border-radius: 12px;
   background: rgba(15, 23, 42, 0.92);
   color: #ecfeff;
@@ -1255,7 +1263,7 @@ code {
 .data-rule-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
 }
 
 .data-rule-grid span,
@@ -1263,31 +1271,24 @@ code {
   border: 1px solid var(--line);
   border-radius: 14px;
   background: rgba(255,255,255,0.72);
-  padding: 10px 12px;
+  padding: 8px 10px;
   color: var(--ink-soft);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
 }
 
-.data-grid {
-  display: grid;
-  grid-template-columns: minmax(300px, 0.46fr) minmax(520px, 1fr);
-  gap: 16px;
-}
-
-.data-upload-card,
 .data-table-card {
-  min-height: 420px;
+  min-height: 460px;
 }
 
 .data-drop {
   display: grid;
   place-items: center;
   text-align: center;
-  gap: 8px;
-  min-height: 180px;
+  gap: 5px;
+  min-height: 116px;
   border: 1.5px dashed rgba(15, 159, 110, 0.42);
-  border-radius: 22px;
+  border-radius: 18px;
   background:
     radial-gradient(circle at 28% 12%, rgba(16, 185, 129, 0.14), transparent 32%),
     linear-gradient(180deg, rgba(240, 253, 247, 0.9), rgba(255,255,255,0.82));
@@ -1300,7 +1301,7 @@ code {
 }
 
 .data-drop strong {
-  font-size: 18px;
+  font-size: 16px;
   color: var(--ink);
 }
 
@@ -1309,11 +1310,23 @@ code {
   font-weight: 700;
 }
 
+.data-upload-compact {
+  display: grid;
+  gap: 10px;
+}
+
+.data-upload-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .data-upload-preview {
   display: grid;
   gap: 8px;
-  margin: 12px 0;
-  max-height: 220px;
+  grid-column: 1 / -1;
+  max-height: 112px;
   overflow: auto;
 }
 
@@ -1538,8 +1551,8 @@ code {
 @media (max-width: 900px) {
   .quant-result-strip { flex-wrap: wrap; }
   .result-strip-sep { display: none; }
-  .data-rule-card,
-  .data-grid,
+  .data-ingest-card,
+  .data-rule-compact,
   .data-rule-grid,
   .data-controls,
   .data-preview-grid {

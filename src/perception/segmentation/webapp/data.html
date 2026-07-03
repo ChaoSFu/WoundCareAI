@@ -23,70 +23,65 @@
   </header>
 
   <main class="data-main">
-    <section class="card data-rule-card">
-      <div>
-        <div class="step-kicker">Upload Rule</div>
-        <h2>上传图片必须按统一命名</h2>
-        <p class="hint">格式：<b>{patient_id}_{wound_id}_{visit_id}_{image_id}.{image_type}</b></p>
-        <code class="filename-example">P0001_W01_V2026040201_I01.jpg</code>
-      </div>
-      <div class="data-rule-grid">
-        <span>patient_id：患者匿名编号，例如 P0001</span>
-        <span>wound_id：同一患者的伤口编号，例如 W01</span>
-        <span>visit_id：VYYYYMMDDXX，例如 V2026040201</span>
-        <span>image_id：同一次随访内图片编号，例如 I01</span>
-      </div>
-    </section>
-
-    <section class="data-grid">
-      <section class="card data-upload-card">
-        <div class="section-head">
-          <div>
-            <div class="step-kicker">Import</div>
-            <h2>上传图片</h2>
-          </div>
+    <section class="card data-ingest-card">
+      <div class="data-rule-compact">
+        <div>
+          <div class="step-kicker">Upload & Rule</div>
+          <h2>上传图片并按统一命名入库</h2>
+          <p class="hint">格式：<b>{patient_id}_{wound_id}_{visit_id}_{image_id}.{image_type}</b></p>
+          <code class="filename-example">P0001_W01_V2026040201_I01.jpg</code>
         </div>
+        <div class="data-rule-grid">
+          <span>patient_id：患者匿名编号，例如 P0001</span>
+          <span>wound_id：同一患者的伤口编号，例如 W01</span>
+          <span>visit_id：VYYYYMMDDXX，例如 V2026040201</span>
+          <span>image_id：同一次随访内图片编号，例如 I01</span>
+        </div>
+      </div>
+      <div class="data-upload-compact">
         <label id="dataUploadDrop" class="data-drop" for="dataUploadInput">
           <input id="dataUploadInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
           <strong>选择图片或拖拽到这里</strong>
-          <span>只接受符合命名规范的图片；上传后会写入 manifest，并同步数据库。</span>
+          <span>符合规范后写入 manifest 并同步数据库</span>
         </label>
-        <div id="dataUploadPreview" class="data-upload-preview"></div>
-        <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
-        <div id="dataStatus" class="status"></div>
-      </section>
+        <div class="data-upload-actions">
+          <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
+          <div id="dataStatus" class="status"></div>
+        </div>
+      </div>
+      <div id="dataUploadPreview" class="data-upload-preview"></div>
+    </section>
 
-      <section class="card data-table-card">
-        <div class="section-head">
-          <div>
-            <div class="step-kicker">Dataset</div>
-            <h2>当前图片数据</h2>
-          </div>
-          <button id="dataRefreshBtn">刷新</button>
+    <section class="card data-table-card">
+      <div class="section-head">
+        <div>
+          <div class="step-kicker">Dataset</div>
+          <h2>当前图片数据</h2>
         </div>
-        <div class="data-controls">
-          <label>患者 <input id="filterPatient" type="search" placeholder="P0001" /></label>
-          <label>伤口 <input id="filterWound" type="search" placeholder="W01" /></label>
-          <label>关键词 <input id="filterKeyword" type="search" placeholder="图片 / 随访 / 路径" /></label>
-        </div>
-        <div class="data-table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>预览</th>
-                <th><button class="data-sort-header" type="button" data-sort="patient_id">患者</button></th>
-                <th><button class="data-sort-header" type="button" data-sort="wound_id">伤口</button></th>
-                <th><button class="data-sort-header" type="button" data-sort="visit_id">随访</button></th>
-                <th><button class="data-sort-header" type="button" data-sort="image_id">图片</button></th>
-                <th><button class="data-sort-header" type="button" data-sort="area_cm2">定量结果</button></th>
-                <th><button class="data-sort-header" type="button" data-sort="status">状态</button></th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="dataTableBody"></tbody>
-          </table>
-        </div>
-      </section>
+        <button id="dataRefreshBtn">刷新</button>
+      </div>
+      <div class="data-controls">
+        <label>患者 <input id="filterPatient" type="search" placeholder="P0001" /></label>
+        <label>伤口 <input id="filterWound" type="search" placeholder="W01" /></label>
+        <label>关键词 <input id="filterKeyword" type="search" placeholder="图片 / 随访 / 路径" /></label>
+      </div>
+      <div class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>预览</th>
+              <th><button class="data-sort-header" type="button" data-sort="patient_id">患者</button></th>
+              <th><button class="data-sort-header" type="button" data-sort="wound_id">伤口</button></th>
+              <th><button class="data-sort-header" type="button" data-sort="visit_id">随访</button></th>
+              <th><button class="data-sort-header" type="button" data-sort="image_id">图片</button></th>
+              <th><button class="data-sort-header" type="button" data-sort="area_cm2">定量结果</button></th>
+              <th><button class="data-sort-header" type="button" data-sort="status">状态</button></th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="dataTableBody"></tbody>
+        </table>
+      </div>
     </section>
   </main>
   <div id="dataPreviewModal" class="data-modal" hidden>
