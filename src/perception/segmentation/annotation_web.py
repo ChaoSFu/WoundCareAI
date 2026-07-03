@@ -29,6 +29,12 @@ from src.storage.clinical_db import ClinicalDatabase
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
 DEFAULT_STORAGE_CONFIG = Path("configs/storage.yaml")
+MANAGED_IMAGE_NAME_RE = re.compile(
+    r"^(?P<patient_id>P[A-Za-z0-9-]+)_"
+    r"(?P<wound_id>W[A-Za-z0-9-]+)_"
+    r"(?P<visit_id>V(?P<visit_date>\d{8})(?P<visit_sequence>\d{2}))_"
+    r"(?P<image_local_id>I[A-Za-z0-9-]+)$"
+)
 
 
 def _deep_merge(left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
@@ -224,17 +230,25 @@ class AnnotationServerState:
         payloads = []
         for record in self.records:
             image_path = Path(record.image_path)
-            is_imported = record.notes == "imported_via_web" or self.import_output_dir in image_path.parents
+            is_imported = record.notes.startswith("imported_via") or self.import_output_dir in image_path.parents
             imported_at = ""
             imported_date = ""
             if is_imported and image_path.exists():
                 timestamp = datetime.fromtimestamp(image_path.stat().st_mtime)
                 imported_at = timestamp.isoformat(timespec="seconds")
                 imported_date = timestamp.strftime("%Y-%m-%d")
+            wound_match = re.search(r"wound_id=([^;]+)", record.notes or "")
+            local_image_match = re.search(r"image_local_id=([^;]+)", record.notes or "")
+            visit_date_match = re.search(r"visit_date=([^;]+)", record.notes or "")
+            visit_seq_match = re.search(r"visit_sequence=([^;]+)", record.notes or "")
             payloads.append({
                 "image_id": record.image_id,
                 "patient_id": record.patient_id,
                 "visit_id": record.visit_id,
+                "wound_id": wound_match.group(1) if wound_match else "",
+                "image_local_id": local_image_match.group(1) if local_image_match else "",
+                "visit_date": visit_date_match.group(1) if visit_date_match else "",
+                "visit_sequence": visit_seq_match.group(1) if visit_seq_match else "",
                 "image_path": record.image_path,
                 "medsam2_mask_path": record.medsam2_mask_path,
                 "sam2_mask_path": record.sam2_mask_path,
@@ -619,6 +633,26 @@ class AnnotationServerState:
             counter += 1
         return candidate
 
+    def _parse_managed_image_filename(self, filename: str) -> dict[str, str]:
+        path = Path(filename)
+        suffix = path.suffix.lower()
+        if suffix not in IMAGE_SUFFIXES:
+            raise ValueError(f"不支持的图片格式：{filename}")
+        match = MANAGED_IMAGE_NAME_RE.match(path.stem)
+        if not match:
+            raise ValueError(
+                "图片命名不符合规范："
+                f"{filename}。应为 patient_id_wound_id_visit_id_image_id，例如 "
+                "P0001_W01_V2026040201_I01.jpg"
+            )
+        parsed = match.groupdict()
+        parsed["filename"] = path.name
+        parsed["suffix"] = suffix
+        parsed["record_image_id"] = path.stem
+        raw_date = parsed["visit_date"]
+        parsed["visit_date_iso"] = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+        return parsed
+
     async def import_images(self, files: list[UploadFile]) -> dict[str, object]:
         if not files:
             raise ValueError("没有收到任何图片文件。")
@@ -628,16 +662,15 @@ class AnnotationServerState:
         imported: list[SegmentationManifestRecord] = []
         for upload in files:
             incoming_name = Path(upload.filename or "image").name
+            parsed = self._parse_managed_image_filename(incoming_name)
             lower_name = incoming_name.lower()
             if lower_name in existing_filenames or lower_name in batch_filenames:
                 raise ValueError(f"检测到重复文件名，已禁止导入：{incoming_name}")
-            suffix = Path(incoming_name).suffix.lower()
-            if suffix not in IMAGE_SUFFIXES:
-                raise ValueError(f"不支持的图片格式：{upload.filename}")
             batch_filenames.add(lower_name)
-            base_id = self._sanitize_image_id(Path(incoming_name).stem)
-            image_id = self._unique_image_id(base_id)
-            destination = self.import_output_dir / f"{image_id}{suffix}"
+            image_id = parsed["record_image_id"]
+            if image_id in self.record_by_image_id:
+                raise ValueError(f"检测到重复 image_id，已禁止导入：{image_id}")
+            destination = self.import_output_dir / incoming_name
             with tempfile.NamedTemporaryFile("wb", dir=destination.parent, delete=False) as handle:
                 while True:
                     chunk = await upload.read(1024 * 1024)
@@ -647,12 +680,20 @@ class AnnotationServerState:
                 temp_path = Path(handle.name)
             temp_path.replace(destination)
             await upload.close()
+            notes = (
+                "imported_via_data_manager;"
+                f"wound_id={parsed['wound_id']};"
+                f"image_local_id={parsed['image_local_id']};"
+                f"visit_date={parsed['visit_date_iso']};"
+                f"visit_sequence={parsed['visit_sequence']};"
+                f"source_filename={incoming_name}"
+            )
             record = SegmentationManifestRecord(
-                patient_id="imported",
-                visit_id="imported",
+                patient_id=parsed["patient_id"],
+                visit_id=parsed["visit_id"],
                 image_id=image_id,
                 image_path=str(destination),
-                notes="imported_via_web",
+                notes=notes,
             )
             self.records.append(record)
             self.record_by_image_id[image_id] = record
@@ -674,7 +715,7 @@ class AnnotationServerState:
         record = self.record_by_image_id.get(image_id)
         if record is None:
             raise KeyError(image_id)
-        if record.notes != "imported_via_web":
+        if not record.notes.startswith("imported_via"):
             raise ValueError("当前图片不是通过 Web 导入的，禁止删除。")
 
         cleanup_paths = {
@@ -725,6 +766,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     @app.get("/segmentation")
     def segmentation_page() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "segmentation.html")
+
+    @app.get("/data")
+    def data_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "data.html")
 
     @app.get("/quantification")
     def quantification_page() -> FileResponse:

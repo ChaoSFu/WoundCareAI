@@ -18,6 +18,7 @@
     <div class="header-actions">
       <nav class="top-nav" aria-label="主导航">
         <a class="nav-pill" href="/">项目总览</a>
+        <a class="nav-pill" href="/data">数据管理</a>
         <a class="nav-pill active" href="/segmentation">分割标注流水线</a>
         <a class="nav-pill" href="/quantification">伤口定量分析</a>
       </nav>
@@ -44,7 +45,7 @@
       <section class="card">
         <div class="aside-header">
           <h2>图像列表</h2>
-          <label id="importImagesBtn" class="primary compact import-trigger" for="importImagesInput" role="button" tabindex="0">导入图片</label>
+          <a id="importImagesBtn" class="primary compact import-trigger" href="/data">数据管理</a>
           <input id="importImagesInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
         </div>
         <div id="recordList" class="record-list"></div>

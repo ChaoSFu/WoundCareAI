@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>伤口数据管理</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="data-body">
+  <header>
+    <div class="header-copy">
+      <div class="eyebrow">Clinical Data Management</div>
+      <h1>伤口数据管理</h1>
+      <div class="hint">统一上传、校验和管理图片数据，用文件名建立患者、伤口、随访和图片之间的时序关系。</div>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-pill" href="/">项目总览</a>
+      <a class="nav-pill active" href="/data">数据管理</a>
+      <a class="nav-pill" href="/segmentation">分割标注流水线</a>
+      <a class="nav-pill" href="/quantification">伤口定量分析</a>
+    </nav>
+  </header>
+
+  <main class="data-main">
+    <section class="card data-rule-card">
+      <div>
+        <div class="step-kicker">Upload Rule</div>
+        <h2>上传图片必须按统一命名</h2>
+        <p class="hint">格式：<b>{patient_id}_{wound_id}_{visit_id}_{image_id}.{image_type}</b></p>
+        <code class="filename-example">P0001_W01_V2026040201_I01.jpg</code>
+      </div>
+      <div class="data-rule-grid">
+        <span>patient_id：患者匿名编号，例如 P0001</span>
+        <span>wound_id：同一患者的伤口编号，例如 W01</span>
+        <span>visit_id：VYYYYMMDDXX，例如 V2026040201</span>
+        <span>image_id：同一次随访内图片编号，例如 I01</span>
+      </div>
+    </section>
+
+    <section class="data-grid">
+      <section class="card data-upload-card">
+        <div class="section-head">
+          <div>
+            <div class="step-kicker">Import</div>
+            <h2>上传图片</h2>
+          </div>
+        </div>
+        <label id="dataUploadDrop" class="data-drop" for="dataUploadInput">
+          <input id="dataUploadInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
+          <strong>选择图片或拖拽到这里</strong>
+          <span>只接受符合命名规范的图片；上传后会写入 manifest，并同步数据库。</span>
+        </label>
+        <div id="dataUploadPreview" class="data-upload-preview"></div>
+        <button id="dataUploadBtn" class="primary" disabled>上传并入库</button>
+        <div id="dataStatus" class="status"></div>
+      </section>
+
+      <section class="card data-table-card">
+        <div class="section-head">
+          <div>
+            <div class="step-kicker">Dataset</div>
+            <h2>当前图片数据</h2>
+          </div>
+          <button id="dataRefreshBtn">刷新</button>
+        </div>
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>患者</th>
+                <th>伤口</th>
+                <th>随访</th>
+                <th>图片</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="dataTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+  <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
+  <script type="module" src="/static/data.js"></script>
+</body>
+</html>
