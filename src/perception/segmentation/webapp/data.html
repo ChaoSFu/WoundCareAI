@@ -64,14 +64,34 @@
           </div>
           <button id="dataRefreshBtn">刷新</button>
         </div>
+        <div class="data-controls">
+          <label>患者 <input id="filterPatient" type="search" placeholder="P0001" /></label>
+          <label>伤口 <input id="filterWound" type="search" placeholder="W01" /></label>
+          <label>关键词 <input id="filterKeyword" type="search" placeholder="图片 / 随访 / 路径" /></label>
+          <label>排序
+            <select id="sortField">
+              <option value="visit_id">随访</option>
+              <option value="patient_id">患者</option>
+              <option value="wound_id">伤口</option>
+              <option value="image_id">图片</option>
+              <option value="status">状态</option>
+              <option value="area_cm2">面积</option>
+              <option value="max_length_cm">最大长度</option>
+              <option value="max_width_cm">最大宽度</option>
+            </select>
+          </label>
+          <button id="sortDirectionBtn" type="button" data-direction="asc">升序</button>
+        </div>
         <div class="data-table-wrap">
           <table class="data-table">
             <thead>
               <tr>
+                <th>预览</th>
                 <th>患者</th>
                 <th>伤口</th>
                 <th>随访</th>
                 <th>图片</th>
+                <th>定量结果</th>
                 <th>状态</th>
                 <th>操作</th>
               </tr>
@@ -82,6 +102,25 @@
       </section>
     </section>
   </main>
+  <div id="dataPreviewModal" class="data-modal" hidden>
+    <div class="data-modal-panel">
+      <button id="dataPreviewClose" class="data-modal-close" type="button">关闭</button>
+      <div>
+        <div class="step-kicker" id="dataPreviewTitle">Preview</div>
+        <h2 id="dataPreviewHeading">图片预览</h2>
+      </div>
+      <div class="data-preview-grid">
+        <figure>
+          <img id="dataPreviewImage" alt="原图预览" />
+          <figcaption>原图</figcaption>
+        </figure>
+        <figure>
+          <img id="dataPreviewMask" alt="标注图预览" />
+          <figcaption id="dataPreviewMaskCaption">标注图</figcaption>
+        </figure>
+      </div>
+    </div>
+  </div>
   <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/static/data.js"></script>
 </body>

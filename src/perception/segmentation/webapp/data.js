@@ -9,7 +9,21 @@ function initDataPage() {
   const tableBody = document.getElementById('dataTableBody');
   const statusEl = document.getElementById('dataStatus');
   const toastHost = document.getElementById('toastHost');
+  const filterPatient = document.getElementById('filterPatient');
+  const filterWound = document.getElementById('filterWound');
+  const filterKeyword = document.getElementById('filterKeyword');
+  const sortField = document.getElementById('sortField');
+  const sortDirectionBtn = document.getElementById('sortDirectionBtn');
+  const previewModal = document.getElementById('dataPreviewModal');
+  const previewClose = document.getElementById('dataPreviewClose');
+  const previewTitle = document.getElementById('dataPreviewTitle');
+  const previewHeading = document.getElementById('dataPreviewHeading');
+  const previewImage = document.getElementById('dataPreviewImage');
+  const previewMask = document.getElementById('dataPreviewMask');
+  const previewMaskCaption = document.getElementById('dataPreviewMaskCaption');
   let selectedFiles = [];
+  let allRecords = [];
+  let measurementByImage = new Map();
 
   function status(message) {
     statusEl.textContent = message;
@@ -108,6 +122,77 @@ function initDataPage() {
     return badges.length ? badges : ['原图'];
   }
 
+  function bestMaskKind(record) {
+    if (record.has_web_refined_mask) return 'web_refined';
+    if (record.has_sam2_mask) return 'sam2';
+    if (record.has_refined_mask) return 'refined';
+    if (record.has_medsam2_mask) return 'medsam2';
+    return '';
+  }
+
+  function measurementSummary(record) {
+    const result = measurementByImage.get(record.image_id);
+    const measurement = result?.measurement || result;
+    if (!measurement) return '未计算';
+    return [
+      `面积 ${measurement.area_cm2 ?? '-'} cm²`,
+      `长 ${measurement.max_length_cm ?? '-'} cm`,
+      `宽 ${measurement.max_width_cm ?? '-'} cm`,
+    ].join(' · ');
+  }
+
+  function recordStatus(record) {
+    if (record.has_measurement) return '已测量';
+    if (record.has_calibration) return '已标定';
+    if (record.has_web_refined_mask) return '已精修';
+    if (record.has_sam2_mask) return '已预标注';
+    return '未标注';
+  }
+
+  function normalized(value) {
+    return String(value || '').toLowerCase();
+  }
+
+  function currentFilteredRecords() {
+    const patient = normalized(filterPatient.value);
+    const wound = normalized(filterWound.value);
+    const keyword = normalized(filterKeyword.value);
+    const field = sortField.value;
+    const direction = sortDirectionBtn.dataset.direction === 'desc' ? -1 : 1;
+    return allRecords
+      .filter((record) => {
+        const haystack = normalized([
+          record.patient_id,
+          record.wound_id,
+          record.visit_id,
+          record.visit_date,
+          record.image_id,
+          record.image_local_id,
+          record.image_path,
+          recordStatus(record),
+          measurementSummary(record),
+        ].join(' '));
+        return (!patient || normalized(record.patient_id).includes(patient))
+          && (!wound || normalized(record.wound_id).includes(wound))
+          && (!keyword || haystack.includes(keyword));
+      })
+      .sort((a, b) => {
+        const measurementA = measurementByImage.get(a.image_id)?.measurement || {};
+        const measurementB = measurementByImage.get(b.image_id)?.measurement || {};
+        const valueA = field in measurementA ? measurementA[field] : field === 'status' ? recordStatus(a) : a[field];
+        const valueB = field in measurementB ? measurementB[field] : field === 'status' ? recordStatus(b) : b[field];
+        const numA = Number(valueA);
+        const numB = Number(valueB);
+        if (Number.isFinite(numA) && Number.isFinite(numB)) return (numA - numB) * direction;
+        return String(valueA || '').localeCompare(String(valueB || '')) * direction;
+      });
+  }
+
+  function renderCurrentRecords() {
+    renderRecords(currentFilteredRecords());
+    status(`当前显示 ${currentFilteredRecords().length} / ${allRecords.length} 张图片。`);
+  }
+
   async function deleteRecord(record) {
     if (!window.confirm(`确认删除 ${record.image_id}？\n这会移除上传图片、manifest 记录及关联结果。`)) return;
     const resp = await fetch(`/api/records/${encodeURIComponent(record.image_id)}`, { method: 'DELETE' });
@@ -121,7 +206,7 @@ function initDataPage() {
     tableBody.innerHTML = '';
     if (!records.length) {
       const row = document.createElement('tr');
-      row.innerHTML = '<td colspan="6" class="data-empty">暂无数据，请先上传图片。</td>';
+      row.innerHTML = '<td colspan="8" class="data-empty">暂无数据，请先上传图片，或调整筛选条件。</td>';
       tableBody.appendChild(row);
       return;
     }
@@ -130,14 +215,23 @@ function initDataPage() {
       const woundId = record.wound_id || 'default';
       const visitText = record.visit_date ? `${record.visit_date} · ${record.visit_sequence || ''}` : record.visit_id;
       const badgeHtml = statusBadges(record).map((badge) => `<span class="badge">${badge}</span>`).join('');
+      const maskKind = bestMaskKind(record);
+      const thumbUrl = `/image?image_id=${encodeURIComponent(record.image_id)}`;
       row.innerHTML = `
+        <td>
+          <button class="data-thumb" type="button" title="查看原图和标注图">
+            <img src="${thumbUrl}" alt="${record.image_id}" loading="lazy" />
+          </button>
+        </td>
         <td><b>${record.patient_id || '-'}</b></td>
         <td>${woundId}</td>
         <td>${visitText || '-'}</td>
         <td><span title="${record.image_path || ''}">${record.image_local_id || record.image_id}</span><small>${record.image_id}</small></td>
+        <td><span class="data-measurement">${measurementSummary(record)}</span></td>
         <td><span class="record-badges">${badgeHtml}</span></td>
         <td></td>
       `;
+      row.querySelector('.data-thumb').addEventListener('click', () => openPreview(record, maskKind));
       const actionCell = row.lastElementChild;
       if (record.can_delete) {
         const button = document.createElement('button');
@@ -159,17 +253,60 @@ function initDataPage() {
     const resp = await fetch('/api/records');
     const payload = await resp.json();
     if (!resp.ok) throw new Error(payload.detail || '读取数据失败');
-    const records = (payload.records || []).slice().sort((a, b) => {
-      const left = `${a.patient_id || ''}_${a.wound_id || ''}_${a.visit_id || ''}_${a.image_id || ''}`;
-      const right = `${b.patient_id || ''}_${b.wound_id || ''}_${b.visit_id || ''}_${b.image_id || ''}`;
-      return left.localeCompare(right);
-    });
-    renderRecords(records);
-    status(`当前共 ${records.length} 张图片。`);
+    allRecords = payload.records || [];
+    await loadMeasurements(allRecords);
+    renderCurrentRecords();
+  }
+
+  async function loadMeasurements(records) {
+    const measured = records.filter((record) => record.has_measurement);
+    const pairs = await Promise.all(measured.map(async (record) => {
+      try {
+        const resp = await fetch(`/api/measurement?image_id=${encodeURIComponent(record.image_id)}`);
+        if (!resp.ok) return [record.image_id, null];
+        const payload = await resp.json();
+        return [record.image_id, payload.measurement || null];
+      } catch {
+        return [record.image_id, null];
+      }
+    }));
+    measurementByImage = new Map(pairs.filter(([, value]) => value));
+  }
+
+  function openPreview(record, maskKind) {
+    previewTitle.textContent = `${record.patient_id || '-'} · ${record.wound_id || 'default'} · ${record.visit_id || '-'}`;
+    previewHeading.textContent = record.image_id;
+    previewImage.src = `/image?image_id=${encodeURIComponent(record.image_id)}`;
+    if (maskKind) {
+      previewMask.src = `/mask?kind=${encodeURIComponent(maskKind)}&image_id=${encodeURIComponent(record.image_id)}`;
+      previewMask.alt = `${record.image_id} 标注图`;
+      previewMaskCaption.textContent = `标注图：${maskKind}`;
+      previewMask.hidden = false;
+    } else {
+      previewMask.removeAttribute('src');
+      previewMask.alt = '未标注';
+      previewMaskCaption.textContent = '未标注';
+      previewMask.hidden = true;
+    }
+    previewModal.hidden = false;
   }
 
   input.addEventListener('change', () => setFiles(input.files));
   uploadBtn.addEventListener('click', uploadFiles);
+  [filterPatient, filterWound, filterKeyword, sortField].forEach((control) => {
+    control.addEventListener('input', renderCurrentRecords);
+    control.addEventListener('change', renderCurrentRecords);
+  });
+  sortDirectionBtn.addEventListener('click', () => {
+    const next = sortDirectionBtn.dataset.direction === 'asc' ? 'desc' : 'asc';
+    sortDirectionBtn.dataset.direction = next;
+    sortDirectionBtn.textContent = next === 'asc' ? '升序' : '倒序';
+    renderCurrentRecords();
+  });
+  previewClose.addEventListener('click', () => { previewModal.hidden = true; });
+  previewModal.addEventListener('click', (event) => {
+    if (event.target === previewModal) previewModal.hidden = true;
+  });
   refreshBtn.addEventListener('click', () => loadRecords().catch((err) => {
     showToast(err.message || '刷新失败', 'error');
     status(err.message || '刷新失败');
