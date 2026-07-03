@@ -1474,17 +1474,50 @@ code {
   appearance: none;
   border: 0;
   background: transparent;
-  padding: 0;
+  box-shadow: none;
+  min-height: 0;
+  padding: 4px 8px;
+  border-radius: 999px;
   color: inherit;
   font: inherit;
   letter-spacing: inherit;
   text-transform: inherit;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transform: none;
 }
 
-.data-sort-header:hover,
-.data-sort-header.active {
+.data-sort-header::after {
+  content: "↕";
+  color: rgba(98, 116, 137, 0.42);
+  font-size: 10px;
+  line-height: 1;
+  transform: translateY(-1px);
+}
+
+.data-sort-header:hover {
+  background: rgba(15, 159, 110, 0.08);
   color: var(--green-dark);
+  border: 0;
+  box-shadow: none;
+  transform: none;
+}
+
+.data-sort-header.sorted {
+  background: rgba(15, 159, 110, 0.1);
+  color: var(--green-dark);
+}
+
+.data-sort-header.sorted[data-direction="asc"]::after {
+  content: "↑";
+  color: currentColor;
+}
+
+.data-sort-header.sorted[data-direction="desc"]::after {
+  content: "↓";
+  color: currentColor;
 }
 
 .data-table td small {

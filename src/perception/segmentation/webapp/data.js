@@ -197,11 +197,13 @@ function initDataPage() {
   function updateSortHeaders() {
     sortHeaders.forEach((button) => {
       const active = button.dataset.sort === sortState.field;
-      button.classList.toggle('active', active);
+      button.classList.toggle('sorted', active);
       button.dataset.direction = active ? sortState.direction : '';
       const baseLabel = button.dataset.label || button.textContent.replace(/[↑↓]/g, '').trim();
       button.dataset.label = baseLabel;
-      button.textContent = active ? `${baseLabel} ${sortState.direction === 'asc' ? '↑' : '↓'}` : baseLabel;
+      button.textContent = baseLabel;
+      const directionLabel = sortState.direction === 'asc' ? '升序' : '降序';
+      button.setAttribute('aria-label', active ? `${baseLabel}，当前${directionLabel}，点击切换排序` : `${baseLabel}，点击排序`);
     });
   }
 
