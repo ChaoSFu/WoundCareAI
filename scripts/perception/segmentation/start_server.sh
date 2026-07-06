@@ -25,6 +25,7 @@ REFINED_OUTPUT_DIR="${REFINED_OUTPUT_DIR:-data/processed/segmentation/refined_ma
 IMPORT_OUTPUT_DIR="${IMPORT_OUTPUT_DIR:-data/processed/segmentation/imported_images}"
 QUANT_DIR="${QUANT_DIR:-data/processed/quantification}"
 STORAGE_CONFIG="${STORAGE_CONFIG:-configs/storage.yaml}"
+MODEL_CONFIG="${MODEL_CONFIG:-configs/model.yaml}"
 
 SAM2_CHECKPOINT="${SAM2_CHECKPOINT:-/data/models_home/sam2/checkpoints/sam2.1_hiera_large.pt}"
 SAM2_MODEL_CONFIG="${SAM2_MODEL_CONFIG:-/data/code/external/sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml}"
@@ -105,6 +106,7 @@ require_file "prompts JSON" "$PROMPTS_JSON"
 require_file "SAM2 checkpoint" "$SAM2_CHECKPOINT"
 require_file "SAM2 model config" "$SAM2_MODEL_CONFIG"
 require_file "storage config" "$STORAGE_CONFIG"
+require_file "model config" "$MODEL_CONFIG"
 
 mkdir -p "$REFINED_OUTPUT_DIR" "$IMPORT_OUTPUT_DIR" "$QUANT_DIR" "$SAM2_OUTPUT_DIR" "$SAM2_METADATA_DIR"
 require_dir_parent "$SAM2_RESULTS_JSON"
@@ -115,6 +117,7 @@ export SAM2_CHECKPOINT
 export SAM2_MODEL_CONFIG
 export SAM2_DEVICE
 export WOUNDCARE_STORAGE_CONFIG="${WOUNDCARE_STORAGE_CONFIG:-$STORAGE_CONFIG}"
+export WOUNDCARE_MODEL_CONFIG="${WOUNDCARE_MODEL_CONFIG:-$MODEL_CONFIG}"
 
 cat <<EOF
 Starting WoundCareAI annotation server
@@ -128,6 +131,7 @@ Starting WoundCareAI annotation server
   manifest:          ${MANIFEST}
   prompts:           ${PROMPTS_JSON}
   storage config:    ${WOUNDCARE_STORAGE_CONFIG}
+  model config:      ${WOUNDCARE_MODEL_CONFIG}
 EOF
 
 exec "${SCRIPT_DIR}/launch_prompt_annotator.sh" \
@@ -144,6 +148,7 @@ exec "${SCRIPT_DIR}/launch_prompt_annotator.sh" \
   --import-output-dir "$IMPORT_OUTPUT_DIR" \
   --quant-dir "$QUANT_DIR" \
   --storage-config "$WOUNDCARE_STORAGE_CONFIG" \
+  --model-config "$WOUNDCARE_MODEL_CONFIG" \
   --host "$HOST" \
   --port "$PORT" \
   "$@"

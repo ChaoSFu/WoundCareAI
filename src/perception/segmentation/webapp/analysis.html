@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI 伤口分析</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="analysis-body">
+  <header>
+    <div class="header-copy">
+      <div class="eyebrow">Qwen Wound Analysis</div>
+      <h1>AI 伤口分析</h1>
+      <div class="hint">把患者、伤口、随访图片、标注和定量结果串成一条上下文，生成可复核的辅助分析摘要。</div>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-pill" href="/">项目总览</a>
+      <a class="nav-pill" href="/data">数据管理</a>
+      <a class="nav-pill" href="/segmentation">分割标注流水线</a>
+      <a class="nav-pill" href="/quantification">伤口定量分析</a>
+      <a class="nav-pill active" href="/analysis">AI 伤口分析</a>
+    </nav>
+  </header>
+
+  <main class="analysis-main">
+    <section class="card analysis-control-card">
+      <div>
+        <div class="step-kicker">Analysis Context</div>
+        <h2>选择患者和伤口</h2>
+        <p class="hint">优先选择已完成标注、标尺标定和定量测量的伤口，模型会按随访时间顺序理解变化。</p>
+      </div>
+      <div class="analysis-controls">
+        <label>患者 <select id="analysisPatient"></select></label>
+        <label>伤口 <select id="analysisWound"></select></label>
+        <button id="analysisRefreshBtn">刷新上下文</button>
+        <button id="analysisRunBtn" class="primary">生成 AI 分析</button>
+      </div>
+      <div id="analysisStatus" class="status"></div>
+    </section>
+
+    <section class="analysis-grid">
+      <section class="card analysis-timeline-card">
+        <div class="section-head">
+          <div>
+            <div class="step-kicker">Longitudinal Timeline</div>
+            <h2>随访时间线</h2>
+          </div>
+          <span id="analysisCount" class="status-chip progress">0 张图片</span>
+        </div>
+        <div id="analysisTimeline" class="analysis-timeline"></div>
+      </section>
+
+      <section class="card analysis-result-card">
+        <div class="section-head">
+          <div>
+            <div class="step-kicker">LLM Report Draft</div>
+            <h2>模型分析结果</h2>
+          </div>
+          <span id="analysisModelBadge" class="status-chip">未生成</span>
+        </div>
+        <div id="analysisResult" class="analysis-result-empty">
+          选择患者和伤口后，点击“生成 AI 分析”。如果千问服务未配置，系统会先给出规则兜底摘要。
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
+  <script type="module" src="/static/analysis.js"></script>
+</body>
+</html>

@@ -1621,6 +1621,176 @@ code {
   font-weight: 800;
 }
 
+/* ── Qwen wound analysis page ─────────────────────────────────────────────── */
+
+.analysis-body {
+  background:
+    radial-gradient(circle at top right, rgba(15, 159, 110, 0.12), transparent 28%),
+    linear-gradient(115deg, rgba(236, 248, 244, 0.92), rgba(248, 250, 252, 0.98));
+}
+
+.analysis-main {
+  padding: 18px 22px 26px;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 14px;
+  overflow: auto;
+}
+
+.analysis-control-card {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.85fr) minmax(420px, 1.15fr);
+  gap: 16px;
+  align-items: end;
+  padding: 20px;
+}
+
+.analysis-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(140px, 1fr)) auto auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.analysis-controls label {
+  display: grid;
+  gap: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.analysis-controls select {
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 9px 10px;
+  background: rgba(255,255,255,0.92);
+  color: var(--ink);
+  font-weight: 800;
+}
+
+.analysis-control-card > .status {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-weight: 800;
+}
+
+.analysis-grid {
+  display: grid;
+  grid-template-columns: minmax(360px, 0.85fr) minmax(520px, 1.15fr);
+  gap: 14px;
+  min-height: 0;
+}
+
+.analysis-timeline-card,
+.analysis-result-card {
+  min-height: 0;
+  overflow: auto;
+}
+
+.analysis-timeline {
+  display: grid;
+  gap: 10px;
+}
+
+.analysis-visit-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(255,255,255,0.78);
+}
+
+.analysis-visit-date {
+  color: var(--green-dark);
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.analysis-visit-title {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 850;
+}
+
+.analysis-visit-meta,
+.analysis-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.analysis-visit-meta span,
+.analysis-summary span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.08);
+  color: var(--green-dark);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.analysis-visit-card p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-weight: 750;
+}
+
+.analysis-result-empty,
+.analysis-empty {
+  border: 1px dashed rgba(129, 148, 168, 0.34);
+  border-radius: 18px;
+  padding: 22px;
+  color: var(--muted);
+  font-weight: 800;
+  background: rgba(248, 250, 252, 0.72);
+}
+
+.analysis-result {
+  display: grid;
+  gap: 14px;
+}
+
+.analysis-result section {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgba(255,255,255,0.78);
+}
+
+.analysis-result h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.analysis-result p,
+.analysis-result li {
+  color: var(--ink-soft);
+  font-weight: 730;
+  line-height: 1.7;
+}
+
+.analysis-result ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.analysis-disclaimer,
+.analysis-warning {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(244, 161, 26, 0.1);
+  color: #8a5a00;
+  font-weight: 800;
+}
+
 /* ── Step card done state ─────────────────────────────────────────────────── */
 
 .step-card.step-done {
@@ -1652,7 +1822,10 @@ code {
   .data-ingest-body,
   .data-rule-grid,
   .data-controls,
-  .data-preview-grid {
+  .data-preview-grid,
+  .analysis-control-card,
+  .analysis-controls,
+  .analysis-grid {
     grid-template-columns: 1fr;
   }
 
@@ -1676,7 +1849,9 @@ code {
   .home-grid,
   .quant-bottom-grid,
   .roadmap-grid,
-  .data-ingest-body {
+  .data-ingest-body,
+  .analysis-grid,
+  .analysis-control-card {
     grid-template-columns: 1fr;
   }
 }

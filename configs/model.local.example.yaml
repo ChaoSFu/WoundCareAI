@@ -1,0 +1,8 @@
+llm:
+  provider: "qwen"
+  base_url: "http://127.0.0.1:8001/v1"
+  model_name: "qwen-wound"
+  api_key: ""
+  temperature: 0.2
+  max_tokens: 1200
+  timeout_seconds: 90

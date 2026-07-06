@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ACTION="${1:-start}"
+if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" ]]; then
+  shift || true
+else
+  ACTION="start"
+fi
+
+LLM_HOST="${LLM_HOST:-127.0.0.1}"
+LLM_PORT="${LLM_PORT:-8001}"
+LLM_CONDA_ENV="${LLM_CONDA_ENV:-wound-qwen}"
+QWEN_MODEL="${QWEN_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-wound}"
+QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
+QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-8192}"
+QWEN_EXTRA_ARGS="${QWEN_EXTRA_ARGS:-}"
+
+port_pids() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -tiTCP:"$LLM_PORT" -sTCP:LISTEN 2>/dev/null || true
+    return
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp "sport = :${LLM_PORT}" 2>/dev/null \
+      | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' \
+      | sort -u
+  fi
+}
+
+stop_server() {
+  local pids
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -z "$pids" ]]; then
+    echo "No Qwen server process is listening on port ${LLM_PORT}."
+    return 0
+  fi
+  echo "Stopping Qwen process(es) on port ${LLM_PORT}: ${pids}"
+  kill $pids 2>/dev/null || true
+  sleep 1
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -n "$pids" ]]; then
+    echo "Process(es) still running, sending SIGKILL: ${pids}"
+    kill -9 $pids 2>/dev/null || true
+  fi
+}
+
+if [[ "$ACTION" == "status" ]]; then
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -z "$pids" ]]; then
+    echo "No process is listening on Qwen port ${LLM_PORT}."
+  else
+    echo "Process(es) listening on Qwen port ${LLM_PORT}: ${pids}"
+  fi
+  exit 0
+fi
+
+if [[ "$ACTION" == "stop" || "$ACTION" == "restart" ]]; then
+  stop_server
+  if [[ "$ACTION" == "stop" ]]; then
+    exit 0
+  fi
+fi
+
+cat <<EOF
+Starting Qwen OpenAI-compatible server
+  host:          ${LLM_HOST}
+  port:          ${LLM_PORT}
+  conda env:     ${LLM_CONDA_ENV}
+  model:         ${QWEN_MODEL}
+  served name:   ${QWEN_SERVED_MODEL_NAME}
+  max len:       ${QWEN_MAX_MODEL_LEN}
+EOF
+
+exec conda run --no-capture-output -n "$LLM_CONDA_ENV" \
+  python -m vllm.entrypoints.openai.api_server \
+    --host "$LLM_HOST" \
+    --port "$LLM_PORT" \
+    --model "$QWEN_MODEL" \
+    --served-model-name "$QWEN_SERVED_MODEL_NAME" \
+    --gpu-memory-utilization "$QWEN_GPU_MEMORY_UTILIZATION" \
+    --max-model-len "$QWEN_MAX_MODEL_LEN" \
+    $QWEN_EXTRA_ARGS

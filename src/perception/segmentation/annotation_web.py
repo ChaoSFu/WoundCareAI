@@ -24,11 +24,13 @@ import uvicorn
 from .manifest import IMAGE_SUFFIXES, SegmentationManifestRecord, load_manifest, save_manifest
 from .polygons import save_polygon_json
 from .prompts import PromptBundle
+from src.llm.report_generator import generate_wound_analysis
 from src.storage.clinical_db import ClinicalDatabase
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
 DEFAULT_STORAGE_CONFIG = Path("configs/storage.yaml")
+DEFAULT_MODEL_CONFIG = Path("configs/model.yaml")
 MANAGED_IMAGE_NAME_RE = re.compile(
     r"^(?P<patient_id>P[A-Za-z0-9-]+)_"
     r"(?P<wound_id>W[A-Za-z0-9-]+)_"
@@ -93,6 +95,14 @@ def resolve_storage_runtime_config(args: argparse.Namespace) -> tuple[str, Path]
         str(args.storage_root) if args.storage_root is not None else ""
     ) or os.environ.get(storage_env) or str(storage_config.get("root") or ".")
     return database_url, Path(storage_root_value)
+
+
+def resolve_model_runtime_config(config_path: Path) -> dict[str, object]:
+    """Resolve model runtime config from YAML plus optional local overrides."""
+
+    config = load_storage_config(config_path)
+    llm_config = config.get("llm", {})
+    return llm_config if isinstance(llm_config, dict) else {}
 
 
 class PromptStore:
@@ -160,6 +170,7 @@ class AnnotationServerState:
         import_output_dir: Path,
         quant_dir: Path | None = None,
         clinical_db: ClinicalDatabase | None = None,
+        llm_config: dict[str, object] | None = None,
     ) -> None:
         self.manifest_path = manifest_path
         self.refined_output_dir = refined_output_dir
@@ -173,6 +184,7 @@ class AnnotationServerState:
         self.import_output_dir = import_output_dir
         self.quant_dir = quant_dir or (refined_output_dir.parent.parent / "quantification")
         self.clinical_db = clinical_db
+        self.llm_config = llm_config or {}
         self.records = load_manifest(manifest_path)
         self.record_by_image_id = {record.image_id: record for record in self.records}
         self.prompt_store = PromptStore(prompts_path)
@@ -272,6 +284,91 @@ class AnnotationServerState:
                 "prompt": self.prompt_store.to_json_payload().get(record.image_id, {}),
             })
         return payloads
+
+    def analysis_options(self) -> dict[str, object]:
+        """Return patient and wound filters available for LLM analysis."""
+
+        records = self.records_payload()
+        patients = sorted({str(item.get("patient_id") or "") for item in records if item.get("patient_id")})
+        wounds_by_patient: dict[str, list[str]] = {}
+        for item in records:
+            patient_id = str(item.get("patient_id") or "")
+            wound_id = str(item.get("wound_id") or "")
+            if not patient_id or not wound_id:
+                continue
+            wounds_by_patient.setdefault(patient_id, [])
+            if wound_id not in wounds_by_patient[patient_id]:
+                wounds_by_patient[patient_id].append(wound_id)
+        for wound_ids in wounds_by_patient.values():
+            wound_ids.sort()
+        return {"patients": patients, "wounds_by_patient": wounds_by_patient}
+
+    def wound_analysis_context(self, patient_id: str = "", wound_id: str = "") -> dict[str, object]:
+        """Build a structured longitudinal context for a patient/wound pair."""
+
+        records = self.records_payload()
+        if not records:
+            raise ValueError("No image records are available for analysis.")
+        if not patient_id:
+            patient_id = str(records[0].get("patient_id") or "")
+        filtered = [item for item in records if str(item.get("patient_id") or "") == patient_id]
+        if not filtered:
+            raise ValueError(f"No records found for patient_id={patient_id}")
+        if not wound_id:
+            wound_id = str(filtered[0].get("wound_id") or "")
+        if wound_id:
+            filtered = [item for item in filtered if str(item.get("wound_id") or "") == wound_id]
+        if not filtered:
+            raise ValueError(f"No records found for patient_id={patient_id}, wound_id={wound_id}")
+
+        timeline = []
+        for item in sorted(filtered, key=self._analysis_sort_key):
+            image_id = str(item["image_id"])
+            measurement_payload = self.load_measurement(image_id)
+            measurement = (measurement_payload or {}).get("measurement") if measurement_payload else None
+            timeline.append({
+                "image_id": image_id,
+                "patient_id": item.get("patient_id"),
+                "wound_id": item.get("wound_id"),
+                "visit_id": item.get("visit_id"),
+                "visit_date": item.get("visit_date"),
+                "visit_sequence": item.get("visit_sequence"),
+                "image_local_id": item.get("image_local_id"),
+                "has_prompt": bool(item.get("prompt")),
+                "has_sam2_mask": bool(item.get("has_sam2_mask")),
+                "has_refined_mask": bool(item.get("has_web_refined_mask") or item.get("has_refined_mask")),
+                "has_calibration": bool(item.get("has_calibration")),
+                "has_measurement": bool(item.get("has_measurement")),
+                "measurement": measurement,
+            })
+        measured = [item for item in timeline if item.get("measurement")]
+        return {
+            "patient_id": patient_id,
+            "wound_id": wound_id,
+            "image_count": len(timeline),
+            "measurement_count": len(measured),
+            "timeline": timeline,
+            "latest": timeline[-1] if timeline else None,
+        }
+
+    def generate_wound_analysis(self, patient_id: str = "", wound_id: str = "") -> dict[str, object]:
+        context = self.wound_analysis_context(patient_id, wound_id)
+        result = generate_wound_analysis(context, self.llm_config)
+        return {
+            "context": context,
+            **result,
+        }
+
+    @staticmethod
+    def _analysis_sort_key(item: dict[str, object]) -> tuple[str, str, str]:
+        visit_date = str(item.get("visit_date") or "")
+        visit_id = str(item.get("visit_id") or "")
+        visit_sequence = str(item.get("visit_sequence") or "")
+        image_local_id = str(item.get("image_local_id") or item.get("image_id") or "")
+        if not visit_date and re.match(r"^V\d{10}$", visit_id):
+            visit_date = f"{visit_id[1:5]}-{visit_id[5:7]}-{visit_id[7:9]}"
+            visit_sequence = visit_sequence or visit_id[9:11]
+        return (visit_date or visit_id, visit_sequence, image_local_id)
 
     def image_path_for(self, image_id: str) -> Path:
         record = self.record_by_image_id.get(image_id)
@@ -775,6 +872,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     def quantification_page() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "quantification.html")
 
+    @app.get("/analysis")
+    def analysis_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "analysis.html")
+
     @app.get("/refine")
     def refine_redirect() -> RedirectResponse:
         return RedirectResponse(url="/segmentation", status_code=307)
@@ -790,6 +891,28 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     @app.get("/api/runtime")
     def get_runtime() -> JSONResponse:
         return JSONResponse({"sam2": state.sam2_runtime_payload()})
+
+    @app.get("/api/analysis/context")
+    def get_analysis_context(patient_id: str = "", wound_id: str = "") -> JSONResponse:
+        try:
+            context = state.wound_analysis_context(patient_id, wound_id)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse({
+            "options": state.analysis_options(),
+            "context": context,
+        })
+
+    @app.post("/api/analysis/wound")
+    async def run_wound_analysis(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            patient_id = str(payload.get("patient_id") or "")
+            wound_id = str(payload.get("wound_id") or "")
+            result = state.generate_wound_analysis(patient_id, wound_id)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
 
     @app.post("/api/prompts")
     async def save_prompt(request: Request) -> JSONResponse:
@@ -952,6 +1075,7 @@ def build_app(
     import_output_dir: Path,
     quant_dir: Path | None = None,
     clinical_db: ClinicalDatabase | None = None,
+    llm_config: dict[str, object] | None = None,
 ) -> FastAPI:
     state = AnnotationServerState(
         manifest_path,
@@ -967,11 +1091,13 @@ def build_app(
         import_output_dir,
         quant_dir,
         clinical_db,
+        llm_config,
     )
     LOGGER.info("Loaded %s manifest records", len(state.records))
     LOGGER.info("Prompt JSON: %s", prompts_path)
     LOGGER.info("Web refined mask output dir: %s", refined_output_dir)
     LOGGER.info("SAM2 runner config: %s", state.sam2_runtime_payload())
+    LOGGER.info("LLM analysis config: provider=%s model=%s base_url=%s", state.llm_config.get("provider"), state.llm_config.get("model_name"), state.llm_config.get("base_url"))
     return create_app(state)
 
 
@@ -1034,6 +1160,12 @@ def parse_args() -> argparse.Namespace:
         help="YAML config for database URL and storage root. A sibling *.local.yaml file is loaded if present.",
     )
     parser.add_argument(
+        "--model-config",
+        type=Path,
+        default=Path(os.environ.get("WOUNDCARE_MODEL_CONFIG", DEFAULT_MODEL_CONFIG)),
+        help="YAML config for LLM/Qwen runtime. A sibling *.local.yaml file is loaded if present.",
+    )
+    parser.add_argument(
         "--database-url",
         default="",
         help="Optional PostgreSQL DSN override. If omitted, configs/storage*.yaml and env vars are used.",
@@ -1053,6 +1185,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
     database_url, storage_root = resolve_storage_runtime_config(args)
+    llm_config = resolve_model_runtime_config(args.model_config)
     clinical_db = ClinicalDatabase.from_optional_config(database_url, storage_root)
     app = build_app(
         args.manifest,
@@ -1068,6 +1201,7 @@ def main() -> None:
         args.import_output_dir,
         args.quant_dir,
         clinical_db,
+        llm_config,
     )
     LOGGER.info("Open http://%s:%s", args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

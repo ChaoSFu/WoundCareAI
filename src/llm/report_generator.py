@@ -1,9 +1,206 @@
-"""Clinical report generation placeholder."""
+"""Clinical wound analysis generation through an OpenAI-compatible LLM API."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from datetime import datetime
+from typing import Any
 
 
-def generate_report(*args, **kwargs):
-    """Generate a clinical report from structured data.
+def generate_wound_analysis(context: dict[str, Any], llm_config: dict[str, Any]) -> dict[str, Any]:
+    """Generate a wound analysis summary from structured longitudinal context.
 
-    TODO: Define LLM prompt and response handling.
+    The function uses an OpenAI-compatible chat completion endpoint when
+    configured. If the model is unavailable, it returns a deterministic local
+    summary so the UI flow remains usable.
     """
-    pass
+
+    runtime = _runtime_config(llm_config)
+    if not runtime["base_url"] or not runtime["model"]:
+        return _fallback_analysis(context, "LLM service is not configured.")
+
+    try:
+        text = _call_chat_completion(context, runtime)
+        analysis = _parse_model_json(text)
+        return {
+            "status": "llm",
+            "provider": runtime["provider"],
+            "model": runtime["model"],
+            "generated_at": _now(),
+            "analysis": analysis,
+            "raw_text": text,
+            "disclaimer": _disclaimer(),
+        }
+    except Exception as exc:  # noqa: BLE001 - the UI needs a graceful fallback.
+        return _fallback_analysis(context, f"LLM service failed: {exc}")
+
+
+def _runtime_config(config: dict[str, Any]) -> dict[str, Any]:
+    api_key_env = str(config.get("api_key_env") or "WOUNDCARE_LLM_API_KEY")
+    base_url_env = str(config.get("base_url_env") or "WOUNDCARE_LLM_BASE_URL")
+    model_env = str(config.get("model_name_env") or "WOUNDCARE_LLM_MODEL")
+    return {
+        "provider": str(config.get("provider") or "qwen"),
+        "base_url": (os.environ.get(base_url_env) or str(config.get("base_url") or "")).rstrip("/"),
+        "api_key": os.environ.get(api_key_env) or str(config.get("api_key") or ""),
+        "model": os.environ.get(model_env) or str(config.get("model_name") or ""),
+        "temperature": float(config.get("temperature", 0.2)),
+        "max_tokens": int(config.get("max_tokens", 1200)),
+        "timeout_seconds": float(config.get("timeout_seconds", 60)),
+    }
+
+
+def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> str:
+    endpoint = f"{runtime['base_url']}/chat/completions"
+    payload = {
+        "model": runtime["model"],
+        "temperature": runtime["temperature"],
+        "max_tokens": runtime["max_tokens"],
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是伤口照护团队的临床资料整理助手。"
+                    "只能根据提供的结构化数据生成辅助分析，不能替代医生诊断。"
+                    "输出必须是 JSON，不要输出 Markdown。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": _analysis_prompt(context),
+            },
+        ],
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if runtime["api_key"]:
+        headers["Authorization"] = f"Bearer {runtime['api_key']}"
+    request = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=runtime["timeout_seconds"]) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"{exc.code} {exc.reason}: {detail}") from exc
+    return str(body["choices"][0]["message"]["content"]).strip()
+
+
+def _analysis_prompt(context: dict[str, Any]) -> str:
+    compact_context = {
+        "patient_id": context.get("patient_id"),
+        "wound_id": context.get("wound_id"),
+        "timeline": context.get("timeline", []),
+        "latest": context.get("latest"),
+        "measurement_count": context.get("measurement_count", 0),
+        "image_count": context.get("image_count", 0),
+    }
+    return (
+        "请根据下面的伤口随访结构化数据，生成中文辅助分析。"
+        "重点关注：1) 当前伤口状态；2) 面积、长宽的变化趋势；"
+        "3) 可能需要临床人员复核的风险信号；4) 下一次随访应关注什么。"
+        "如果数据不足，请明确说明不足，不要编造。\n\n"
+        "请严格输出 JSON，字段为："
+        "summary, trend, risk_flags, care_suggestions, follow_up_focus。"
+        "risk_flags、care_suggestions、follow_up_focus 必须是字符串数组。\n\n"
+        f"数据：{json.dumps(compact_context, ensure_ascii=False)}"
+    )
+
+
+def _parse_model_json(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    try:
+        payload = json.loads(cleaned)
+        if isinstance(payload, dict):
+            return _normalize_analysis(payload)
+    except json.JSONDecodeError:
+        pass
+    return _normalize_analysis({"summary": cleaned})
+
+
+def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
+    timeline = [item for item in context.get("timeline", []) if item.get("measurement")]
+    latest = timeline[-1] if timeline else context.get("latest") or {}
+    first = timeline[0] if timeline else {}
+    latest_m = latest.get("measurement") or {}
+    first_m = first.get("measurement") or {}
+    summary = "当前数据已完成基础整理，可用于临床人员复核。"
+    trend = "可量化随访点不足，暂不能可靠判断变化趋势。"
+    risk_flags: list[str] = []
+    if latest_m and first_m and len(timeline) >= 2:
+        area_change = _percent_change(first_m.get("area_cm2"), latest_m.get("area_cm2"))
+        if area_change is not None:
+            trend = f"从首个可测量随访到最新随访，面积变化约 {area_change:+.1f}%。"
+            if area_change > 10:
+                risk_flags.append("面积较首个测量点增大，建议复核拍摄、标定、mask 和临床情况。")
+            elif area_change < -10:
+                risk_flags.append("面积较首个测量点下降，提示可能存在改善趋势，但仍需结合创面外观。")
+    if not latest_m:
+        risk_flags.append("最新图片尚无定量结果，建议先完成标定和测量。")
+    if not risk_flags:
+        risk_flags.append("未从现有结构化数据中发现明确恶化信号。")
+    return {
+        "status": "fallback",
+        "provider": "local",
+        "model": "",
+        "generated_at": _now(),
+        "analysis": _normalize_analysis({
+            "summary": summary,
+            "trend": trend,
+            "risk_flags": risk_flags,
+            "care_suggestions": [
+                "复核最新图片的标定点、mask 边界和测量结果。",
+                "结合渗出、感染征象、疼痛和敷料情况补充临床记录。",
+            ],
+            "follow_up_focus": [
+                "保持同一拍摄距离和标尺位置，减少时序比较误差。",
+                "优先比较同一患者、同一伤口、相邻随访的面积和长宽变化。",
+            ],
+        }),
+        "raw_text": "",
+        "warning": reason,
+        "disclaimer": _disclaimer(),
+    }
+
+
+def _normalize_analysis(payload: dict[str, Any]) -> dict[str, Any]:
+    def list_value(key: str) -> list[str]:
+        value = payload.get(key, [])
+        if isinstance(value, list):
+            return [str(item) for item in value if str(item).strip()]
+        if str(value).strip():
+            return [str(value)]
+        return []
+
+    return {
+        "summary": str(payload.get("summary") or "暂无摘要。"),
+        "trend": str(payload.get("trend") or "暂无趋势判断。"),
+        "risk_flags": list_value("risk_flags"),
+        "care_suggestions": list_value("care_suggestions"),
+        "follow_up_focus": list_value("follow_up_focus"),
+    }
+
+
+def _percent_change(first: Any, latest: Any) -> float | None:
+    try:
+        first_value = float(first)
+        latest_value = float(latest)
+    except (TypeError, ValueError):
+        return None
+    if first_value == 0:
+        return None
+    return (latest_value - first_value) / first_value * 100
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _disclaimer() -> str:
+    return "本结果为 AI 辅助整理，不构成诊断或治疗医嘱，需由临床人员结合现场情况复核。"
