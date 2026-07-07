@@ -329,11 +329,9 @@ class AnnotationServerState:
             measurement = (measurement_payload or {}).get("measurement") if measurement_payload else None
             has_web_refined_mask = bool(item.get("has_web_refined_mask"))
             has_refined_mask = bool(item.get("has_refined_mask"))
-            has_sam2_mask = bool(item.get("has_sam2_mask"))
             image_query = urlencode({"image_id": image_id})
             refined_query = urlencode({"kind": "web_refined", "image_id": image_id})
             legacy_refined_query = urlencode({"kind": "refined", "image_id": image_id})
-            sam2_query = urlencode({"kind": "sam2", "image_id": image_id})
             refined_asset = {
                 "kind": "web_refined",
                 "label": "精修 mask",
@@ -355,12 +353,6 @@ class AnnotationServerState:
                     "available": True,
                 },
                 refined_asset,
-                {
-                    "kind": "sam2",
-                    "label": "SAM2 mask",
-                    "url": f"/mask?{sam2_query}",
-                    "available": has_sam2_mask,
-                },
             ]
             timeline.append({
                 "image_id": image_id,
