@@ -614,34 +614,6 @@ export function initLegacyAnnotator() {
       meta.appendChild(titleLine);
       meta.appendChild(subtitle);
       item.appendChild(meta);
-      if (record.can_delete) {
-        const deleteBtn = document.createElement("button");
-        deleteBtn.type = "button";
-        deleteBtn.className = "record-delete";
-        deleteBtn.textContent = "删除";
-        deleteBtn.title = `删除导入图片 ${record.source_filename || record.image_id}`;
-        deleteBtn.onclick = async (event) => {
-          event.stopPropagation();
-          const filename = record.source_filename || record.image_id;
-          if (!window.confirm(`确认删除图片 ${filename}？\n这会同时移除对应 manifest 记录和相关导入结果。`)) return;
-          try {
-            const response = await fetch(`/api/records/${encodeURIComponent(record.image_id)}`, { method: "DELETE" });
-            const payload = await response.json();
-            if (!response.ok) throw new Error(payload.detail || payload.error || response.statusText);
-            const fallbackIndex = Math.max(0, Math.min(index, records.length - 2));
-            const fallbackImageId = records[fallbackIndex]?.image_id || "";
-            await refreshRecords(fallbackImageId);
-            const message = `已删除导入图片：${filename}`;
-            status(message);
-            showToast(message, "success");
-          } catch (error) {
-            const message = `删除图片失败：${error.message}`;
-            status(message);
-            showToast(message, "error");
-          }
-        };
-        item.appendChild(deleteBtn);
-      }
       item.onclick = () => loadRecord(index);
       return item;
     }
