@@ -47,6 +47,36 @@ stop_server() {
   fi
 }
 
+configure_cuda_home() {
+  if [[ -n "${CUDA_HOME:-}" ]]; then
+    echo "Using CUDA_HOME from environment: ${CUDA_HOME}"
+    return 0
+  fi
+
+  local detected_cuda_home
+  detected_cuda_home="$(
+    conda run --no-capture-output -n "$LLM_CONDA_ENV" python - <<'PY' 2>/dev/null || true
+from pathlib import Path
+import site
+import sys
+
+for root in site.getsitepackages() + [site.getusersitepackages()]:
+    candidate = Path(root) / "nvidia" / "cuda_nvcc"
+    if (candidate / "bin" / "nvcc").exists():
+        print(candidate)
+        sys.exit(0)
+PY
+  )"
+  detected_cuda_home="$(printf '%s' "$detected_cuda_home" | tail -n 1)"
+  if [[ -z "$detected_cuda_home" ]]; then
+    return 0
+  fi
+
+  export CUDA_HOME="$detected_cuda_home"
+  export PATH="${CUDA_HOME}/bin:${PATH}"
+  echo "Detected CUDA_HOME for JIT kernels: ${CUDA_HOME}"
+}
+
 preflight_cuda_runtime() {
   if [[ "$SKIP_QWEN_CUDA_CHECK" == "1" ]]; then
     echo "Skipping Qwen CUDA preflight check."
@@ -115,6 +145,7 @@ Starting Qwen OpenAI-compatible server
   max len:       ${QWEN_MAX_MODEL_LEN}
 EOF
 
+configure_cuda_home
 preflight_cuda_runtime
 
 exec conda run --no-capture-output -n "$LLM_CONDA_ENV" \
