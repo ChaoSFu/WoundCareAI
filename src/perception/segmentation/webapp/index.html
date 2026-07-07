@@ -80,7 +80,10 @@
           </ul>
         </article>
         <article class="layer-card layer-schema">
-          <div class="layer-badge">02</div>
+          <div class="layer-card-head">
+            <div class="layer-badge">02</div>
+            <span class="layer-active-chip">已接入</span>
+          </div>
           <h3>分割标注流水线</h3>
           <p class="hint">标注页支持 Box、正点和负点 Prompt，调用 SAM2 生成预标注，再由人工精修确认 mask，让创面边界更接近临床复核结果。</p>
           <ul class="bullet-list compact-list">
@@ -90,7 +93,10 @@
           </ul>
         </article>
         <article class="layer-card layer-llm">
-          <div class="layer-badge">03</div>
+          <div class="layer-card-head">
+            <div class="layer-badge">03</div>
+            <span class="layer-active-chip">已落地</span>
+          </div>
           <h3>伤口定量分析</h3>
           <p class="hint">定量页把 mask 与标尺标定结合起来，计算面积、周长、最大长度和最大宽度，并把结果存回服务端，后续可以直接进入随访对比。</p>
           <ul class="bullet-list compact-list">
@@ -100,7 +106,10 @@
           </ul>
         </article>
         <article class="layer-card layer-longitudinal">
-          <div class="layer-badge">04</div>
+          <div class="layer-card-head">
+            <div class="layer-badge">04</div>
+            <span class="layer-active-chip">AI 辅助</span>
+          </div>
           <h3>AI 伤口分析</h3>
           <p class="hint">AI 页面把患者、伤口、随访图片、人工精修 mask 和定量结果组织成上下文，调用 Qwen 生成摘要、趋势判断、风险提示和随访关注点。</p>
           <ul class="bullet-list compact-list">
@@ -110,7 +119,10 @@
           </ul>
         </article>
         <article class="layer-card layer-schema">
-          <div class="layer-badge">05</div>
+          <div class="layer-card-head">
+            <div class="layer-badge">05</div>
+            <span class="layer-active-chip">持续沉淀</span>
+          </div>
           <h3>随访时间线</h3>
           <p class="hint">同一患者、同一伤口的多次记录会按 visit_id 串联起来，后续可以围绕面积、长宽和报告摘要观察恢复趋势。</p>
           <ul class="bullet-list compact-list">
