@@ -446,8 +446,7 @@ button.active {
   border-color: var(--dark);
 }
 
-button.primary,
-a.primary-entry {
+button.primary {
   background: linear-gradient(135deg, var(--green) 0%, var(--green-dark) 100%);
   color: white;
   border-color: transparent;
@@ -2468,21 +2467,6 @@ code {
 .layer-card:hover {
   box-shadow: var(--shadow-sm);
   border-color: rgba(129, 148, 168, 0.26);
-}
-
-.layer-featured {
-  background: linear-gradient(160deg, rgba(220, 250, 238, 0.98) 0%, rgba(242, 250, 246, 0.95) 100%);
-  border-color: rgba(15, 159, 110, 0.32);
-  box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.07) inset;
-}
-
-.layer-featured .layer-badge {
-  background: linear-gradient(180deg, rgba(15, 159, 110, 0.22), rgba(15, 159, 110, 0.12));
-  color: var(--green-dark);
-}
-
-.layer-featured:hover {
-  border-color: rgba(15, 159, 110, 0.44);
 }
 
 .layer-card-head {
