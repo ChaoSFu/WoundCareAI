@@ -18,6 +18,10 @@ QWEN_MODEL="${QWEN_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
 QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-wound}"
 QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
 QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-8192}"
+# Qwen3.6 A3B is a hybrid/Mamba-style model in vLLM. The vLLM default
+# max_num_seqs=256 can exceed available Mamba cache blocks on one A100 80GB
+# after loading the 35B checkpoint, so keep a conservative clinical default.
+QWEN_MAX_NUM_SEQS="${QWEN_MAX_NUM_SEQS:-64}"
 QWEN_EXTRA_ARGS="${QWEN_EXTRA_ARGS:-}"
 SKIP_QWEN_CUDA_CHECK="${SKIP_QWEN_CUDA_CHECK:-0}"
 SKIP_QWEN_JIT_CHECK="${SKIP_QWEN_JIT_CHECK:-0}"
@@ -61,6 +65,7 @@ Starting Qwen OpenAI-compatible server
   model:         ${QWEN_MODEL}
   served name:   ${QWEN_SERVED_MODEL_NAME}
   max len:       ${QWEN_MAX_MODEL_LEN}
+  max seqs:      ${QWEN_MAX_NUM_SEQS}
 EOF
 }
 
@@ -405,4 +410,5 @@ exec conda run --no-capture-output -n "$LLM_CONDA_ENV" \
     --served-model-name "$QWEN_SERVED_MODEL_NAME" \
     --gpu-memory-utilization "$QWEN_GPU_MEMORY_UTILIZATION" \
     --max-model-len "$QWEN_MAX_MODEL_LEN" \
+    --max-num-seqs "$QWEN_MAX_NUM_SEQS" \
     $QWEN_EXTRA_ARGS
