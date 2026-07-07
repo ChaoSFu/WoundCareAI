@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -59,13 +60,16 @@ def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> s
         "model": runtime["model"],
         "temperature": runtime["temperature"],
         "max_tokens": runtime["max_tokens"],
+        "response_format": {"type": "json_object"},
         "messages": [
             {
                 "role": "system",
                 "content": (
                     "你是伤口照护团队的临床资料整理助手。"
                     "只能根据提供的结构化数据生成辅助分析，不能替代医生诊断。"
-                    "输出必须是 JSON，不要输出 Markdown。"
+                    "输出必须是一个合法 JSON 对象，不要输出 Markdown、解释、推理过程、"
+                    "thinking process、分析步骤或 JSON 之外的任何文字。"
+                    "回答的第一个字符必须是 {，最后一个字符必须是 }。"
                 ),
             },
             {
@@ -102,26 +106,80 @@ def _analysis_prompt(context: dict[str, Any]) -> str:
         "重点关注：1) 当前伤口状态；2) 面积、长宽的变化趋势；"
         "3) 可能需要临床人员复核的风险信号；4) 下一次随访应关注什么。"
         "如果数据不足，请明确说明不足，不要编造。\n\n"
-        "请严格输出 JSON，字段为："
+        "输出要求非常重要：直接输出 JSON 对象，不要输出任何思考过程、解释文字、"
+        "Markdown 代码块或前后缀。字段为："
         "summary, trend, risk_flags, care_suggestions, follow_up_focus。"
         "risk_flags、care_suggestions、follow_up_focus 必须是字符串数组。\n\n"
+        "JSON 示例结构："
+        "{\"summary\":\"...\",\"trend\":\"...\",\"risk_flags\":[\"...\"],"
+        "\"care_suggestions\":[\"...\"],\"follow_up_focus\":[\"...\"]}\n\n"
         f"数据：{json.dumps(compact_context, ensure_ascii=False)}"
     )
 
 
 def _parse_model_json(text: str) -> dict[str, Any]:
     cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.strip("`")
-        if cleaned.lower().startswith("json"):
-            cleaned = cleaned[4:].strip()
-    try:
-        payload = json.loads(cleaned)
+    for candidate in _json_candidates(cleaned):
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
         if isinstance(payload, dict):
             return _normalize_analysis(payload)
-    except json.JSONDecodeError:
-        pass
-    return _normalize_analysis({"summary": cleaned})
+    return _normalize_analysis({
+        "summary": _sanitize_unstructured_model_text(cleaned),
+        "trend": "模型返回内容未能解析为结构化 JSON，请重试生成或复核模型配置。",
+        "risk_flags": ["模型输出格式异常，当前结果不应用于临床判断。"],
+        "care_suggestions": ["建议重新生成 AI 分析，并核对模型服务是否启用了 JSON 输出约束。"],
+        "follow_up_focus": ["优先确保后续输出为结构化 JSON，再进行随访趋势解读。"],
+    })
+
+
+def _json_candidates(text: str) -> list[str]:
+    """Return likely JSON objects from a model response, longest first."""
+
+    candidates: list[str] = []
+    stripped = text.strip()
+    if stripped:
+        candidates.append(_strip_markdown_fence(stripped))
+
+    for match in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL):
+        candidates.append(match.group(1).strip())
+
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            _, end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        candidates.append(text[index:index + end])
+
+    unique: dict[str, None] = {}
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if candidate:
+            unique[candidate] = None
+    return sorted(unique, key=len, reverse=True)
+
+
+def _strip_markdown_fence(text: str) -> str:
+    if not text.startswith("```"):
+        return text
+    cleaned = text.strip("`").strip()
+    if cleaned.lower().startswith("json"):
+        cleaned = cleaned[4:].strip()
+    return cleaned
+
+
+def _sanitize_unstructured_model_text(text: str) -> str:
+    cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
+    if re.search(r"thinking process|analyze user input|mental refinement", cleaned, flags=re.IGNORECASE):
+        return "模型返回了推理过程而非结构化 JSON，已阻止展示原始推理文本。请重新生成分析。"
+    if len(cleaned) > 500:
+        return f"{cleaned[:500].rstrip()}..."
+    return cleaned or "模型未返回可展示摘要。"
 
 
 def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
