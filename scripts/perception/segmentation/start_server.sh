@@ -26,6 +26,8 @@ IMPORT_OUTPUT_DIR="${IMPORT_OUTPUT_DIR:-data/processed/segmentation/imported_ima
 QUANT_DIR="${QUANT_DIR:-data/processed/quantification}"
 STORAGE_CONFIG="${STORAGE_CONFIG:-configs/storage.yaml}"
 MODEL_CONFIG="${MODEL_CONFIG:-configs/model.yaml}"
+LLM_BASE_URL="${LLM_BASE_URL:-http://127.0.0.1:8001/v1}"
+LLM_MODEL="${LLM_MODEL:-qwen-vl-wound}"
 
 SAM2_CHECKPOINT="${SAM2_CHECKPOINT:-/data/models_home/sam2/checkpoints/sam2.1_hiera_large.pt}"
 SAM2_MODEL_CONFIG="${SAM2_MODEL_CONFIG:-/data/code/external/sam2/sam2/configs/sam2.1/sam2.1_hiera_l.yaml}"
@@ -118,6 +120,8 @@ export SAM2_MODEL_CONFIG
 export SAM2_DEVICE
 export WOUNDCARE_STORAGE_CONFIG="${WOUNDCARE_STORAGE_CONFIG:-$STORAGE_CONFIG}"
 export WOUNDCARE_MODEL_CONFIG="${WOUNDCARE_MODEL_CONFIG:-$MODEL_CONFIG}"
+export WOUNDCARE_LLM_BASE_URL="${WOUNDCARE_LLM_BASE_URL:-$LLM_BASE_URL}"
+export WOUNDCARE_LLM_MODEL="${WOUNDCARE_LLM_MODEL:-$LLM_MODEL}"
 
 cat <<EOF
 Starting WoundCareAI annotation server
@@ -132,6 +136,8 @@ Starting WoundCareAI annotation server
   prompts:           ${PROMPTS_JSON}
   storage config:    ${WOUNDCARE_STORAGE_CONFIG}
   model config:      ${WOUNDCARE_MODEL_CONFIG}
+  llm base url:      ${WOUNDCARE_LLM_BASE_URL}
+  llm model:         ${WOUNDCARE_LLM_MODEL}
 EOF
 
 exec "${SCRIPT_DIR}/launch_prompt_annotator.sh" \
