@@ -11,7 +11,7 @@
     <div class="header-copy">
       <div class="eyebrow">WoundCareAI Workspace</div>
       <h1>伤口智能分析工作台</h1>
-      <p class="home-lead">围绕伤口照护场景，把图像采集、临床判断、结构化记录、报告输出和多次随访串成一条连续业务链路，帮助团队把评估做得更一致，把沟通做得更顺畅。</p>
+      <p class="home-lead">围绕伤口照护场景，把数据入库、分割标注、标尺定量、AI 辅助报告和多次随访串成一条连续业务链路，帮助团队把创面变化记录清楚、比较一致、交接顺畅。</p>
     </div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill active" href="/">项目总览</a>
@@ -26,13 +26,14 @@
     <section class="card overview-hero">
       <div class="overview-hero-copy">
         <div class="step-kicker">Clinical Product Story</div>
-        <h2>从一次拍照，走到一次完整照护决策</h2>
-        <p class="hint">这个工作台关注的是一条完整业务链路：让图像先成为可讨论的临床输入，再被整理成统一记录，继续生成报告与建议，最终沉淀为可持续比较的随访结果。</p>
+        <h2>把一次拍照，变成可追踪的伤口记录</h2>
+        <p class="hint">当前系统已经覆盖从图片上传到 AI 报告草稿的核心流程：先用统一命名把患者、伤口、随访和图片关联起来，再完成创面标注、标尺定量和结构化沉淀，最后按时间线生成可复核的辅助分析。</p>
         <div class="overview-chip-row">
-          <span class="overview-chip">图像感知</span>
-          <span class="overview-chip">结构化表示</span>
-          <span class="overview-chip">LLM 报告/建议</span>
-          <span class="overview-chip">纵向随访分析</span>
+          <span class="overview-chip">数据入库</span>
+          <span class="overview-chip">Prompt + SAM2 标注</span>
+          <span class="overview-chip">标尺定量</span>
+          <span class="overview-chip">Qwen 报告草稿</span>
+          <span class="overview-chip">随访时间线</span>
         </div>
         <div class="overview-actions">
           <a class="action-link" href="/data">进入数据管理</a>
@@ -44,11 +45,11 @@
       <div class="overview-hero-media">
         <figure class="overview-photo overview-photo-main">
           <img src="/static/assets/hero-clinical-team.jpg" alt="单人医护人员在医院走廊使用平板" />
-          <figcaption>临床现场的第一步，是让单次观察被清晰接住，并进入后续判断与记录流程。</figcaption>
+          <figcaption>临床现场的第一步，是让每张图片带着患者、伤口和随访信息进入统一流程。</figcaption>
         </figure>
         <div class="overview-story-note">
-          <div class="overview-story-label">这条链路最终沉淀什么</div>
-          <p>不是单张图片，也不是单次判断，而是一份可继续使用、可继续沟通、可继续追踪的临床工作记录。</p>
+          <div class="overview-story-label">当前系统沉淀什么</div>
+          <p>不是单张图片，也不是单次判断，而是同一患者、同一伤口在不同随访时间点上的图片、mask、定量结果和 AI 辅助摘要。</p>
         </div>
       </div>
     </section>
@@ -56,13 +57,13 @@
     <section class="card overview-section">
       <div class="section-head overview-section-head">
         <div>
-          <div class="step-kicker">Platform Layers</div>
-          <h2>从感知到随访的四层平台</h2>
+          <div class="step-kicker">Current Capabilities</div>
+          <h2>当前已落地的五个工作区</h2>
         </div>
       </div>
       <div class="platform-focus">
-        <span>当前落地重点</span>
-        <p>四层不是孤立模块，而是同一条业务链上的前后节点：越靠前越接近现场观察，越靠后越接近跨人群、跨时间和跨场景的管理决策。</p>
+        <span>业务主线</span>
+        <p>五个工作区不是孤立页面，而是同一条临床数据链路上的前后节点：先把数据管起来，再把创面边界和标尺变成数字，最后把随访上下文交给模型生成可复核的辅助摘要。</p>
       </div>
       <div class="layer-grid">
         <article class="layer-card layer-perception layer-featured">
@@ -70,48 +71,58 @@
             <div class="layer-badge">01</div>
             <span class="layer-active-chip">当前落地</span>
           </div>
-          <h3>图像感知</h3>
-          <p class="hint">这是业务流程的入口。它的职责是把拍摄得到的图像转化为更稳定、更可复核的临床观察基础，让后续讨论建立在相对一致的视觉事实之上。</p>
+          <h3>数据管理</h3>
+          <p class="hint">统一上传入口会校验图片命名，并从文件名解析 patient、wound、visit 和 image 信息，自动建立患者、伤口、随访和图片之间的时序关系。</p>
           <ul class="bullet-list compact-list">
-            <li>帮助团队先确认“看到的到底是什么”</li>
-            <li>降低不同拍摄条件带来的理解偏差</li>
-            <li>为后续记录、报告和随访提供统一起点</li>
+            <li>按患者、伤口、随访和图片维度管理数据</li>
+            <li>支持原图预览、状态筛选和表头排序</li>
+            <li>图片路径以相对 storage_uri 沉淀，便于迁移部署</li>
           </ul>
         </article>
         <article class="layer-card layer-schema">
           <div class="layer-badge">02</div>
-          <h3>结构化表示</h3>
-          <p class="hint">当观察结果被整理成统一字段后，跨人员、跨时间、跨系统的沟通成本会明显下降。它让“怎么描述这次评估”不再依赖个人习惯。</p>
+          <h3>分割标注流水线</h3>
+          <p class="hint">标注页支持 Box、正点和负点 Prompt，调用 SAM2 生成预标注，再由人工精修确认 mask，让创面边界更接近临床复核结果。</p>
           <ul class="bullet-list compact-list">
-            <li>把关键观察项统一成标准语言</li>
-            <li>让人工判断与系统输出可以放在一起对照</li>
-            <li>为报告、质控和审计保留可追溯依据</li>
+            <li>Prompt、预标注和精修结果可保存</li>
+            <li>支持导入图片、删除图片和查看原图</li>
+            <li>SAM2 作为辅助工具，最终结果由人工确认</li>
           </ul>
         </article>
         <article class="layer-card layer-llm">
           <div class="layer-badge">03</div>
-          <h3>LLM 报告/建议</h3>
-          <p class="hint">这一层更关注“怎么把信息讲给人听”。它把结构化结果组织成临床团队容易消费的摘要、报告和建议草稿，减少重复整理与转述。</p>
+          <h3>伤口定量分析</h3>
+          <p class="hint">定量页把 mask 与标尺标定结合起来，计算面积、周长、最大长度和最大宽度，并把结果存回服务端，后续可以直接进入随访对比。</p>
           <ul class="bullet-list compact-list">
-            <li>加快报告成稿和交接沟通</li>
-            <li>把关键信息浓缩成更易读的结论</li>
-            <li>支持照护建议、风险提示和复盘说明</li>
+            <li>支持手动标尺标定和服务端保存</li>
+            <li>输出面积、周长、最大长宽等结构化指标</li>
+            <li>支持结果 JSON 下载与数据库同步</li>
           </ul>
         </article>
         <article class="layer-card layer-longitudinal">
           <div class="layer-badge">04</div>
-          <h3>纵向随访分析</h3>
-          <p class="hint">真正的业务价值不只在单次评估，而在于连续观察。它把多次记录串成时间轴，帮助团队识别改善、停滞和风险变化。</p>
+          <h3>AI 伤口分析</h3>
+          <p class="hint">AI 页面把患者、伤口、随访图片、人工精修 mask 和定量结果组织成上下文，调用 Qwen 生成摘要、趋势判断、风险提示和随访关注点。</p>
           <ul class="bullet-list compact-list">
-            <li>支持同一伤口跨时间点对比</li>
-            <li>帮助判断变化趋势而不是只看单帧结果</li>
-            <li>让随访计划和干预调整更有依据</li>
+            <li>展示实际 Prompt、输出字段和当前上下文</li>
+            <li>原图与精修 mask 可预览放大</li>
+            <li>AI 输出仅作为辅助整理，不替代临床判断</li>
+          </ul>
+        </article>
+        <article class="layer-card layer-schema">
+          <div class="layer-badge">05</div>
+          <h3>随访时间线</h3>
+          <p class="hint">同一患者、同一伤口的多次记录会按 visit_id 串联起来，后续可以围绕面积、长宽和报告摘要观察恢复趋势。</p>
+          <ul class="bullet-list compact-list">
+            <li>按随访日期和次序组织伤口记录</li>
+            <li>让单次测量自然沉淀为长期数据</li>
+            <li>为恢复程度和风险变化分析打基础</li>
           </ul>
         </article>
       </div>
       <div class="review-band">
-        <div class="review-band-kicker">Human-in-the-loop Review</div>
-        <p>人工复核不是附加步骤，而是贯穿全流程的安全带。无论是图像判断、结构化记录、报告输出还是随访解释，最终都需要回到临床团队的确认与共识。</p>
+        <div class="review-band-kicker">Longitudinal Record</div>
+        <p>所有页面最终都服务于同一个目标：按 patient_id、wound_id 和 visit_id 建立可持续增长的伤口时间线，让后续模型分析、人工复核和照护决策都有明确的数据依据。</p>
       </div>
     </section>
 
@@ -120,33 +131,33 @@
         <div class="section-head overview-section-head">
           <div>
             <div class="step-kicker">Clinical Journey</div>
-            <h2>业务闭环如何发生</h2>
+            <h2>一次数据如何完成闭环</h2>
           </div>
-          <p class="section-side-note">平台不是把一次分析做得更炫，而是把一次记录变成可以被持续使用、持续比较、持续追踪的工作流资产。</p>
+          <p class="section-side-note">平台不追求把单次分析做得更复杂，而是让每一次图片、标注、测量和报告都能进入同一条可追踪链路。</p>
         </div>
         <div class="journey-intro">
-          <p class="hint">当图像观察、结构化记录、报告输出和时间序列比较被统一到一个界面中，团队的注意力就能从“信息散落在哪里”回到“这次该如何判断、如何行动、如何追踪结果”。</p>
+          <p class="hint">当前流程的核心是把“看一张图”变成“维护一条记录”：数据先入库，标注和测量补齐结构化证据，AI 再基于可追溯上下文生成报告草稿，最后回到人工复核。</p>
         </div>
         <div class="journey-grid">
           <article class="journey-step">
             <div class="journey-index">A</div>
-            <h3>图像进入工作台</h3>
-            <p class="hint">现场拍摄、基础信息补充和时间点归档，是后续所有判断的入口。先确保图像和上下文被正确接住，后面的分析才有意义。</p>
+            <h3>按命名规范上传图片</h3>
+            <p class="hint">图片命名使用 P0001_W01_V2026040201_I01.jpg 这一类格式，系统据此建立患者、伤口、随访日期和图片编号的关系。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">B</div>
-            <h3>形成统一观察口径</h3>
-            <p class="hint">图像感知把复杂现场压缩成更一致的观察结果，帮助不同角色在同一张图上建立相近理解，而不是各自凭经验解读。</p>
+            <h3>完成创面 mask 精修</h3>
+            <p class="hint">通过 Prompt 和 SAM2 得到初始 mask，再由人工修正边界。系统保留标注状态，让后续测量知道使用的是哪一版结果。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">C</div>
-            <h3>沉淀为结构化记录</h3>
-            <p class="hint">当观察结果被写入统一字段后，病历补充、团队交接、报告生成和后续复盘都能围绕同一份结构化事实展开。</p>
+            <h3>把 mask 变成可比较数字</h3>
+            <p class="hint">定量分析通过标尺标定计算面积、周长和最大长宽，把主观观察转成可随访比较的结构化指标。</p>
           </article>
           <article class="journey-step">
             <div class="journey-index">D</div>
-            <h3>输出建议并追踪变化</h3>
-            <p class="hint">LLM 报告和随访分析把一次记录延伸成持续管理：前者帮助更快表达结论，后者帮助在多次观察中读懂趋势。</p>
+            <h3>生成 AI 辅助报告草稿</h3>
+            <p class="hint">Qwen 基于时间线、图片信息和定量指标生成结构化摘要。医生可以据此复核趋势、风险提示和下次随访重点。</p>
           </article>
         </div>
       </section>
