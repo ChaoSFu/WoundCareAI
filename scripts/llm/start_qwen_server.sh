@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ACTION="${1:-start}"
-if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" ]]; then
+if [[ "$ACTION" == "preflight" ]]; then
+  ACTION="check"
+fi
+if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" || "$ACTION" == "check" ]]; then
   shift || true
 else
   ACTION="start"
@@ -17,6 +20,8 @@ QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
 QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-8192}"
 QWEN_EXTRA_ARGS="${QWEN_EXTRA_ARGS:-}"
 SKIP_QWEN_CUDA_CHECK="${SKIP_QWEN_CUDA_CHECK:-0}"
+SKIP_QWEN_JIT_CHECK="${SKIP_QWEN_JIT_CHECK:-0}"
+LLM_CONDA_PREFIX=""
 
 port_pids() {
   if command -v lsof >/dev/null 2>&1; then
@@ -47,8 +52,37 @@ stop_server() {
   fi
 }
 
+print_start_config() {
+  cat <<EOF
+Starting Qwen OpenAI-compatible server
+  host:          ${LLM_HOST}
+  port:          ${LLM_PORT}
+  conda env:     ${LLM_CONDA_ENV}
+  model:         ${QWEN_MODEL}
+  served name:   ${QWEN_SERVED_MODEL_NAME}
+  max len:       ${QWEN_MAX_MODEL_LEN}
+EOF
+}
+
+configure_conda_path() {
+  LLM_CONDA_PREFIX="$(
+    conda run --no-capture-output -n "$LLM_CONDA_ENV" python - <<'PY' 2>/dev/null
+import sys
+print(sys.prefix)
+PY
+  )"
+  LLM_CONDA_PREFIX="$(printf '%s' "$LLM_CONDA_PREFIX" | tail -n 1)"
+  if [[ -z "$LLM_CONDA_PREFIX" ]]; then
+    echo "Unable to resolve conda env prefix for ${LLM_CONDA_ENV}."
+    return 10
+  fi
+  export PATH="${LLM_CONDA_PREFIX}/bin:${PATH}"
+  echo "Resolved conda env prefix: ${LLM_CONDA_PREFIX}"
+}
+
 configure_cuda_home() {
   if [[ -n "${CUDA_HOME:-}" ]]; then
+    export PATH="${CUDA_HOME}/bin:${PATH}"
     echo "Using CUDA_HOME from environment: ${CUDA_HOME}"
     return 0
   fi
@@ -92,6 +126,64 @@ PY
   echo "Detected CUDA_HOME for JIT kernels: ${CUDA_HOME}"
 }
 
+configure_cuda_libraries() {
+  local cuda_library_dirs
+  cuda_library_dirs="$(
+    conda run --no-capture-output -n "$LLM_CONDA_ENV" python - <<'PY' 2>/dev/null || true
+from pathlib import Path
+import os
+import site
+
+search_roots = [Path(root) for root in site.getsitepackages()]
+user_site = site.getusersitepackages()
+if user_site:
+    search_roots.append(Path(user_site))
+conda_prefix = os.environ.get("CONDA_PREFIX")
+if conda_prefix:
+    search_roots.append(Path(conda_prefix))
+
+seen = set()
+cuda_home = os.environ.get("CUDA_HOME")
+if cuda_home:
+    for relative in ("lib64", "lib", "lib64/stubs"):
+        directory = Path(cuda_home) / relative
+        if directory.exists():
+            seen.add(str(directory))
+            print(directory)
+
+for root in search_roots:
+    if not root.exists():
+        continue
+    for pattern in ("libcudart.so*", "libcuda.so*"):
+        for library in root.rglob(pattern):
+            directory = str(library.parent)
+            if directory not in seen:
+                seen.add(directory)
+                print(directory)
+PY
+  )"
+  if [[ -z "$cuda_library_dirs" ]]; then
+    return 0
+  fi
+
+  local joined_dirs=""
+  while IFS= read -r library_dir; do
+    [[ -z "$library_dir" ]] && continue
+    if [[ -z "$joined_dirs" ]]; then
+      joined_dirs="$library_dir"
+    else
+      joined_dirs="${joined_dirs}:${library_dir}"
+    fi
+  done <<< "$cuda_library_dirs"
+  if [[ -z "$joined_dirs" ]]; then
+    return 0
+  fi
+
+  export LIBRARY_PATH="${joined_dirs}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+  export LD_LIBRARY_PATH="${joined_dirs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  echo "Detected CUDA runtime libraries for JIT kernels: ${joined_dirs}"
+}
+
 preflight_cuda_runtime() {
   if [[ "$SKIP_QWEN_CUDA_CHECK" == "1" ]]; then
     echo "Skipping Qwen CUDA preflight check."
@@ -133,6 +225,84 @@ except Exception:
 PY
 }
 
+preflight_qwen_jit_runtime() {
+  if [[ "$SKIP_QWEN_JIT_CHECK" == "1" ]]; then
+    echo "Skipping Qwen JIT preflight check."
+    return 0
+  fi
+
+  echo "Checking Qwen JIT compiler/linker path"
+  if ! command -v nvcc >/dev/null 2>&1; then
+    echo "nvcc was not found on PATH."
+    echo "  hint: install nvidia-cuda-nvcc in ${LLM_CONDA_ENV}, or set CUDA_HOME manually."
+    return 13
+  fi
+  if ! command -v ninja >/dev/null 2>&1; then
+    echo "ninja was not found on PATH."
+    echo "  hint: install ninja in ${LLM_CONDA_ENV}."
+    return 13
+  fi
+  nvcc --version | sed 's/^/  /'
+
+  local tmpdir
+  local linker_dirs=()
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' RETURN
+  cat > "${tmpdir}/qwen_jit_check.cu" <<'CU'
+#include <cuda_runtime.h>
+
+extern "C" __global__ void qwen_jit_check_kernel(float *x) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx == 0) {
+    x[idx] = 1.0f;
+  }
+}
+CU
+
+  IFS=':' read -r -a linker_dirs <<< "${LIBRARY_PATH:-}"
+  local linker_flags=()
+  for library_dir in "${linker_dirs[@]}"; do
+    [[ -n "$library_dir" ]] && linker_flags+=("-L${library_dir}")
+  done
+
+  nvcc \
+    --generate-dependencies-with-compile \
+    -gencode=arch=compute_80,code=sm_80 \
+    -std=c++17 \
+    --compiler-options=-fPIC \
+    -c "${tmpdir}/qwen_jit_check.cu" \
+    -o "${tmpdir}/qwen_jit_check.cuda.o" >/dev/null
+  c++ "${tmpdir}/qwen_jit_check.cuda.o" "${linker_flags[@]}" -shared -lcudart -lcuda -o "${tmpdir}/qwen_jit_check.so"
+  rm -rf "$tmpdir"
+  trap - RETURN
+  echo "  CUDA JIT compile/link: ok"
+
+  echo "Checking FlashInfer sampling JIT cache"
+  conda run --no-capture-output -n "$LLM_CONDA_ENV" python - <<'PY'
+import sys
+import traceback
+
+try:
+    import flashinfer.sampling as sampling
+    sampling.get_sampling_module()
+except Exception as exc:
+    print("FlashInfer sampling JIT check failed before model loading.")
+    print(f"  reason: {exc}")
+    traceback.print_exc(limit=8)
+    sys.exit(14)
+
+print("  FlashInfer sampling JIT: ok")
+PY
+}
+
+run_preflight_checks() {
+  configure_conda_path
+  configure_cuda_home
+  configure_cuda_libraries
+  preflight_cuda_runtime
+  preflight_qwen_jit_runtime
+}
+
 if [[ "$ACTION" == "status" ]]; then
   pids="$(port_pids | tr '\n' ' ' | xargs || true)"
   if [[ -z "$pids" ]]; then
@@ -150,18 +320,13 @@ if [[ "$ACTION" == "stop" || "$ACTION" == "restart" ]]; then
   fi
 fi
 
-cat <<EOF
-Starting Qwen OpenAI-compatible server
-  host:          ${LLM_HOST}
-  port:          ${LLM_PORT}
-  conda env:     ${LLM_CONDA_ENV}
-  model:         ${QWEN_MODEL}
-  served name:   ${QWEN_SERVED_MODEL_NAME}
-  max len:       ${QWEN_MAX_MODEL_LEN}
-EOF
+print_start_config
+run_preflight_checks
 
-configure_cuda_home
-preflight_cuda_runtime
+if [[ "$ACTION" == "check" ]]; then
+  echo "Qwen server preflight checks passed. Model loading was not started."
+  exit 0
+fi
 
 exec conda run --no-capture-output -n "$LLM_CONDA_ENV" \
   python -m vllm.entrypoints.openai.api_server \
