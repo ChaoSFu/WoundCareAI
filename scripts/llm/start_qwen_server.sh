@@ -133,6 +133,7 @@ configure_cuda_libraries() {
 from pathlib import Path
 import os
 import site
+import sys
 
 search_roots = [Path(root) for root in site.getsitepackages()]
 user_site = site.getusersitepackages()
@@ -141,25 +142,93 @@ if user_site:
 conda_prefix = os.environ.get("CONDA_PREFIX")
 if conda_prefix:
     search_roots.append(Path(conda_prefix))
+for system_dir in (
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/usr/local/cuda/lib64",
+    "/usr/local/cuda/lib64/stubs",
+):
+    search_roots.append(Path(system_dir))
 
 seen = set()
+candidate_dirs = []
+
+def remember(directory: Path) -> None:
+    directory = directory.resolve()
+    if not directory.exists():
+        return
+    directory_text = str(directory)
+    if directory_text in seen:
+        return
+    seen.add(directory_text)
+    candidate_dirs.append(directory_text)
+
 cuda_home = os.environ.get("CUDA_HOME")
 if cuda_home:
     for relative in ("lib64", "lib", "lib64/stubs"):
         directory = Path(cuda_home) / relative
-        if directory.exists():
-            seen.add(str(directory))
-            print(directory)
+        remember(directory)
 
 for root in search_roots:
     if not root.exists():
         continue
     for pattern in ("libcudart.so*", "libcuda.so*"):
         for library in root.rglob(pattern):
-            directory = str(library.parent)
-            if directory not in seen:
-                seen.add(directory)
-                print(directory)
+            if library.is_file() or library.is_symlink():
+                remember(library.parent)
+
+compat_dir_text = os.environ.get("QWEN_CUDA_COMPAT_LIB_DIR", "")
+if compat_dir_text:
+    compat_dir = Path(compat_dir_text)
+else:
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    compat_dir = cache_root / "woundcareai" / "qwen-cuda-jit-libs"
+compat_dir.mkdir(parents=True, exist_ok=True)
+
+def existing_exact(name: str) -> bool:
+    return any((Path(directory) / name).exists() for directory in candidate_dirs)
+
+def find_versioned(name: str) -> Path | None:
+    matches = []
+    for directory in candidate_dirs:
+        matches.extend(Path(directory).glob(f"{name}.*"))
+    matches = [
+        path.resolve()
+        for path in matches
+        if (path.is_file() or path.is_symlink()) and not str(path).endswith(".a")
+    ]
+    if not matches:
+        return None
+    # Prefer real driver/runtime libraries over CUDA stubs when both are present.
+    non_stub_matches = [path for path in matches if "stubs" not in path.parts]
+    return sorted(non_stub_matches or matches, key=lambda path: str(path))[-1]
+
+compat_needed = False
+for library_name in ("libcudart.so", "libcuda.so"):
+    if existing_exact(library_name):
+        continue
+    target = find_versioned(library_name)
+    if not target:
+        continue
+    link = compat_dir / library_name
+    try:
+        if link.exists() or link.is_symlink():
+            if link.resolve() != target:
+                link.unlink()
+        if not link.exists():
+            link.symlink_to(target)
+        compat_needed = True
+    except OSError as exc:
+        print(f"Unable to create CUDA compatibility link {link} -> {target}: {exc}", file=sys.stderr)
+
+printed = set()
+if compat_needed:
+    print(compat_dir)
+    printed.add(str(compat_dir))
+for directory in candidate_dirs:
+    if directory not in printed:
+        print(directory)
 PY
   )"
   if [[ -z "$cuda_library_dirs" ]]; then
