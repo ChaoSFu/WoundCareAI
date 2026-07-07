@@ -8,6 +8,12 @@ function initAnalysisPage() {
   const timelineEl = document.getElementById('analysisTimeline');
   const resultEl = document.getElementById('analysisResult');
   const modelBadge = document.getElementById('analysisModelBadge');
+  const promptBadge = document.getElementById('analysisPromptBadge');
+  const promptPreviewEl = document.getElementById('analysisPromptPreview');
+  const mediaModal = document.getElementById('analysisMediaModal');
+  const mediaImage = document.getElementById('analysisMediaImage');
+  const mediaCaption = document.getElementById('analysisMediaCaption');
+  const mediaClose = document.getElementById('analysisMediaClose');
 
   let options = { patients: [], wounds_by_patient: {} };
   let currentContext = null;
@@ -59,7 +65,38 @@ function initAnalysisPage() {
   function measurementText(item) {
     const m = item.measurement;
     if (!m) return '未完成定量';
-    return `面积 ${m.area_cm2 ?? '-'} cm² · 长 ${m.max_length_cm ?? '-'} cm · 宽 ${m.max_width_cm ?? '-'} cm`;
+    return `面积 ${m.area_cm2 ?? '-'} cm² · 长 ${m.max_length_cm ?? '-'} cm · 宽 ${m.max_width_cm ?? '-'} cm · 周长 ${m.perimeter_cm ?? '-'} cm`;
+  }
+
+  function renderMediaItems(item) {
+    const media = Array.isArray(item.media) ? item.media : [];
+    if (!media.length) return '<div class="analysis-media-empty">暂无图片信息</div>';
+    return media.map((asset) => {
+      const available = Boolean(asset.available);
+      const label = escapeHtml(asset.label || asset.kind || '图片');
+      if (!available) {
+        return `
+          <div class="analysis-media-tile unavailable" title="${label} 暂不可用">
+            <div class="analysis-media-placeholder">未生成</div>
+            <span>${label}</span>
+          </div>
+        `;
+      }
+      const url = `${asset.url}${asset.url?.includes('?') ? '&' : '?'}t=${Date.now()}`;
+      return `
+        <button
+          type="button"
+          class="analysis-media-tile"
+          data-media-url="${escapeHtml(url)}"
+          data-media-label="${label}"
+          data-image-id="${escapeHtml(item.image_id)}"
+          title="放大查看 ${label}"
+        >
+          <img src="${escapeHtml(url)}" alt="${label}" loading="lazy" />
+          <span>${label}</span>
+        </button>
+      `;
+    }).join('');
   }
 
   function renderTimeline(context) {
@@ -72,16 +109,45 @@ function initAnalysisPage() {
     }
     timelineEl.innerHTML = timeline.map((item) => `
       <article class="analysis-visit-card">
-        <div class="analysis-visit-date">${escapeHtml(item.visit_date || item.visit_id || '未记录日期')}</div>
-        <div class="analysis-visit-title">${escapeHtml(item.image_id)}</div>
-        <div class="analysis-visit-meta">
-          <span>${item.has_refined_mask ? '已精修' : item.has_sam2_mask ? 'SAM2 mask' : '未标注'}</span>
-          <span>${item.has_calibration ? '已标定' : '未标定'}</span>
-          <span>${item.has_measurement ? '已测量' : '未测量'}</span>
+        <div class="analysis-visit-info">
+          <div class="analysis-visit-date">${escapeHtml(item.visit_date || item.visit_id || '未记录日期')}</div>
+          <div class="analysis-visit-title">${escapeHtml(item.image_id)}</div>
+          <div class="analysis-visit-meta">
+            <span>${item.has_refined_mask ? '已精修' : item.has_sam2_mask ? 'SAM2 mask' : '未标注'}</span>
+            <span>${item.has_calibration ? '已标定' : '未标定'}</span>
+            <span>${item.has_measurement ? '已测量' : '未测量'}</span>
+          </div>
+          <p>${escapeHtml(measurementText(item))}</p>
         </div>
-        <p>${escapeHtml(measurementText(item))}</p>
+        <div class="analysis-media-strip" aria-label="${escapeHtml(item.image_id)} 图片预览">
+          ${renderMediaItems(item)}
+        </div>
       </article>
     `).join('');
+  }
+
+  function renderPromptPreview(payload) {
+    const systemPrompt = payload.messages?.find((item) => item.role === 'system')?.content || '';
+    const userPrompt = payload.messages?.find((item) => item.role === 'user')?.content || '';
+    const schema = JSON.stringify(payload.output_schema || {}, null, 2);
+    const contextPreview = JSON.stringify(payload.context_preview || {}, null, 2);
+    promptBadge.textContent = payload.model ? `${payload.provider || 'LLM'} · ${payload.model}` : '未配置模型';
+    promptPreviewEl.innerHTML = `
+      <div class="analysis-prompt-grid">
+        <div><strong>Base URL</strong><span>${escapeHtml(payload.base_url || '未配置')}</span></div>
+        <div><strong>Temperature</strong><span>${escapeHtml(payload.temperature ?? '-')}</span></div>
+        <div><strong>Max tokens</strong><span>${escapeHtml(payload.max_tokens ?? '-')}</span></div>
+        <div><strong>Response format</strong><span>${escapeHtml(payload.response_format?.type || '-')}</span></div>
+      </div>
+      <h3>System Prompt</h3>
+      <pre>${escapeHtml(systemPrompt)}</pre>
+      <h3>User Prompt</h3>
+      <pre>${escapeHtml(userPrompt)}</pre>
+      <h3>输出字段</h3>
+      <pre>${escapeHtml(schema)}</pre>
+      <h3>当前上下文预览</h3>
+      <pre>${escapeHtml(contextPreview)}</pre>
+    `;
   }
 
   function listItems(items) {
@@ -137,7 +203,24 @@ function initAnalysisPage() {
     options = payload.options || options;
     renderSelectors(payload.context);
     renderTimeline(payload.context);
+    loadPromptPreview(payload.context).catch((err) => {
+      promptBadge.textContent = '加载失败';
+      promptPreviewEl.textContent = err.message || 'Prompt 配置加载失败';
+    });
     status('上下文已加载。');
+  }
+
+  async function loadPromptPreview(context = currentContext) {
+    const query = new URLSearchParams();
+    const patient = context?.patient_id || selectedPatient();
+    const wound = context?.wound_id || selectedWound();
+    if (patient) query.set('patient_id', patient);
+    if (wound) query.set('wound_id', wound);
+    promptBadge.textContent = '加载中';
+    const resp = await fetch(`/api/analysis/prompt?${query.toString()}`);
+    const payload = await resp.json();
+    if (!resp.ok) throw new Error(payload.detail || 'Prompt 配置加载失败');
+    renderPromptPreview(payload);
   }
 
   async function runAnalysis() {
@@ -172,10 +255,32 @@ function initAnalysisPage() {
   woundSelect.addEventListener('change', () => loadContext().catch((err) => status(err.message || '加载失败')));
   refreshBtn.addEventListener('click', () => loadContext().catch((err) => status(err.message || '刷新失败')));
   runBtn.addEventListener('click', () => runAnalysis());
+  timelineEl.addEventListener('click', (event) => {
+    const button = event.target.closest('.analysis-media-tile[data-media-url]');
+    if (!button) return;
+    mediaImage.src = button.dataset.mediaUrl;
+    mediaImage.alt = button.dataset.mediaLabel || '图片预览';
+    mediaCaption.textContent = `${button.dataset.imageId || ''} · ${button.dataset.mediaLabel || ''}`;
+    mediaModal.classList.add('open');
+    mediaModal.setAttribute('aria-hidden', 'false');
+  });
+  function closeMediaModal() {
+    mediaModal.classList.remove('open');
+    mediaModal.setAttribute('aria-hidden', 'true');
+    mediaImage.removeAttribute('src');
+  }
+  mediaClose.addEventListener('click', closeMediaModal);
+  mediaModal.addEventListener('click', (event) => {
+    if (event.target === mediaModal) closeMediaModal();
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && mediaModal.classList.contains('open')) closeMediaModal();
+  });
 
   loadContext().catch((err) => {
     status(err.message || '分析页面初始化失败');
     timelineEl.innerHTML = '<div class="analysis-empty">暂无可分析数据。</div>';
+    promptBadge.textContent = '未加载';
   });
 }
 

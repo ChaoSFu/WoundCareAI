@@ -39,6 +39,37 @@ def generate_wound_analysis(context: dict[str, Any], llm_config: dict[str, Any])
         return _fallback_analysis(context, f"LLM service failed: {exc}")
 
 
+def build_wound_analysis_request_preview(
+    context: dict[str, Any],
+    llm_config: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a safe preview of the prompt and runtime used for wound analysis."""
+
+    runtime = _runtime_config(llm_config)
+    compact_context = _compact_analysis_context(context)
+    return {
+        "provider": runtime["provider"],
+        "base_url": runtime["base_url"],
+        "model": runtime["model"],
+        "temperature": runtime["temperature"],
+        "max_tokens": runtime["max_tokens"],
+        "timeout_seconds": runtime["timeout_seconds"],
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _system_prompt()},
+            {"role": "user", "content": _analysis_prompt_from_compact_context(compact_context)},
+        ],
+        "context_preview": compact_context,
+        "output_schema": {
+            "summary": "string",
+            "trend": "string",
+            "risk_flags": ["string"],
+            "care_suggestions": ["string"],
+            "follow_up_focus": ["string"],
+        },
+    }
+
+
 def _runtime_config(config: dict[str, Any]) -> dict[str, Any]:
     api_key_env = str(config.get("api_key_env") or "WOUNDCARE_LLM_API_KEY")
     base_url_env = str(config.get("base_url_env") or "WOUNDCARE_LLM_BASE_URL")
@@ -54,6 +85,16 @@ def _runtime_config(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _system_prompt() -> str:
+    return (
+        "你是伤口照护团队的临床资料整理助手。"
+        "只能根据提供的结构化数据生成辅助分析，不能替代医生诊断。"
+        "输出必须是一个合法 JSON 对象，不要输出 Markdown、解释、推理过程、"
+        "thinking process、分析步骤或 JSON 之外的任何文字。"
+        "回答的第一个字符必须是 {，最后一个字符必须是 }。"
+    )
+
+
 def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> str:
     endpoint = f"{runtime['base_url']}/chat/completions"
     payload = {
@@ -64,13 +105,7 @@ def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> s
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "你是伤口照护团队的临床资料整理助手。"
-                    "只能根据提供的结构化数据生成辅助分析，不能替代医生诊断。"
-                    "输出必须是一个合法 JSON 对象，不要输出 Markdown、解释、推理过程、"
-                    "thinking process、分析步骤或 JSON 之外的任何文字。"
-                    "回答的第一个字符必须是 {，最后一个字符必须是 }。"
-                ),
+                "content": _system_prompt(),
             },
             {
                 "role": "user",
@@ -93,7 +128,11 @@ def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> s
 
 
 def _analysis_prompt(context: dict[str, Any]) -> str:
-    compact_context = {
+    return _analysis_prompt_from_compact_context(_compact_analysis_context(context))
+
+
+def _compact_analysis_context(context: dict[str, Any]) -> dict[str, Any]:
+    return {
         "patient_id": context.get("patient_id"),
         "wound_id": context.get("wound_id"),
         "timeline": context.get("timeline", []),
@@ -101,6 +140,9 @@ def _analysis_prompt(context: dict[str, Any]) -> str:
         "measurement_count": context.get("measurement_count", 0),
         "image_count": context.get("image_count", 0),
     }
+
+
+def _analysis_prompt_from_compact_context(compact_context: dict[str, Any]) -> str:
     return (
         "请根据下面的伤口随访结构化数据，生成中文辅助分析。"
         "重点关注：1) 当前伤口状态；2) 面积、长宽的变化趋势；"

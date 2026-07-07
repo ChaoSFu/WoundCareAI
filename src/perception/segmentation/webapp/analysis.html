@@ -39,6 +39,20 @@
       <div id="analysisStatus" class="status"></div>
     </section>
 
+    <section class="card analysis-prompt-card">
+      <div class="section-head">
+        <div>
+          <div class="step-kicker">Prompt Configuration</div>
+          <h2>模型请求配置</h2>
+        </div>
+        <span id="analysisPromptBadge" class="status-chip">未加载</span>
+      </div>
+      <details id="analysisPromptDetails" class="analysis-prompt-details">
+        <summary>查看实际 Prompt、输出字段和当前上下文</summary>
+        <div id="analysisPromptPreview" class="analysis-prompt-preview">选择患者和伤口后加载。</div>
+      </details>
+    </section>
+
     <section class="analysis-grid">
       <section class="card analysis-timeline-card">
         <div class="section-head">
@@ -65,6 +79,14 @@
       </section>
     </section>
   </main>
+
+  <div id="analysisMediaModal" class="analysis-media-modal" aria-hidden="true">
+    <button id="analysisMediaClose" class="analysis-media-close" type="button" aria-label="关闭图片预览">关闭</button>
+    <figure>
+      <img id="analysisMediaImage" alt="" />
+      <figcaption id="analysisMediaCaption"></figcaption>
+    </figure>
+  </div>
 
   <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/static/analysis.js"></script>

@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime
 from dataclasses import asdict, replace
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -24,7 +25,7 @@ import uvicorn
 from .manifest import IMAGE_SUFFIXES, SegmentationManifestRecord, load_manifest, save_manifest
 from .polygons import save_polygon_json
 from .prompts import PromptBundle
-from src.llm.report_generator import generate_wound_analysis
+from src.llm.report_generator import build_wound_analysis_request_preview, generate_wound_analysis
 from src.storage.clinical_db import ClinicalDatabase
 
 LOGGER = logging.getLogger(__name__)
@@ -326,6 +327,41 @@ class AnnotationServerState:
             image_id = str(item["image_id"])
             measurement_payload = self.load_measurement(image_id)
             measurement = (measurement_payload or {}).get("measurement") if measurement_payload else None
+            has_web_refined_mask = bool(item.get("has_web_refined_mask"))
+            has_refined_mask = bool(item.get("has_refined_mask"))
+            has_sam2_mask = bool(item.get("has_sam2_mask"))
+            image_query = urlencode({"image_id": image_id})
+            refined_query = urlencode({"kind": "web_refined", "image_id": image_id})
+            legacy_refined_query = urlencode({"kind": "refined", "image_id": image_id})
+            sam2_query = urlencode({"kind": "sam2", "image_id": image_id})
+            refined_asset = {
+                "kind": "web_refined",
+                "label": "精修 mask",
+                "url": f"/mask?{refined_query}",
+                "available": has_web_refined_mask,
+            }
+            if not has_web_refined_mask and has_refined_mask:
+                refined_asset = {
+                    "kind": "refined",
+                    "label": "历史精修",
+                    "url": f"/mask?{legacy_refined_query}",
+                    "available": True,
+                }
+            media = [
+                {
+                    "kind": "image",
+                    "label": "原图",
+                    "url": f"/image?{image_query}",
+                    "available": True,
+                },
+                refined_asset,
+                {
+                    "kind": "sam2",
+                    "label": "SAM2 mask",
+                    "url": f"/mask?{sam2_query}",
+                    "available": has_sam2_mask,
+                },
+            ]
             timeline.append({
                 "image_id": image_id,
                 "patient_id": item.get("patient_id"),
@@ -336,10 +372,11 @@ class AnnotationServerState:
                 "image_local_id": item.get("image_local_id"),
                 "has_prompt": bool(item.get("prompt")),
                 "has_sam2_mask": bool(item.get("has_sam2_mask")),
-                "has_refined_mask": bool(item.get("has_web_refined_mask") or item.get("has_refined_mask")),
+                "has_refined_mask": has_web_refined_mask or has_refined_mask,
                 "has_calibration": bool(item.get("has_calibration")),
                 "has_measurement": bool(item.get("has_measurement")),
                 "measurement": measurement,
+                "media": media,
             })
         measured = [item for item in timeline if item.get("measurement")]
         return {
@@ -358,6 +395,10 @@ class AnnotationServerState:
             "context": context,
             **result,
         }
+
+    def wound_analysis_prompt_preview(self, patient_id: str = "", wound_id: str = "") -> dict[str, object]:
+        context = self.wound_analysis_context(patient_id, wound_id)
+        return build_wound_analysis_request_preview(context, self.llm_config)
 
     @staticmethod
     def _analysis_sort_key(item: dict[str, object]) -> tuple[str, str, str]:
@@ -913,6 +954,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(result)
+
+    @app.get("/api/analysis/prompt")
+    def get_analysis_prompt(patient_id: str = "", wound_id: str = "") -> JSONResponse:
+        try:
+            preview = state.wound_analysis_prompt_preview(patient_id, wound_id)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(preview)
 
     @app.post("/api/prompts")
     async def save_prompt(request: Request) -> JSONResponse:
