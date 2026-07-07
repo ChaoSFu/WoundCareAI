@@ -2509,6 +2509,31 @@ code {
   letter-spacing: 0.04em;
 }
 
+.layer-active-chip.status-data {
+  background: rgba(15, 159, 110, 0.14);
+  color: var(--green-dark);
+}
+
+.layer-active-chip.status-annotation {
+  background: rgba(44, 109, 242, 0.12);
+  color: #2c5cc8;
+}
+
+.layer-active-chip.status-measure {
+  background: rgba(217, 119, 6, 0.13);
+  color: #a15c07;
+}
+
+.layer-active-chip.status-ai {
+  background: rgba(108, 72, 205, 0.12);
+  color: #5a3aa8;
+}
+
+.layer-active-chip.status-followup {
+  background: rgba(20, 122, 140, 0.12);
+  color: #126577;
+}
+
 .layer-badge,
 .journey-index {
   width: 38px;

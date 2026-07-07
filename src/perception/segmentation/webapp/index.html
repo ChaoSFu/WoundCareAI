@@ -58,7 +58,7 @@
       <div class="section-head overview-section-head">
         <div>
           <div class="step-kicker">Current Capabilities</div>
-          <h2>当前已落地的五个工作区</h2>
+          <h2>当前五个核心工作区</h2>
         </div>
       </div>
       <div class="platform-focus">
@@ -69,7 +69,7 @@
         <article class="layer-card layer-perception layer-featured">
           <div class="layer-card-head">
             <div class="layer-badge">01</div>
-            <span class="layer-active-chip">当前落地</span>
+            <span class="layer-active-chip status-data">数据入口</span>
           </div>
           <h3>数据管理</h3>
           <p class="hint">统一上传入口会校验图片命名，并从文件名解析 patient、wound、visit 和 image 信息，自动建立患者、伤口、随访和图片之间的时序关系。</p>
@@ -82,7 +82,7 @@
         <article class="layer-card layer-schema">
           <div class="layer-card-head">
             <div class="layer-badge">02</div>
-            <span class="layer-active-chip">已接入</span>
+            <span class="layer-active-chip status-annotation">边界标注</span>
           </div>
           <h3>分割标注流水线</h3>
           <p class="hint">标注页支持 Box、正点和负点 Prompt，调用 SAM2 生成预标注，再由人工精修确认 mask，让创面边界更接近临床复核结果。</p>
@@ -95,7 +95,7 @@
         <article class="layer-card layer-llm">
           <div class="layer-card-head">
             <div class="layer-badge">03</div>
-            <span class="layer-active-chip">已落地</span>
+            <span class="layer-active-chip status-measure">指标量化</span>
           </div>
           <h3>伤口定量分析</h3>
           <p class="hint">定量页把 mask 与标尺标定结合起来，计算面积、周长、最大长度和最大宽度，并把结果存回服务端，后续可以直接进入随访对比。</p>
@@ -108,7 +108,7 @@
         <article class="layer-card layer-longitudinal">
           <div class="layer-card-head">
             <div class="layer-badge">04</div>
-            <span class="layer-active-chip">AI 辅助</span>
+            <span class="layer-active-chip status-ai">报告草稿</span>
           </div>
           <h3>AI 伤口分析</h3>
           <p class="hint">AI 页面把患者、伤口、随访图片、人工精修 mask 和定量结果组织成上下文，调用 Qwen 生成摘要、趋势判断、风险提示和随访关注点。</p>
@@ -121,7 +121,7 @@
         <article class="layer-card layer-schema">
           <div class="layer-card-head">
             <div class="layer-badge">05</div>
-            <span class="layer-active-chip">持续沉淀</span>
+            <span class="layer-active-chip status-followup">时间追踪</span>
           </div>
           <h3>随访时间线</h3>
           <p class="hint">同一患者、同一伤口的多次记录会按 visit_id 串联起来，后续可以围绕面积、长宽和报告摘要观察恢复趋势。</p>
