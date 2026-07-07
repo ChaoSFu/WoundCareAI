@@ -5,7 +5,7 @@ ACTION="${1:-start}"
 if [[ "$ACTION" == "preflight" ]]; then
   ACTION="check"
 fi
-if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" || "$ACTION" == "check" ]]; then
+if [[ "$ACTION" == "start" || "$ACTION" == "restart" || "$ACTION" == "stop" || "$ACTION" == "status" || "$ACTION" == "check" || "$ACTION" == "wait" || "$ACTION" == "logs" ]]; then
   shift || true
 else
   ACTION="start"
@@ -25,7 +25,22 @@ QWEN_MAX_NUM_SEQS="${QWEN_MAX_NUM_SEQS:-64}"
 QWEN_EXTRA_ARGS="${QWEN_EXTRA_ARGS:-}"
 SKIP_QWEN_CUDA_CHECK="${SKIP_QWEN_CUDA_CHECK:-0}"
 SKIP_QWEN_JIT_CHECK="${SKIP_QWEN_JIT_CHECK:-0}"
+QWEN_LOG_FILE="${QWEN_LOG_FILE:-/data/logs/qwen-server-${LLM_PORT}.log}"
+QWEN_PID_FILE="${QWEN_PID_FILE:-/tmp/woundcareai-qwen-${LLM_PORT}.pid}"
+QWEN_STARTUP_GRACE_SECONDS="${QWEN_STARTUP_GRACE_SECONDS:-5}"
+QWEN_STARTUP_TIMEOUT_SECONDS="${QWEN_STARTUP_TIMEOUT_SECONDS:-1200}"
 LLM_CONDA_PREFIX=""
+
+is_pid_alive() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+pid_file_pid() {
+  if [[ -f "$QWEN_PID_FILE" ]]; then
+    sed -n '1p' "$QWEN_PID_FILE" 2>/dev/null || true
+  fi
+}
 
 port_pids() {
   if command -v lsof >/dev/null 2>&1; then
@@ -41,19 +56,36 @@ port_pids() {
 
 stop_server() {
   local pids
+  local pid_file_process
+  pid_file_process="$(pid_file_pid)"
+  if is_pid_alive "$pid_file_process"; then
+    echo "Stopping Qwen process group from pid file ${QWEN_PID_FILE}: ${pid_file_process}"
+    kill -- "-${pid_file_process}" 2>/dev/null || kill "$pid_file_process" 2>/dev/null || true
+  fi
+
   pids="$(port_pids | tr '\n' ' ' | xargs || true)"
   if [[ -z "$pids" ]]; then
-    echo "No Qwen server process is listening on port ${LLM_PORT}."
-    return 0
+    if ! is_pid_alive "$pid_file_process"; then
+      echo "No Qwen server process is listening on port ${LLM_PORT}."
+      rm -f "$QWEN_PID_FILE"
+      return 0
+    fi
   fi
-  echo "Stopping Qwen process(es) on port ${LLM_PORT}: ${pids}"
-  kill $pids 2>/dev/null || true
+  if [[ -n "$pids" ]]; then
+    echo "Stopping Qwen process(es) on port ${LLM_PORT}: ${pids}"
+    kill $pids 2>/dev/null || true
+  fi
   sleep 1
   pids="$(port_pids | tr '\n' ' ' | xargs || true)"
   if [[ -n "$pids" ]]; then
     echo "Process(es) still running, sending SIGKILL: ${pids}"
     kill -9 $pids 2>/dev/null || true
   fi
+  if is_pid_alive "$pid_file_process"; then
+    echo "Qwen process group still running, sending SIGKILL: ${pid_file_process}"
+    kill -9 -- "-${pid_file_process}" 2>/dev/null || kill -9 "$pid_file_process" 2>/dev/null || true
+  fi
+  rm -f "$QWEN_PID_FILE"
 }
 
 print_start_config() {
@@ -66,6 +98,8 @@ Starting Qwen OpenAI-compatible server
   served name:   ${QWEN_SERVED_MODEL_NAME}
   max len:       ${QWEN_MAX_MODEL_LEN}
   max seqs:      ${QWEN_MAX_NUM_SEQS}
+  log file:      ${QWEN_LOG_FILE}
+  pid file:      ${QWEN_PID_FILE}
 EOF
 }
 
@@ -377,14 +411,156 @@ run_preflight_checks() {
   preflight_qwen_jit_runtime
 }
 
-if [[ "$ACTION" == "status" ]]; then
-  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
-  if [[ -z "$pids" ]]; then
-    echo "No process is listening on Qwen port ${LLM_PORT}."
-  else
-    echo "Process(es) listening on Qwen port ${LLM_PORT}: ${pids}"
+healthcheck_server() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS "http://${LLM_HOST}:${LLM_PORT}/v1/models" >/dev/null 2>&1
+    return
   fi
+  local pids
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  [[ -n "$pids" ]]
+}
+
+wait_for_ready() {
+  local deadline
+  local pid_file_process
+  local pids
+  deadline=$((SECONDS + QWEN_STARTUP_TIMEOUT_SECONDS))
+  echo "Waiting for Qwen server readiness on http://${LLM_HOST}:${LLM_PORT}/v1/models"
+  while (( SECONDS < deadline )); do
+    if healthcheck_server; then
+      echo "Qwen server is ready."
+      return 0
+    fi
+    pid_file_process="$(pid_file_pid)"
+    pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+    if [[ -z "$pid_file_process" && -z "$pids" ]]; then
+      echo "No Qwen background process or listening port was found."
+      echo "Start it first with: ${0} start"
+      return 23
+    fi
+    if [[ -n "$pid_file_process" ]]; then
+      if ! is_pid_alive "$pid_file_process"; then
+        echo "Qwen background process exited before readiness. Recent log:"
+        tail -n 80 "$QWEN_LOG_FILE" 2>/dev/null || true
+        return 20
+      fi
+    fi
+    sleep 5
+  done
+  echo "Timed out waiting for Qwen server readiness after ${QWEN_STARTUP_TIMEOUT_SECONDS}s."
+  echo "Recent log:"
+  tail -n 80 "$QWEN_LOG_FILE" 2>/dev/null || true
+  return 21
+}
+
+print_status() {
+  local pids
+  local pid_file_process
+  pid_file_process="$(pid_file_pid)"
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+
+  if healthcheck_server; then
+    echo "Qwen server is ready on http://${LLM_HOST}:${LLM_PORT}"
+  elif [[ -n "$pids" ]]; then
+    echo "Qwen process is listening on port ${LLM_PORT}, but /v1/models is not ready yet: ${pids}"
+  elif is_pid_alive "$pid_file_process"; then
+    echo "Qwen background process is running but not listening yet: ${pid_file_process}"
+    echo "It is probably still loading the model. Log: ${QWEN_LOG_FILE}"
+  else
+    echo "No process is listening on Qwen port ${LLM_PORT}."
+    [[ -f "$QWEN_PID_FILE" ]] && echo "Stale pid file: ${QWEN_PID_FILE}"
+  fi
+  [[ -n "$pids" ]] && echo "Listening pid(s): ${pids}"
+  [[ -n "$pid_file_process" ]] && echo "Pid file process: ${pid_file_process}"
+}
+
+start_server_background() {
+  local pids
+  local pid_file_process
+  local pid
+  local -a extra_args=()
+  local -a server_cmd=()
+
+  pids="$(port_pids | tr '\n' ' ' | xargs || true)"
+  if [[ -n "$pids" ]]; then
+    echo "Qwen server already appears to be listening on port ${LLM_PORT}: ${pids}"
+    echo "Use '${0} restart' to restart it."
+    return 0
+  fi
+
+  pid_file_process="$(pid_file_pid)"
+  if is_pid_alive "$pid_file_process"; then
+    echo "Qwen background process is already running from pid file ${QWEN_PID_FILE}: ${pid_file_process}"
+    echo "Use '${0} restart' to restart it."
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$QWEN_LOG_FILE")" "$(dirname "$QWEN_PID_FILE")"
+  if [[ -n "$QWEN_EXTRA_ARGS" ]]; then
+    read -r -a extra_args <<< "$QWEN_EXTRA_ARGS"
+  fi
+
+  server_cmd=(
+    conda run --no-capture-output -n "$LLM_CONDA_ENV"
+    python -m vllm.entrypoints.openai.api_server
+    --host "$LLM_HOST"
+    --port "$LLM_PORT"
+    --model "$QWEN_MODEL"
+    --served-model-name "$QWEN_SERVED_MODEL_NAME"
+    --gpu-memory-utilization "$QWEN_GPU_MEMORY_UTILIZATION"
+    --max-model-len "$QWEN_MAX_MODEL_LEN"
+    --max-num-seqs "$QWEN_MAX_NUM_SEQS"
+    "${extra_args[@]}"
+  )
+
+  {
+    echo
+    echo "==== $(date '+%Y-%m-%d %H:%M:%S') starting Qwen server ===="
+    echo "command: ${server_cmd[*]}"
+  } >> "$QWEN_LOG_FILE"
+
+  if command -v setsid >/dev/null 2>&1; then
+    nohup setsid "${server_cmd[@]}" >> "$QWEN_LOG_FILE" 2>&1 &
+  else
+    nohup "${server_cmd[@]}" >> "$QWEN_LOG_FILE" 2>&1 &
+  fi
+  pid="$!"
+  echo "$pid" > "$QWEN_PID_FILE"
+  echo "Qwen server is starting in the background."
+  echo "  pid: ${pid}"
+  echo "  log: ${QWEN_LOG_FILE}"
+
+  sleep "$QWEN_STARTUP_GRACE_SECONDS"
+  if ! is_pid_alive "$pid" && ! healthcheck_server; then
+    echo "Qwen process exited during startup. Recent log:"
+    tail -n 80 "$QWEN_LOG_FILE" 2>/dev/null || true
+    return 22
+  fi
+
+  if healthcheck_server; then
+    echo "Qwen server is ready."
+  else
+    echo "Qwen server is still loading. Check status with:"
+    echo "  ${0} status"
+    echo "Watch logs with:"
+    echo "  tail -f ${QWEN_LOG_FILE}"
+  fi
+}
+
+if [[ "$ACTION" == "status" ]]; then
+  print_status
   exit 0
+fi
+
+if [[ "$ACTION" == "logs" ]]; then
+  tail -n 120 -f "$QWEN_LOG_FILE"
+  exit 0
+fi
+
+if [[ "$ACTION" == "wait" ]]; then
+  wait_for_ready
+  exit $?
 fi
 
 if [[ "$ACTION" == "stop" || "$ACTION" == "restart" ]]; then
@@ -402,13 +578,4 @@ if [[ "$ACTION" == "check" ]]; then
   exit 0
 fi
 
-exec conda run --no-capture-output -n "$LLM_CONDA_ENV" \
-  python -m vllm.entrypoints.openai.api_server \
-    --host "$LLM_HOST" \
-    --port "$LLM_PORT" \
-    --model "$QWEN_MODEL" \
-    --served-model-name "$QWEN_SERVED_MODEL_NAME" \
-    --gpu-memory-utilization "$QWEN_GPU_MEMORY_UTILIZATION" \
-    --max-model-len "$QWEN_MAX_MODEL_LEN" \
-    --max-num-seqs "$QWEN_MAX_NUM_SEQS" \
-    $QWEN_EXTRA_ARGS
+start_server_background
