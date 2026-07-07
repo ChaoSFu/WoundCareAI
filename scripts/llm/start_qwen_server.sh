@@ -57,14 +57,29 @@ configure_cuda_home() {
   detected_cuda_home="$(
     conda run --no-capture-output -n "$LLM_CONDA_ENV" python - <<'PY' 2>/dev/null || true
 from pathlib import Path
+import os
 import site
 import sys
+
+def emit_cuda_home(nvcc_path: Path) -> None:
+    if nvcc_path.parent.name == "bin":
+        print(nvcc_path.parent.parent)
+    else:
+        print(nvcc_path.parent)
 
 for root in site.getsitepackages() + [site.getusersitepackages()]:
     candidate = Path(root) / "nvidia" / "cuda_nvcc"
     if (candidate / "bin" / "nvcc").exists():
         print(candidate)
         sys.exit(0)
+
+conda_prefix = os.environ.get("CONDA_PREFIX")
+if conda_prefix:
+    prefix = Path(conda_prefix)
+    for nvcc_path in prefix.rglob("nvcc"):
+        if nvcc_path.is_file():
+            emit_cuda_home(nvcc_path)
+            sys.exit(0)
 PY
   )"
   detected_cuda_home="$(printf '%s' "$detected_cuda_home" | tail -n 1)"
