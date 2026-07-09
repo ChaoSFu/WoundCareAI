@@ -133,10 +133,29 @@ CREATE TABLE IF NOT EXISTS measurements (
     measured_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS llm_report_reviews (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT REFERENCES patients(id) ON DELETE SET NULL,
+    wound_id TEXT,
+    provider TEXT,
+    model_name TEXT,
+    status TEXT,
+    generated_at TIMESTAMPTZ,
+    original_analysis JSONB NOT NULL DEFAULT '{}'::jsonb,
+    corrected_analysis JSONB NOT NULL DEFAULT '{}'::jsonb,
+    context_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prompt_messages JSONB NOT NULL DEFAULT '[]'::jsonb,
+    raw_model_text TEXT,
+    edited_by TEXT,
+    source_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE INDEX IF NOT EXISTS idx_wound_images_patient_visit ON wound_images(patient_id, visit_id);
 CREATE INDEX IF NOT EXISTS idx_wound_images_wound_visit ON wound_images(wound_id, visit_id);
 CREATE INDEX IF NOT EXISTS idx_measurements_image_time ON measurements(image_id, measured_at);
 CREATE INDEX IF NOT EXISTS idx_visits_patient_date ON visits(patient_id, visit_date);
+CREATE INDEX IF NOT EXISTS idx_llm_report_reviews_patient_wound_time ON llm_report_reviews(patient_id, wound_id, created_at);
 
 ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS source_key TEXT;
 ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS method TEXT;
@@ -374,6 +393,42 @@ class ClinicalDatabase:
                     float(measurement["max_width_cm"]),
                     result.get("timestamp") or datetime.now().isoformat(timespec="seconds"),
                     self._source_key("measurement", image_id, result),
+                ),
+            )
+            conn.commit()
+
+    def save_llm_report_review(self, review: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO llm_report_reviews (
+                    id, patient_id, wound_id, provider, model_name, status, generated_at,
+                    original_analysis, corrected_analysis, context_snapshot,
+                    prompt_messages, raw_model_text, edited_by, source_payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s::jsonb)
+                ON CONFLICT (id)
+                DO UPDATE SET
+                    corrected_analysis = EXCLUDED.corrected_analysis,
+                    edited_by = EXCLUDED.edited_by,
+                    source_payload = EXCLUDED.source_payload,
+                    created_at = now()
+                """,
+                (
+                    str(review["review_id"]),
+                    str(review.get("patient_id") or "") or None,
+                    str(review.get("wound_id") or "") or None,
+                    str(review.get("provider") or "") or None,
+                    str(review.get("model") or "") or None,
+                    str(review.get("status") or "") or None,
+                    review.get("generated_at"),
+                    self._json(review.get("original_analysis") or {}),
+                    self._json(review.get("corrected_analysis") or {}),
+                    self._json(review.get("context") or {}),
+                    self._json(review.get("prompt_messages") or []),
+                    str(review.get("raw_text") or "") or None,
+                    str(review.get("edited_by") or "") or None,
+                    self._json(review),
                 ),
             )
             conn.commit()

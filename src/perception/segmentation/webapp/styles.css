@@ -1916,6 +1916,66 @@ code {
   font-size: 15px;
 }
 
+.analysis-edit-hint {
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(15, 159, 110, 0.18);
+  background: rgba(236, 253, 245, 0.72);
+  color: var(--ink-soft);
+  font-weight: 760;
+  line-height: 1.7;
+}
+
+.analysis-edit-field {
+  display: grid;
+  gap: 8px;
+}
+
+.analysis-edit-field span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.03em;
+}
+
+.analysis-edit-field textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  border: 1px solid rgba(129, 148, 168, 0.22);
+  border-radius: 14px;
+  padding: 12px 13px;
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--ink-soft);
+  font: inherit;
+  font-weight: 730;
+  line-height: 1.7;
+  box-shadow: inset 0 1px 2px rgba(16, 24, 40, 0.03);
+}
+
+.analysis-edit-field textarea:focus {
+  outline: none;
+  border-color: rgba(15, 159, 110, 0.42);
+  box-shadow: 0 0 0 3px rgba(15, 159, 110, 0.1);
+}
+
+.analysis-review-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(248, 250, 252, 0.82);
+  border: 1px solid rgba(129, 148, 168, 0.16);
+}
+
+.analysis-review-status {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 800;
+}
+
 .analysis-result p,
 .analysis-result li {
   color: var(--ink-soft);

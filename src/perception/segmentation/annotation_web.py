@@ -392,6 +392,79 @@ class AnnotationServerState:
         context = self.wound_analysis_context(patient_id, wound_id)
         return build_wound_analysis_request_preview(context, self.llm_config)
 
+    def save_wound_analysis_review(self, payload: dict[str, object]) -> dict[str, object]:
+        patient_id = str(payload.get("patient_id") or "")
+        wound_id = str(payload.get("wound_id") or "")
+        context = self.wound_analysis_context(patient_id, wound_id)
+        prompt_preview = build_wound_analysis_request_preview(context, self.llm_config)
+        original_result = payload.get("original_result")
+        if not isinstance(original_result, dict):
+            original_result = {}
+        corrected_analysis = self._normalize_analysis_payload(payload.get("corrected_analysis"))
+        review_id = str(payload.get("review_id") or f"llm-review-{uuid.uuid4().hex}")
+        review = {
+            "review_id": review_id,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "patient_id": context.get("patient_id"),
+            "wound_id": context.get("wound_id"),
+            "provider": original_result.get("provider") or prompt_preview.get("provider"),
+            "model": original_result.get("model") or prompt_preview.get("model"),
+            "status": original_result.get("status") or "manual_review",
+            "generated_at": original_result.get("generated_at"),
+            "original_analysis": self._normalize_analysis_payload(original_result.get("analysis")),
+            "corrected_analysis": corrected_analysis,
+            "context": context,
+            "prompt_messages": prompt_preview.get("messages") or [],
+            "output_schema": prompt_preview.get("output_schema") or {},
+            "raw_text": original_result.get("raw_text") or "",
+            "disclaimer": original_result.get("disclaimer") or "",
+            "edited_by": str(payload.get("edited_by") or "clinical_reviewer"),
+        }
+        review_dir = self.quant_dir / "llm_report_reviews"
+        review_dir.mkdir(parents=True, exist_ok=True)
+        review_path = review_dir / f"{review_id}.json"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=review_dir, delete=False) as fh:
+            json.dump(review, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            temp_path = Path(fh.name)
+        temp_path.replace(review_path)
+        jsonl_path = self.quant_dir / "llm_report_reviews.jsonl"
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(review, ensure_ascii=False))
+            fh.write("\n")
+        self._sync_clinical_db(
+            f"llm report review {review_id}",
+            lambda db: db.save_llm_report_review(review),
+        )
+        return {
+            "status": "saved",
+            "review_id": review_id,
+            "path": str(review_path),
+            "jsonl_path": str(jsonl_path),
+            "saved_at": review["created_at"],
+        }
+
+    @staticmethod
+    def _normalize_analysis_payload(value: object) -> dict[str, object]:
+        payload = value if isinstance(value, dict) else {}
+
+        def list_value(key: str) -> list[str]:
+            raw = payload.get(key)
+            if isinstance(raw, list):
+                return [str(item).strip() for item in raw if str(item).strip()]
+            if isinstance(raw, str):
+                return [line.strip() for line in raw.splitlines() if line.strip()]
+            return []
+
+        return {
+            "summary": str(payload.get("summary") or "").strip(),
+            "trend": str(payload.get("trend") or "").strip(),
+            "risk_flags": list_value("risk_flags"),
+            "care_suggestions": list_value("care_suggestions"),
+            "follow_up_focus": list_value("follow_up_focus"),
+        }
+
     @staticmethod
     def _analysis_sort_key(item: dict[str, object]) -> tuple[str, str, str]:
         visit_date = str(item.get("visit_date") or "")
@@ -954,6 +1027,15 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(preview)
+
+    @app.post("/api/analysis/review")
+    async def save_analysis_review(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = state.save_wound_analysis_review(payload)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
 
     @app.post("/api/prompts")
     async def save_prompt(request: Request) -> JSONResponse:

@@ -17,6 +17,7 @@ function initAnalysisPage() {
 
   let options = { patients: [], wounds_by_patient: {} };
   let currentContext = null;
+  let currentAnalysisPayload = null;
 
   function status(message) {
     statusEl.textContent = message || '';
@@ -150,12 +151,33 @@ function initAnalysisPage() {
     `;
   }
 
-  function listItems(items) {
-    const values = Array.isArray(items) && items.length ? items : ['暂无'];
-    return `<ul>${values.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`;
+  function listText(items) {
+    return Array.isArray(items) ? items.filter(Boolean).join('\n') : '';
+  }
+
+  function editableField(name, label, value, rows = 3) {
+    return `
+      <label class="analysis-edit-field">
+        <span>${escapeHtml(label)}</span>
+        <textarea data-analysis-field="${escapeHtml(name)}" rows="${rows}">${escapeHtml(value || '')}</textarea>
+      </label>
+    `;
+  }
+
+  function editedAnalysisFromForm() {
+    const fieldValue = (name) => resultEl.querySelector(`[data-analysis-field="${name}"]`)?.value.trim() || '';
+    const listValue = (name) => fieldValue(name).split(/\n+/).map((item) => item.trim()).filter(Boolean);
+    return {
+      summary: fieldValue('summary'),
+      trend: fieldValue('trend'),
+      risk_flags: listValue('risk_flags'),
+      care_suggestions: listValue('care_suggestions'),
+      follow_up_focus: listValue('follow_up_focus'),
+    };
   }
 
   function renderAnalysis(payload) {
+    currentAnalysisPayload = payload;
     const analysis = payload.analysis || {};
     const context = payload.context || currentContext || {};
     const badge = payload.status === 'llm' ? `${payload.provider || 'LLM'} · ${payload.model || 'model'}` : '规则兜底';
@@ -167,29 +189,74 @@ function initAnalysisPage() {
         <span>${escapeHtml(context.wound_id || '-')}</span>
         <span>${context.measurement_count || 0} 个测量点</span>
       </div>
+      <div class="analysis-edit-hint">
+        模型结果是可编辑草稿。临床人员修正后点击保存，系统会同时保留原始模型输出和人工修正版本，用于后续训练数据整理。
+      </div>
       <section>
         <h3>摘要</h3>
-        <p>${escapeHtml(analysis.summary || '暂无摘要。')}</p>
+        ${editableField('summary', '人工修正摘要', analysis.summary || '暂无摘要。', 4)}
       </section>
       <section>
         <h3>趋势判断</h3>
-        <p>${escapeHtml(analysis.trend || '暂无趋势判断。')}</p>
+        ${editableField('trend', '人工修正趋势判断', analysis.trend || '暂无趋势判断。', 3)}
       </section>
       <section>
         <h3>风险提示</h3>
-        ${listItems(analysis.risk_flags)}
+        ${editableField('risk_flags', '每行一条风险提示', listText(analysis.risk_flags), 4)}
       </section>
       <section>
         <h3>照护建议草稿</h3>
-        ${listItems(analysis.care_suggestions)}
+        ${editableField('care_suggestions', '每行一条照护建议', listText(analysis.care_suggestions), 4)}
       </section>
       <section>
         <h3>下次随访关注点</h3>
-        ${listItems(analysis.follow_up_focus)}
+        ${editableField('follow_up_focus', '每行一条随访关注点', listText(analysis.follow_up_focus), 4)}
       </section>
+      <div class="analysis-review-actions">
+        <button id="analysisSaveReviewBtn" class="primary" type="button">保存人工修正</button>
+        <span id="analysisReviewStatus" class="analysis-review-status">尚未保存人工修正。</span>
+      </div>
       <p class="analysis-disclaimer">${escapeHtml(payload.disclaimer || '本结果需临床人员复核。')}</p>
       ${payload.warning ? `<p class="analysis-warning">${escapeHtml(payload.warning)}</p>` : ''}
     `;
+  }
+
+  async function saveAnalysisReview() {
+    if (!currentAnalysisPayload) {
+      status('请先生成 AI 分析。');
+      return;
+    }
+    const saveBtn = document.getElementById('analysisSaveReviewBtn');
+    const reviewStatus = document.getElementById('analysisReviewStatus');
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '保存中...';
+    }
+    if (reviewStatus) reviewStatus.textContent = '正在保存人工修正...';
+    try {
+      const resp = await fetch('/api/analysis/review', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patient_id: selectedPatient(),
+          wound_id: selectedWound(),
+          original_result: currentAnalysisPayload,
+          corrected_analysis: editedAnalysisFromForm(),
+        }),
+      });
+      const payload = await resp.json();
+      if (!resp.ok) throw new Error(payload.detail || '保存失败');
+      if (reviewStatus) reviewStatus.textContent = `已保存人工修正：${payload.review_id}`;
+      status('人工修正已保存，可用于后续训练数据整理。');
+    } catch (err) {
+      if (reviewStatus) reviewStatus.textContent = err.message || '保存失败';
+      status(err.message || '保存失败');
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存人工修正';
+      }
+    }
   }
 
   async function loadContext(patient = selectedPatient(), wound = selectedWound()) {
@@ -255,6 +322,9 @@ function initAnalysisPage() {
   woundSelect.addEventListener('change', () => loadContext().catch((err) => status(err.message || '加载失败')));
   refreshBtn.addEventListener('click', () => loadContext().catch((err) => status(err.message || '刷新失败')));
   runBtn.addEventListener('click', () => runAnalysis());
+  resultEl.addEventListener('click', (event) => {
+    if (event.target.closest('#analysisSaveReviewBtn')) saveAnalysisReview();
+  });
   timelineEl.addEventListener('click', (event) => {
     const button = event.target.closest('.analysis-media-tile[data-media-url]');
     if (!button) return;
