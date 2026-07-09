@@ -195,15 +195,6 @@ function initAnalysisPage() {
     };
   }
 
-  function renderOriginalFields(analysis) {
-    return analysisFields.map(([name, label]) => `
-      <article class="analysis-original-field">
-        <h4>${escapeHtml(label)}</h4>
-        ${paragraphText(fieldText(analysis, name))}
-      </article>
-    `).join('');
-  }
-
   function renderEditableFields(analysis) {
     return analysisFields.map(([name, label, editLabel, rows]) => `
       <section class="analysis-edit-section field-${escapeHtml(name)}">
@@ -271,16 +262,7 @@ function initAnalysisPage() {
         <span id="analysisReviewStatus" class="analysis-review-status">尚未保存人工修正。</span>
       </div>
       <details class="analysis-audit-details">
-        <summary>查看 AI 原文与修改差异</summary>
-        <section class="analysis-original-panel">
-          <div class="analysis-panel-head">
-            <h3>AI 模型原始生成</h3>
-            <span>只读</span>
-          </div>
-          <div class="analysis-original-grid">
-            ${renderOriginalFields(analysis)}
-          </div>
-        </section>
+        <summary>查看人工修改差异</summary>
         <section class="analysis-diff-panel">
           <div class="analysis-panel-head">
             <h3>AI 原文 vs 人工修正 Diff</h3>
