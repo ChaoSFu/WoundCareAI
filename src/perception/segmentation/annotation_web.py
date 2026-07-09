@@ -445,6 +445,54 @@ class AnnotationServerState:
             "saved_at": review["created_at"],
         }
 
+    def latest_wound_analysis_review(self, patient_id: str = "", wound_id: str = "") -> dict[str, object]:
+        context = self.wound_analysis_context(patient_id, wound_id)
+        review_dir = self.quant_dir / "llm_report_reviews"
+        if not review_dir.exists():
+            return {"found": False, "context": context}
+
+        patient = str(context.get("patient_id") or "")
+        wound = str(context.get("wound_id") or "")
+        matches: list[tuple[str, float, Path, dict[str, object]]] = []
+        for path in review_dir.glob("*.json"):
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    review = json.load(handle)
+            except (OSError, json.JSONDecodeError) as exc:
+                LOGGER.warning("Skipping unreadable LLM report review %s: %s", path, exc)
+                continue
+            if str(review.get("patient_id") or "") != patient:
+                continue
+            if str(review.get("wound_id") or "") != wound:
+                continue
+            matches.append((str(review.get("created_at") or ""), path.stat().st_mtime, path, review))
+
+        if not matches:
+            return {"found": False, "context": context}
+
+        _, _, path, review = max(matches, key=lambda item: (item[0], item[1]))
+        original_analysis = self._normalize_analysis_payload(review.get("original_analysis"))
+        corrected_analysis = self._normalize_analysis_payload(review.get("corrected_analysis"))
+        return {
+            "found": True,
+            "review": {
+                "context": context,
+                "provider": review.get("provider") or "",
+                "model": review.get("model") or "",
+                "status": review.get("status") or "manual_review",
+                "generated_at": review.get("generated_at"),
+                "analysis": original_analysis,
+                "original_analysis": original_analysis,
+                "corrected_analysis": corrected_analysis,
+                "raw_text": review.get("raw_text") or "",
+                "disclaimer": review.get("disclaimer") or "本结果为 AI 辅助整理，不构成诊断或治疗医嘱，需由临床人员结合现场情况复核。",
+                "review_id": review.get("review_id") or path.stem,
+                "review_saved_at": review.get("created_at") or "",
+                "review_path": str(path),
+                "is_saved_review": True,
+            },
+        }
+
     @staticmethod
     def _normalize_analysis_payload(value: object) -> dict[str, object]:
         payload = value if isinstance(value, dict) else {}
@@ -1027,6 +1075,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(preview)
+
+    @app.get("/api/analysis/review/latest")
+    def get_latest_analysis_review(patient_id: str = "", wound_id: str = "") -> JSONResponse:
+        try:
+            result = state.latest_wound_analysis_review(patient_id, wound_id)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
 
     @app.post("/api/analysis/review")
     async def save_analysis_review(request: Request) -> JSONResponse:

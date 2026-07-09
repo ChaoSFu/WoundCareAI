@@ -276,12 +276,28 @@ function initAnalysisPage() {
     diffBody.innerHTML = renderDiffRows(currentAnalysisPayload.analysis || {}, editedAnalysisFromForm());
   }
 
+  function resetAnalysisResult(message = '选择患者和伤口后，点击“生成 AI 分析”。如果千问服务未配置，系统会先给出规则兜底摘要。') {
+    currentAnalysisPayload = null;
+    modelBadge.textContent = '未生成';
+    resultEl.className = 'analysis-result-empty';
+    resultEl.textContent = message;
+  }
+
   function renderAnalysis(payload) {
-    currentAnalysisPayload = payload;
-    const analysis = payload.analysis || {};
+    const originalAnalysis = payload.original_analysis || payload.analysis || {};
+    const analysis = payload.corrected_analysis || payload.analysis || {};
     const context = payload.context || currentContext || {};
-    const badge = payload.status === 'llm' ? `${payload.provider || 'LLM'} · ${payload.model || 'model'}` : '规则兜底';
-    modelBadge.textContent = badge;
+    const badge = payload.provider || payload.model
+      ? `${payload.provider || 'LLM'} · ${payload.model || 'model'}`
+      : (payload.status === 'llm' ? 'LLM · model' : '规则兜底');
+    currentAnalysisPayload = {
+      ...payload,
+      analysis: originalAnalysis,
+    };
+    modelBadge.textContent = payload.is_saved_review ? `${badge} · 已保存` : badge;
+    const reviewStatusText = payload.review_id
+      ? `已加载人工修正：${payload.review_id}`
+      : '尚未保存人工修正。';
     resultEl.className = 'analysis-result';
     resultEl.innerHTML = `
       <div class="analysis-summary">
@@ -297,7 +313,7 @@ function initAnalysisPage() {
       </div>
       <div class="analysis-review-actions">
         <button id="analysisSaveReviewBtn" class="primary" type="button">保存人工修正</button>
-        <span id="analysisReviewStatus" class="analysis-review-status">尚未保存人工修正。</span>
+        <span id="analysisReviewStatus" class="analysis-review-status">${escapeHtml(reviewStatusText)}</span>
       </div>
       <details class="analysis-audit-details">
         <summary>查看人工修改差异</summary>
@@ -307,7 +323,7 @@ function initAnalysisPage() {
             <span>实时对比</span>
           </div>
           <div id="analysisDiffBody" class="analysis-diff-body">
-            ${renderDiffRows(analysis, analysis)}
+            ${renderDiffRows(originalAnalysis, analysis)}
           </div>
         </section>
       </details>
@@ -369,7 +385,12 @@ function initAnalysisPage() {
       promptBadge.textContent = '加载失败';
       promptPreviewEl.textContent = err.message || 'Prompt 配置加载失败';
     });
-    status('上下文已加载。');
+    const hasSavedReview = await loadLatestAnalysisReview(payload.context).catch((err) => {
+      resetAnalysisResult('最近一次报告加载失败，请重新生成 AI 分析。');
+      status(err.message || '最近报告加载失败');
+      return false;
+    });
+    if (!hasSavedReview) status('上下文已加载。');
   }
 
   async function loadPromptPreview(context = currentContext) {
@@ -383,6 +404,24 @@ function initAnalysisPage() {
     const payload = await resp.json();
     if (!resp.ok) throw new Error(payload.detail || 'Prompt 配置加载失败');
     renderPromptPreview(payload);
+  }
+
+  async function loadLatestAnalysisReview(context = currentContext) {
+    const query = new URLSearchParams();
+    const patient = context?.patient_id || selectedPatient();
+    const wound = context?.wound_id || selectedWound();
+    if (patient) query.set('patient_id', patient);
+    if (wound) query.set('wound_id', wound);
+    const resp = await fetch(`/api/analysis/review/latest?${query.toString()}`);
+    const payload = await resp.json();
+    if (!resp.ok) throw new Error(payload.detail || '最近报告加载失败');
+    if (payload.found && payload.review) {
+      renderAnalysis(payload.review);
+      status('已加载最近一次人工修正报告。');
+      return true;
+    }
+    resetAnalysisResult();
+    return false;
   }
 
   async function runAnalysis() {
