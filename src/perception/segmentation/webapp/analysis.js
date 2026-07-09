@@ -204,6 +204,44 @@ function initAnalysisPage() {
     `).join('');
   }
 
+  function diffBounds(before, after) {
+    let prefix = 0;
+    const maxPrefix = Math.min(before.length, after.length);
+    while (prefix < maxPrefix && before[prefix] === after[prefix]) prefix += 1;
+
+    let suffix = 0;
+    const beforeRest = before.length - prefix;
+    const afterRest = after.length - prefix;
+    while (
+      suffix < beforeRest &&
+      suffix < afterRest &&
+      before[before.length - suffix - 1] === after[after.length - suffix - 1]
+    ) {
+      suffix += 1;
+    }
+    return { prefix, suffix };
+  }
+
+  function renderInlineDiff(before, after, side) {
+    if (before === after) return escapeHtml(side === 'before' ? before || '暂无' : after || '暂无');
+    const { prefix, suffix } = diffBounds(before, after);
+    const text = side === 'before' ? before : after;
+    const other = side === 'before' ? after : before;
+    const end = text.length - suffix;
+    const otherEnd = other.length - suffix;
+    const changed = text.slice(prefix, end);
+    const otherChanged = other.slice(prefix, otherEnd);
+    const tone = side === 'before' ? 'removed' : 'added';
+    const marker = side === 'before' ? '新增位置' : '已删除位置';
+    const head = escapeHtml(text.slice(0, prefix));
+    const tail = escapeHtml(text.slice(end));
+
+    if (!changed && otherChanged) {
+      return `${head}<span class="analysis-diff-marker ${tone}">${marker}</span>${tail}`;
+    }
+    return `${head}<mark class="analysis-diff-token ${tone}">${escapeHtml(changed || ' ')}</mark>${tail}`;
+  }
+
   function renderDiffRows(originalAnalysis, correctedAnalysis) {
     const rows = analysisFields.map(([name, label]) => {
       const before = fieldText(originalAnalysis, name);
@@ -218,11 +256,11 @@ function initAnalysisPage() {
           <div class="analysis-diff-columns">
             <div>
               <small>AI 原始内容</small>
-              <pre>${escapeHtml(before || '暂无')}</pre>
+              <pre>${renderInlineDiff(before, after, 'before')}</pre>
             </div>
             <div>
               <small>人工修正后</small>
-              <pre>${escapeHtml(after || '暂无')}</pre>
+              <pre>${renderInlineDiff(before, after, 'after')}</pre>
             </div>
           </div>
         </article>

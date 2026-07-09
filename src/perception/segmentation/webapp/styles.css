@@ -2102,6 +2102,51 @@ code {
   line-height: 1.65;
 }
 
+.analysis-diff-token {
+  display: inline;
+  padding: 1px 4px;
+  border-radius: 6px;
+  font-weight: 900;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.analysis-diff-token.added {
+  background: rgba(15, 159, 110, 0.18);
+  color: #067647;
+  outline: 1px solid rgba(15, 159, 110, 0.28);
+}
+
+.analysis-diff-token.removed {
+  background: rgba(255, 236, 153, 0.78);
+  color: #8a4b00;
+  outline: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.analysis-diff-marker {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  margin: 0 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 950;
+  vertical-align: middle;
+}
+
+.analysis-diff-marker.added {
+  background: rgba(15, 159, 110, 0.16);
+  color: var(--green-dark);
+  border: 1px dashed rgba(15, 159, 110, 0.36);
+}
+
+.analysis-diff-marker.removed {
+  background: rgba(255, 236, 153, 0.76);
+  color: #8a4b00;
+  border: 1px dashed rgba(245, 158, 11, 0.36);
+}
+
 .analysis-review-actions {
   display: flex;
   align-items: center;
