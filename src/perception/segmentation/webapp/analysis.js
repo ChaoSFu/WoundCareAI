@@ -206,7 +206,7 @@ function initAnalysisPage() {
 
   function renderEditableFields(analysis) {
     return analysisFields.map(([name, label, editLabel, rows]) => `
-      <section>
+      <section class="analysis-edit-section field-${escapeHtml(name)}">
         <h3>${escapeHtml(label)}</h3>
         ${editableField(name, editLabel, fieldText(analysis, name) || (name === 'summary' ? '暂无摘要。' : ''), rows)}
       </section>
@@ -261,33 +261,36 @@ function initAnalysisPage() {
         <span>${context.measurement_count || 0} 个测量点</span>
       </div>
       <div class="analysis-edit-hint">
-        模型结果是可编辑草稿。临床人员修正后点击保存，系统会同时保留原始模型输出和人工修正版本，用于后续训练数据整理。
+        直接在模型草稿上修正并保存。系统会保留 AI 原始输出、人工修正版本和差异记录，用于后续训练数据整理。
       </div>
-      <section class="analysis-original-panel">
-        <div class="analysis-panel-head">
-          <h3>AI 模型原始生成</h3>
-          <span>只读</span>
-        </div>
-        <div class="analysis-original-grid">
-          ${renderOriginalFields(analysis)}
-        </div>
-      </section>
       <div class="analysis-edit-panel">
         ${renderEditableFields(analysis)}
       </div>
-      <section class="analysis-diff-panel">
-        <div class="analysis-panel-head">
-          <h3>AI 原文 vs 人工修正 Diff</h3>
-          <span>实时对比</span>
-        </div>
-        <div id="analysisDiffBody" class="analysis-diff-body">
-          ${renderDiffRows(analysis, analysis)}
-        </div>
-      </section>
       <div class="analysis-review-actions">
         <button id="analysisSaveReviewBtn" class="primary" type="button">保存人工修正</button>
         <span id="analysisReviewStatus" class="analysis-review-status">尚未保存人工修正。</span>
       </div>
+      <details class="analysis-audit-details">
+        <summary>查看 AI 原文与修改差异</summary>
+        <section class="analysis-original-panel">
+          <div class="analysis-panel-head">
+            <h3>AI 模型原始生成</h3>
+            <span>只读</span>
+          </div>
+          <div class="analysis-original-grid">
+            ${renderOriginalFields(analysis)}
+          </div>
+        </section>
+        <section class="analysis-diff-panel">
+          <div class="analysis-panel-head">
+            <h3>AI 原文 vs 人工修正 Diff</h3>
+            <span>实时对比</span>
+          </div>
+          <div id="analysisDiffBody" class="analysis-diff-body">
+            ${renderDiffRows(analysis, analysis)}
+          </div>
+        </section>
+      </details>
       <p class="analysis-disclaimer">${escapeHtml(payload.disclaimer || '本结果需临床人员复核。')}</p>
       ${payload.warning ? `<p class="analysis-warning">${escapeHtml(payload.warning)}</p>` : ''}
     `;

@@ -1754,7 +1754,7 @@ code {
 
 .analysis-grid {
   display: grid;
-  grid-template-columns: minmax(360px, 0.85fr) minmax(520px, 1.15fr);
+  grid-template-columns: minmax(300px, 0.62fr) minmax(720px, 1.38fr);
   gap: 14px;
   min-height: 0;
 }
@@ -1917,7 +1917,7 @@ code {
 }
 
 .analysis-edit-hint {
-  padding: 12px 14px;
+  padding: 10px 12px;
   border-radius: 16px;
   border: 1px solid rgba(15, 159, 110, 0.18);
   background: rgba(236, 253, 245, 0.72);
@@ -1940,7 +1940,7 @@ code {
 
 .analysis-edit-field textarea {
   width: 100%;
-  min-height: 92px;
+  min-height: 82px;
   resize: vertical;
   border: 1px solid rgba(129, 148, 168, 0.22);
   border-radius: 14px;
@@ -1963,6 +1963,36 @@ code {
 .analysis-diff-panel {
   display: grid;
   gap: 12px;
+}
+
+.analysis-audit-details {
+  border: 1px solid rgba(129, 148, 168, 0.18);
+  border-radius: 16px;
+  background: rgba(248, 250, 252, 0.72);
+  overflow: hidden;
+}
+
+.analysis-audit-details summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  color: var(--ink-soft);
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.analysis-audit-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.analysis-audit-details[open] {
+  padding-bottom: 12px;
+}
+
+.analysis-audit-details[open] .analysis-original-panel,
+.analysis-audit-details[open] .analysis-diff-panel {
+  margin: 0 12px 12px;
 }
 
 .analysis-panel-head {
@@ -2014,7 +2044,12 @@ code {
 
 .analysis-edit-panel {
   display: grid;
-  gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.analysis-edit-section {
+  min-width: 0;
 }
 
 .analysis-diff-body {
@@ -2219,6 +2254,7 @@ code {
   .analysis-prompt-grid,
   .analysis-original-grid,
   .analysis-diff-columns,
+  .analysis-edit-panel,
   .analysis-visit-card {
     grid-template-columns: 1fr;
   }
