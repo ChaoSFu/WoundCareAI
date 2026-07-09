@@ -19,6 +19,14 @@ function initAnalysisPage() {
   let currentContext = null;
   let currentAnalysisPayload = null;
 
+  const analysisFields = [
+    ['summary', '摘要', '人工修正摘要', 4],
+    ['trend', '趋势判断', '人工修正趋势判断', 3],
+    ['risk_flags', '风险提示', '每行一条风险提示', 4],
+    ['care_suggestions', '照护建议草稿', '每行一条照护建议', 4],
+    ['follow_up_focus', '下次随访关注点', '每行一条随访关注点', 4],
+  ];
+
   function status(message) {
     statusEl.textContent = message || '';
   }
@@ -155,6 +163,17 @@ function initAnalysisPage() {
     return Array.isArray(items) ? items.filter(Boolean).join('\n') : '';
   }
 
+  function fieldText(analysis, name) {
+    const value = analysis?.[name];
+    if (Array.isArray(value)) return listText(value);
+    return String(value || '').trim();
+  }
+
+  function paragraphText(value) {
+    const text = String(value || '').trim();
+    return text ? text.split(/\n+/).map((line) => `<p>${escapeHtml(line)}</p>`).join('') : '<p class="muted">暂无</p>';
+  }
+
   function editableField(name, label, value, rows = 3) {
     return `
       <label class="analysis-edit-field">
@@ -176,6 +195,58 @@ function initAnalysisPage() {
     };
   }
 
+  function renderOriginalFields(analysis) {
+    return analysisFields.map(([name, label]) => `
+      <article class="analysis-original-field">
+        <h4>${escapeHtml(label)}</h4>
+        ${paragraphText(fieldText(analysis, name))}
+      </article>
+    `).join('');
+  }
+
+  function renderEditableFields(analysis) {
+    return analysisFields.map(([name, label, editLabel, rows]) => `
+      <section>
+        <h3>${escapeHtml(label)}</h3>
+        ${editableField(name, editLabel, fieldText(analysis, name) || (name === 'summary' ? '暂无摘要。' : ''), rows)}
+      </section>
+    `).join('');
+  }
+
+  function renderDiffRows(originalAnalysis, correctedAnalysis) {
+    const rows = analysisFields.map(([name, label]) => {
+      const before = fieldText(originalAnalysis, name);
+      const after = fieldText(correctedAnalysis, name);
+      const changed = before !== after;
+      return `
+        <article class="analysis-diff-row ${changed ? 'changed' : 'unchanged'}">
+          <div class="analysis-diff-title">
+            <strong>${escapeHtml(label)}</strong>
+            <span>${changed ? '已修改' : '无变化'}</span>
+          </div>
+          <div class="analysis-diff-columns">
+            <div>
+              <small>AI 原始内容</small>
+              <pre>${escapeHtml(before || '暂无')}</pre>
+            </div>
+            <div>
+              <small>人工修正后</small>
+              <pre>${escapeHtml(after || '暂无')}</pre>
+            </div>
+          </div>
+        </article>
+      `;
+    }).join('');
+    return rows;
+  }
+
+  function updateAnalysisDiff() {
+    if (!currentAnalysisPayload) return;
+    const diffBody = document.getElementById('analysisDiffBody');
+    if (!diffBody) return;
+    diffBody.innerHTML = renderDiffRows(currentAnalysisPayload.analysis || {}, editedAnalysisFromForm());
+  }
+
   function renderAnalysis(payload) {
     currentAnalysisPayload = payload;
     const analysis = payload.analysis || {};
@@ -192,25 +263,26 @@ function initAnalysisPage() {
       <div class="analysis-edit-hint">
         模型结果是可编辑草稿。临床人员修正后点击保存，系统会同时保留原始模型输出和人工修正版本，用于后续训练数据整理。
       </div>
-      <section>
-        <h3>摘要</h3>
-        ${editableField('summary', '人工修正摘要', analysis.summary || '暂无摘要。', 4)}
+      <section class="analysis-original-panel">
+        <div class="analysis-panel-head">
+          <h3>AI 模型原始生成</h3>
+          <span>只读</span>
+        </div>
+        <div class="analysis-original-grid">
+          ${renderOriginalFields(analysis)}
+        </div>
       </section>
-      <section>
-        <h3>趋势判断</h3>
-        ${editableField('trend', '人工修正趋势判断', analysis.trend || '暂无趋势判断。', 3)}
-      </section>
-      <section>
-        <h3>风险提示</h3>
-        ${editableField('risk_flags', '每行一条风险提示', listText(analysis.risk_flags), 4)}
-      </section>
-      <section>
-        <h3>照护建议草稿</h3>
-        ${editableField('care_suggestions', '每行一条照护建议', listText(analysis.care_suggestions), 4)}
-      </section>
-      <section>
-        <h3>下次随访关注点</h3>
-        ${editableField('follow_up_focus', '每行一条随访关注点', listText(analysis.follow_up_focus), 4)}
+      <div class="analysis-edit-panel">
+        ${renderEditableFields(analysis)}
+      </div>
+      <section class="analysis-diff-panel">
+        <div class="analysis-panel-head">
+          <h3>AI 原文 vs 人工修正 Diff</h3>
+          <span>实时对比</span>
+        </div>
+        <div id="analysisDiffBody" class="analysis-diff-body">
+          ${renderDiffRows(analysis, analysis)}
+        </div>
       </section>
       <div class="analysis-review-actions">
         <button id="analysisSaveReviewBtn" class="primary" type="button">保存人工修正</button>
@@ -324,6 +396,9 @@ function initAnalysisPage() {
   runBtn.addEventListener('click', () => runAnalysis());
   resultEl.addEventListener('click', (event) => {
     if (event.target.closest('#analysisSaveReviewBtn')) saveAnalysisReview();
+  });
+  resultEl.addEventListener('input', (event) => {
+    if (event.target.matches('[data-analysis-field]')) updateAnalysisDiff();
   });
   timelineEl.addEventListener('click', (event) => {
     const button = event.target.closest('.analysis-media-tile[data-media-url]');
