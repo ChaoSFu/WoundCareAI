@@ -1669,14 +1669,16 @@ code {
 }
 
 .analysis-control-card > .status {
-  grid-column: 1 / -1;
+  grid-column: 1;
   color: var(--muted);
   font-weight: 800;
 }
 
 .analysis-prompt-details {
-  grid-column: 1 / -1;
-  margin-top: 2px;
+  grid-column: 2;
+  justify-self: end;
+  align-self: center;
+  margin-top: 0;
 }
 
 .analysis-prompt-details summary {
@@ -1696,6 +1698,15 @@ code {
   align-items: center;
   gap: 10px;
   min-height: 38px;
+}
+
+.analysis-prompt-details[open] {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+}
+
+.analysis-prompt-details[open] summary {
+  margin-left: auto;
 }
 
 .analysis-prompt-details summary::-webkit-details-marker {
@@ -2307,6 +2318,11 @@ code {
   .analysis-control-card,
   .analysis-visit-card {
     grid-template-columns: 1fr;
+  }
+
+  .analysis-prompt-details,
+  .analysis-prompt-details[open] {
+    grid-column: 1;
   }
 }
 
