@@ -201,13 +201,17 @@ def detect_l_ruler_calibration(
             horizontal_edges.append((float(x), float(max(0, hy0 - 20) + ys.min())))
 
     used_edge_fallback = len(vertical_edges) < height * 0.08 or len(horizontal_edges) < width * 0.08
-    if used_edge_fallback:
-        raise ValueError(
-            "Unable to reliably trace ruler edges. Please use manual calibration for this image."
-        )
-
-    vertical_line = _fit_line_x_from_y(vertical_edges)
-    horizontal_line = _fit_line_y_from_x(horizontal_edges)
+    if len(vertical_edges) >= 8:
+        vertical_line = _fit_line_x_from_y(vertical_edges)
+    else:
+        # In low-contrast or shadowed captures the ruler material can still be
+        # detected while its precise edge cannot. Return a conservative
+        # editable candidate instead of failing the whole workflow.
+        vertical_line = (0.0, float(vx1))
+    if len(horizontal_edges) >= 8:
+        horizontal_line = _fit_line_y_from_x(horizontal_edges)
+    else:
+        horizontal_line = (0.0, float(hy0))
     origin_x, origin_y = _intersection(vertical_line, horizontal_line)
 
     dark_mask = (gray < 105) & (saturation < 0.55)
@@ -240,6 +244,8 @@ def detect_l_ruler_calibration(
         }
 
     quality = min(1.0, max(0.0, (v_score + h_score) / 2.0 * 0.6 + (tick_conf_x + tick_conf_y) / 2.0 * 0.4))
+    if used_edge_fallback:
+        quality *= 0.62
     quality = round(quality, 3)
     return {
         "method": "auto_l_ruler_candidate",
@@ -260,8 +266,12 @@ def detect_l_ruler_calibration(
             "tick_confidence_y": round(tick_conf_y, 3),
             "ruler_band_score_x": round(float(h_score), 3),
             "ruler_band_score_y": round(float(v_score), 3),
-            "used_edge_fallback": False,
+            "used_edge_fallback": used_edge_fallback,
             "used_tick_fallback": False,
-            "note": "Candidate only; visually confirm before measurement.",
+            "note": (
+                "Low-confidence edge fallback; visually adjust and confirm before measurement."
+                if used_edge_fallback
+                else "Candidate only; visually confirm before measurement."
+            ),
         },
     }

@@ -1001,7 +1001,10 @@ class AnnotationServerState:
 
 
 def _raise_bad_request(exc: Exception) -> None:
-    LOGGER.exception("Annotation web request failed")
+    if isinstance(exc, ValueError):
+        LOGGER.warning("Annotation web request rejected: %s", exc)
+    else:
+        LOGGER.exception("Annotation web request failed")
     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

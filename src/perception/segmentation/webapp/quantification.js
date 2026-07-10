@@ -485,8 +485,12 @@ function initQuantificationPage() {
       computeCalibration({ autoSave: false });
       draw();
       const score = candidate.quality_score != null ? ` · 识别置信 ${candidate.quality_score}` : '';
-      status(`已自动填入标尺候选点${score}，请目视确认后点击“保存标定”`);
-      showToast('已填入自动候选点，请确认后保存');
+      const edgeFallback = Boolean(candidate.detection?.used_edge_fallback);
+      const confirmHint = edgeFallback
+        ? '边缘识别不稳定，已填入低置信候选点，请拖动 O/X/Y 微调后保存'
+        : '已自动填入标尺候选点，请目视确认后点击“保存标定”';
+      status(`${confirmHint}${score}`);
+      showToast(edgeFallback ? '已填入低置信候选点，请微调后保存' : '已填入自动候选点，请确认后保存');
     } catch (err) {
       showToast(err.message || '自动识别标尺失败，请手动标定', 'error');
       status(err.message || '自动识别标尺失败，请手动标定');
