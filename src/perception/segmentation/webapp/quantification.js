@@ -13,6 +13,7 @@ function initQuantificationPage() {
   const calibrationBtn = document.getElementById('quantCalibrationBtn');
   const autoCalibrationBtn = document.getElementById('quantAutoCalibrationBtn');
   const measureBtn = document.getElementById('quantMeasureBtn');
+  const colorBtn = document.getElementById('quantColorBtn');
   const fitBtn = document.getElementById('quantFitBtn');
   const zoomOutBtn = document.getElementById('quantZoomOutBtn');
   const zoomInBtn = document.getElementById('quantZoomInBtn');
@@ -35,9 +36,20 @@ function initQuantificationPage() {
   const resultLength = document.getElementById('resultLength');
   const resultWidth = document.getElementById('resultWidth');
   const resultDownloadBtn = document.getElementById('resultDownloadBtn');
+  const tissueColorPanel = document.getElementById('tissueColorPanel');
+  const colorOverlayToggle = document.getElementById('colorOverlayToggle');
+  const colorBlackArea = document.getElementById('colorBlackArea');
+  const colorBlackRatio = document.getElementById('colorBlackRatio');
+  const colorRedArea = document.getElementById('colorRedArea');
+  const colorRedRatio = document.getElementById('colorRedRatio');
+  const colorYellowArea = document.getElementById('colorYellowArea');
+  const colorYellowRatio = document.getElementById('colorYellowRatio');
+  const colorOtherArea = document.getElementById('colorOtherArea');
+  const colorOtherRatio = document.getElementById('colorOtherRatio');
 
   let image = new Image();
   let maskImage = null;
+  let colorOverlayImage = null;
   let records = [];
   let currentIndex = 0;
   let naturalWidth = 0;
@@ -56,6 +68,7 @@ function initQuantificationPage() {
   let calibrationSaveTimer = null;
   let calibrationSaveSeq = 0;
   let currentMeasurement = null;
+  let currentTissueColorAnalysis = null;
 
   function currentRecord() {
     return records[currentIndex] || null;
@@ -96,6 +109,10 @@ function initQuantificationPage() {
     // Measure button — only show when calibration exists and not in calibration mode
     measureBtn.classList.toggle('toolbar-hidden', !hasCalib || calibMode);
     measureBtn.disabled = !hasCalib;
+
+    const canRunColor = hasCalib && !!currentMeasurement && !!currentMaskKind && !calibMode;
+    colorBtn.classList.toggle('toolbar-hidden', !canRunColor || calibMode);
+    colorBtn.disabled = !canRunColor;
   }
 
   // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
@@ -196,6 +213,12 @@ function initQuantificationPage() {
       ctx.save();
       ctx.globalAlpha = Number(opacityEl.value) / 100;
       ctx.drawImage(maskImage, 0, 0, naturalWidth, naturalHeight);
+      ctx.restore();
+    }
+    if (colorOverlayToggle?.checked && colorOverlayImage?.complete && colorOverlayImage.naturalWidth > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.78;
+      ctx.drawImage(colorOverlayImage, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
     applyCanvasDisplaySize();
@@ -533,6 +556,24 @@ function initQuantificationPage() {
     resultDownloadBtn.disabled = true;
   }
 
+  async function loadTissueColorAnalysis(imageId) {
+    colorOverlayImage = null;
+    try {
+      const resp = await fetch(`/api/tissue-color-analysis?image_id=${encodeURIComponent(imageId)}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.tissue_color_analysis) {
+          currentTissueColorAnalysis = data.tissue_color_analysis;
+          await loadColorOverlay(imageId);
+          displayTissueColorAnalysis(data.tissue_color_analysis);
+          return;
+        }
+      }
+    } catch { /* ignore */ }
+    currentTissueColorAnalysis = null;
+    tissueColorPanel.hidden = true;
+  }
+
   async function runMeasurement() {
     const record = currentRecord();
     if (!record || !currentCalibration) return;
@@ -562,6 +603,39 @@ function initQuantificationPage() {
     }
   }
 
+  async function runTissueColorAnalysis() {
+    const record = currentRecord();
+    if (!record || !currentMeasurement || !currentCalibration) return;
+    colorBtn.disabled = true;
+    colorBtn.classList.add('running');
+    colorBtn.textContent = '分析中…';
+    status('正在分析伤口 mask 内的黑 / 红 / 黄颜色区域…');
+    try {
+      const resp = await fetch('/api/tissue-color-analysis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_id: record.image_id, mask_kind: currentMaskKind || 'web_refined' }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '颜色分区失败');
+      const result = await resp.json();
+      currentTissueColorAnalysis = result;
+      await loadColorOverlay(record.image_id);
+      displayTissueColorAnalysis(result);
+      draw();
+      markCurrentRecordColorAnalyzed();
+      showToast('颜色分区完成');
+      status(`${record.image_id} · 颜色分区已保存 · 缩放 ${Math.round(zoomScale * 100)}%`);
+    } catch (err) {
+      showToast(err.message || '颜色分区失败', 'error');
+      status(err.message || '颜色分区失败');
+    } finally {
+      colorBtn.disabled = false;
+      colorBtn.classList.remove('running');
+      colorBtn.textContent = '颜色分区';
+      updateToolbarButtons();
+    }
+  }
+
   function displayMeasurement(result) {
     const m = result.measurement || result;
     const c = result.calibration || currentCalibration || {};
@@ -571,7 +645,47 @@ function initQuantificationPage() {
     resultWidth.textContent = (m.max_width_cm ?? '—').toString();
     resultPanel.hidden = false;
     resultDownloadBtn.disabled = false;
-    resultDownloadBtn._data = result;
+    resultDownloadBtn._data = buildDownloadPayload();
+  }
+
+  async function loadColorOverlay(imageId) {
+    return new Promise((resolve) => {
+      const nextOverlay = new Image();
+      nextOverlay.onload = () => { colorOverlayImage = nextOverlay; resolve(); };
+      nextOverlay.onerror = () => { colorOverlayImage = null; resolve(); };
+      nextOverlay.src = `/tissue-color-overlay?image_id=${encodeURIComponent(imageId)}&t=${Date.now()}`;
+    });
+  }
+
+  function displayTissueColorAnalysis(result) {
+    const analysis = result.analysis || result;
+    const regions = analysis.regions || {};
+    setColorMetric(colorBlackArea, colorBlackRatio, regions.black);
+    setColorMetric(colorRedArea, colorRedRatio, regions.red);
+    setColorMetric(colorYellowArea, colorYellowRatio, regions.yellow);
+    setColorMetric(colorOtherArea, colorOtherRatio, regions.other);
+    tissueColorPanel.hidden = false;
+    resultDownloadBtn.disabled = false;
+    resultDownloadBtn._data = buildDownloadPayload();
+  }
+
+  function setColorMetric(areaEl, ratioEl, region) {
+    areaEl.textContent = region?.area_cm2 != null ? String(region.area_cm2) : '—';
+    ratioEl.textContent = region?.ratio != null ? `${Math.round(Number(region.ratio) * 1000) / 10}%` : '—';
+  }
+
+  function buildDownloadPayload() {
+    return {
+      measurement: currentMeasurement,
+      tissue_color_analysis: currentTissueColorAnalysis,
+    };
+  }
+
+  function markCurrentRecordColorAnalyzed() {
+    const record = currentRecord();
+    if (!record) return;
+    record.has_tissue_color_analysis = true;
+    renderRecords();
   }
 
   // ── Image / mask loading ───────────────────────────────────────────────────────
@@ -601,6 +715,7 @@ function initQuantificationPage() {
       if (record.has_web_refined_mask) badgeItems.push('精修');
       if (record.has_calibration) badgeItems.push('已标定');
       if (record.has_measurement) badgeItems.push('已测量');
+      if (record.has_tissue_color_analysis) badgeItems.push('已分区');
       if (badgeItems.length) {
         const statusWrap = document.createElement('span');
         statusWrap.className = 'record-badges';
@@ -656,11 +771,15 @@ function initQuantificationPage() {
     calibSaveBtn.textContent = '保存标定';
     calibSaveBtn.disabled = true;
     currentMeasurement = null;
+    currentTissueColorAnalysis = null;
+    colorOverlayImage = null;
     resultPanel.hidden = true;
+    tissueColorPanel.hidden = true;
     resultDownloadBtn.disabled = true;
 
     await loadCalibration(record.image_id);
     await loadMeasurement(record.image_id);
+    await loadTissueColorAnalysis(record.image_id);
 
     image = new Image();
     image.onload = async () => {
@@ -697,6 +816,7 @@ function initQuantificationPage() {
   });
   autoCalibrationBtn.addEventListener('click', runAutoCalibration);
   measureBtn.addEventListener('click', runMeasurement);
+  colorBtn.addEventListener('click', runTissueColorAnalysis);
 
   calibOriginBtn.addEventListener('click', () => setCalibSubMode('O'));
   calibXBtn.addEventListener('click', () => setCalibSubMode('X'));
@@ -779,6 +899,8 @@ function initQuantificationPage() {
     draw();
   });
 
+  colorOverlayToggle.addEventListener('input', draw);
+
   resultDownloadBtn.addEventListener('click', () => {
     const data = resultDownloadBtn._data || currentMeasurement;
     if (!data) return;
@@ -786,7 +908,7 @@ function initQuantificationPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${currentRecord()?.image_id || 'measurement'}_measurement.json`;
+    a.download = `${currentRecord()?.image_id || 'measurement'}_quantification.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('JSON 已下载');

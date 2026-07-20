@@ -166,8 +166,10 @@ def audit_record(
 
     calibration_path = quant_dir / "calibrations" / f"{record.image_id}.json"
     measurement_path = quant_dir / "measurements" / f"{record.image_id}.json"
+    tissue_color_path = quant_dir / "tissue_color_analysis" / f"{record.image_id}.json"
     calibration_exists = path_exists(str(calibration_path), storage_root)
     measurement_exists = path_exists(str(measurement_path), storage_root)
+    tissue_color_exists = path_exists(str(tissue_color_path), storage_root)
     review_paths = reviews.get((identity["patient_id"], identity["wound_id"]), [])
 
     issues: list[str] = []
@@ -185,6 +187,8 @@ def audit_record(
         issues.append("missing_calibration")
     if calibration_exists and not measurement_exists:
         issues.append("missing_measurement")
+    if measurement_exists and not tissue_color_exists:
+        issues.append("missing_tissue_color_analysis")
 
     return {
         **identity,
@@ -199,9 +203,11 @@ def audit_record(
         "refined_mask_path": str(refined_path),
         "has_calibration": calibration_exists,
         "has_measurement": measurement_exists,
+        "has_tissue_color_analysis": tissue_color_exists,
         "llm_review_count": len(review_paths),
         "segmentation_train_ready": image_exists and refined_exists and bool(record.split),
         "quantification_ready": image_exists and refined_exists and calibration_exists and measurement_exists,
+        "tissue_color_ready": image_exists and refined_exists and calibration_exists and measurement_exists and tissue_color_exists,
         "llm_review_ready": bool(review_paths),
         "issues": issues,
     }
@@ -227,6 +233,7 @@ def summarize(rows: list[dict[str, Any]], prompts_path: Path, manifest_path: Pat
         "split_counts": dict(sorted(splits.items())),
         "segmentation_train_ready_count": sum(bool(row["segmentation_train_ready"]) for row in rows),
         "quantification_ready_count": sum(bool(row["quantification_ready"]) for row in rows),
+        "tissue_color_ready_count": sum(bool(row["tissue_color_ready"]) for row in rows),
         "llm_review_ready_count": sum(bool(row["llm_review_ready"]) for row in rows),
         "issue_counts": dict(sorted(issue_counts.items())),
     }
@@ -256,9 +263,11 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         "has_refined_mask",
         "has_calibration",
         "has_measurement",
+        "has_tissue_color_analysis",
         "llm_review_count",
         "segmentation_train_ready",
         "quantification_ready",
+        "tissue_color_ready",
         "llm_review_ready",
         "issues",
     ]

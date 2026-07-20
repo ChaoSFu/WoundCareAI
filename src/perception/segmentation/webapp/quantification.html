@@ -12,7 +12,7 @@
     <div class="header-copy">
       <div class="eyebrow">AI-Enabled Wound Quantification</div>
       <h1>伤口定量分析工作台</h1>
-      <div class="hint">半自动双轴标尺标定 → 几何定量计算（面积 / 周长 / 长宽）→ 结构化结果输出。</div>
+      <div class="hint">半自动双轴标尺标定 → 几何定量计算（面积 / 周长 / 长宽）→ 黑红黄颜色分区 → 结构化结果输出。</div>
     </div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill" href="/">项目总览</a>
@@ -38,6 +38,7 @@
           <button id="quantCalibrationBtn">标尺标定</button>
           <button id="quantAutoCalibrationBtn">自动识别标尺</button>
           <button id="quantMeasureBtn" disabled>执行定量计算</button>
+          <button id="quantColorBtn" disabled>颜色分区</button>
           <span class="toolbar-sep"></span>
           <button id="quantFitBtn">适配窗口</button>
           <button id="quantZoomOutBtn">缩小</button>
@@ -87,6 +88,41 @@
             <div class="result-strip-label">最大宽度 <span class="result-strip-unit">cm</span></div>
           </div>
           <button id="resultDownloadBtn" class="primary" disabled>下载 JSON</button>
+        </div>
+
+        <div id="tissueColorPanel" class="tissue-color-panel" hidden>
+          <div class="tissue-color-head">
+            <div>
+              <div class="tissue-color-title">伤口颜色分区</div>
+              <div class="tissue-color-note">仅统计精修 mask 内像素，作为黑 / 红 / 黄区域面积变化的辅助量化。</div>
+            </div>
+            <label class="color-overlay-toggle">
+              <input id="colorOverlayToggle" type="checkbox" checked />
+              显示叠加
+            </label>
+          </div>
+          <div class="tissue-color-grid">
+            <div class="color-metric black">
+              <span class="color-dot"></span>
+              <b id="colorBlackArea">—</b>
+              <small>黑色 cm² · <span id="colorBlackRatio">—</span></small>
+            </div>
+            <div class="color-metric red">
+              <span class="color-dot"></span>
+              <b id="colorRedArea">—</b>
+              <small>红色 cm² · <span id="colorRedRatio">—</span></small>
+            </div>
+            <div class="color-metric yellow">
+              <span class="color-dot"></span>
+              <b id="colorYellowArea">—</b>
+              <small>黄色 cm² · <span id="colorYellowRatio">—</span></small>
+            </div>
+            <div class="color-metric other">
+              <span class="color-dot"></span>
+              <b id="colorOtherArea">—</b>
+              <small>其他 cm² · <span id="colorOtherRatio">—</span></small>
+            </div>
+          </div>
         </div>
       </section>
     </main>

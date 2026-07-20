@@ -238,6 +238,9 @@ class AnnotationServerState:
             measurement = self.load_measurement(image_id)
             if measurement is not None:
                 self.clinical_db.save_measurement(measurement)
+            tissue_color = self.load_tissue_color_analysis(image_id)
+            if tissue_color is not None:
+                self.clinical_db.save_tissue_color_analysis(tissue_color)
         review_dir = self.quant_dir / "llm_report_reviews"
         if review_dir.exists():
             for review_path in sorted(review_dir.glob("*.json")):
@@ -287,6 +290,7 @@ class AnnotationServerState:
                 "has_sam2_polygon": self.polygon_path_for(record.image_id, "sam2", require_exists=False).exists(),
                 "has_calibration": self._calibration_path(record.image_id).exists(),
                 "has_measurement": self._measurement_path(record.image_id).exists(),
+                "has_tissue_color_analysis": self._tissue_color_analysis_path(record.image_id).exists(),
                 "is_imported": is_imported,
                 "can_delete": is_imported,
                 "source_filename": image_path.name,
@@ -337,6 +341,10 @@ class AnnotationServerState:
             image_id = str(item["image_id"])
             measurement_payload = self.load_measurement(image_id)
             measurement = (measurement_payload or {}).get("measurement") if measurement_payload else None
+            tissue_color_payload = self.load_tissue_color_analysis(image_id)
+            tissue_color_analysis = (
+                (tissue_color_payload or {}).get("analysis") if tissue_color_payload else None
+            )
             has_web_refined_mask = bool(item.get("has_web_refined_mask"))
             has_refined_mask = bool(item.get("has_refined_mask"))
             image_query = urlencode({"image_id": image_id})
@@ -377,7 +385,9 @@ class AnnotationServerState:
                 "has_refined_mask": has_web_refined_mask or has_refined_mask,
                 "has_calibration": bool(item.get("has_calibration")),
                 "has_measurement": bool(item.get("has_measurement")),
+                "has_tissue_color_analysis": bool(item.get("has_tissue_color_analysis")),
                 "measurement": measurement,
+                "tissue_color_analysis": tissue_color_analysis,
                 "media": media,
             })
         measured = [item for item in timeline if item.get("measurement")]
@@ -570,6 +580,12 @@ class AnnotationServerState:
     def _measurement_path(self, image_id: str) -> Path:
         return self.quant_dir / "measurements" / f"{image_id}.json"
 
+    def _tissue_color_analysis_path(self, image_id: str) -> Path:
+        return self.quant_dir / "tissue_color_analysis" / f"{image_id}.json"
+
+    def _tissue_color_overlay_path(self, image_id: str) -> Path:
+        return self.quant_dir / "tissue_color_overlays" / f"{image_id}.png"
+
     def _calibration_candidate_path(self, candidate_id: str) -> Path:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate_id)
         return self.quant_dir / "calibration_candidates" / f"{safe_id}.json"
@@ -654,6 +670,13 @@ class AnnotationServerState:
         with path.open("r", encoding="utf-8") as fh:
             return json.load(fh)
 
+    def load_tissue_color_analysis(self, image_id: str) -> dict[str, object] | None:
+        path = self._tissue_color_analysis_path(image_id)
+        if not path.exists():
+            return None
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+
     def compute_and_save_measurement(self, image_id: str, mask_kind: str) -> dict[str, object]:
         try:
             import numpy as np
@@ -694,6 +717,69 @@ class AnnotationServerState:
         self._sync_clinical_db(
             f"measurement {image_id}",
             lambda db: db.save_measurement(result),
+        )
+        return result
+
+    def compute_and_save_tissue_color_analysis(self, image_id: str, mask_kind: str) -> dict[str, object]:
+        try:
+            import numpy as np
+            from PIL import Image as PILImage
+        except ImportError as exc:
+            raise RuntimeError("numpy and Pillow are required for tissue color analysis.") from exc
+        from ..color_analysis import (
+            analyze_wound_color_regions,
+            build_color_overlay,
+            classify_wound_color_masks,
+        )
+
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        calibration = self.load_calibration(image_id)
+        if calibration is None:
+            raise ValueError(f"No calibration for {image_id}. Please calibrate first.")
+
+        image_path = self.image_path_for(image_id)
+        mask_path = self.mask_path_for(image_id, mask_kind)
+        image_img = PILImage.open(image_path).convert("RGB")
+        mask_img = PILImage.open(mask_path).convert("L")
+        if mask_img.size != image_img.size:
+            mask_img = mask_img.resize(image_img.size, resample=PILImage.Resampling.NEAREST)
+
+        image_array = np.array(image_img)
+        mask_array = np.array(mask_img) > 127
+        analysis = analyze_wound_color_regions(
+            image_array,
+            mask_array,
+            float(calibration["scale_x_mm_per_pixel"]),
+            float(calibration["scale_y_mm_per_pixel"]),
+        )
+        region_masks = classify_wound_color_masks(image_array, mask_array)
+        overlay_array = build_color_overlay(mask_array.shape, region_masks)
+        overlay_path = self._tissue_color_overlay_path(image_id)
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.fromarray(overlay_array, mode="RGBA").save(overlay_path)
+
+        result: dict[str, object] = {
+            "image_id": image_id,
+            "mask_kind": mask_kind,
+            "image_path": str(image_path),
+            "mask_path": str(mask_path),
+            "overlay_path": str(overlay_path),
+            "analysis": analysis,
+            "calibration": calibration,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "note": "Color labels are image-derived auxiliary regions inside the wound mask; they are not clinical diagnoses.",
+        }
+        path = self._tissue_color_analysis_path(image_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            json.dump(result, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            tmp = Path(fh.name)
+        tmp.replace(path)
+        self._sync_clinical_db(
+            f"tissue color analysis {image_id}",
+            lambda db: db.save_tissue_color_analysis(result),
         )
         return result
 
@@ -1246,6 +1332,29 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(result)
+
+    @app.get("/api/tissue-color-analysis")
+    def get_tissue_color_analysis(image_id: str) -> JSONResponse:
+        analysis = state.load_tissue_color_analysis(image_id)
+        return JSONResponse({"image_id": image_id, "tissue_color_analysis": analysis})
+
+    @app.post("/api/tissue-color-analysis")
+    async def run_tissue_color_analysis(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            image_id = str(payload["image_id"])
+            mask_kind = str(payload.get("mask_kind", "web_refined"))
+            result = state.compute_and_save_tissue_color_analysis(image_id, mask_kind)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
+
+    @app.get("/tissue-color-overlay")
+    def get_tissue_color_overlay(image_id: str) -> FileResponse:
+        overlay_path = state._tissue_color_overlay_path(image_id)
+        if not overlay_path.exists():
+            raise HTTPException(status_code=404, detail=f"No tissue color overlay for {image_id}")
+        return FileResponse(overlay_path)
 
     @app.get("/polygon")
     def get_polygon(image_id: str, kind: str = "sam2") -> JSONResponse:

@@ -776,6 +776,13 @@ code {
   header {
     grid-template-columns: 1fr;
   }
+  .tissue-color-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tissue-color-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
 }
 
 .import-trigger {
@@ -1219,6 +1226,103 @@ code {
   background: var(--line-strong);
   flex-shrink: 0;
 }
+
+.tissue-color-panel {
+  flex-shrink: 0;
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(15, 159, 110, 0.22);
+  background:
+    linear-gradient(135deg, rgba(239, 252, 246, 0.86), rgba(255, 255, 255, 0.92)),
+    radial-gradient(circle at 18% 12%, rgba(250, 204, 21, 0.12), transparent 28%);
+}
+
+.tissue-color-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+}
+
+.tissue-color-title {
+  font-size: 14px;
+  font-weight: 850;
+  color: var(--ink);
+}
+
+.tissue-color-note {
+  margin-top: 3px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-soft);
+}
+
+.color-overlay-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 159, 110, 0.2);
+  background: rgba(255,255,255,0.86);
+  color: var(--green-dark);
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.color-overlay-toggle input {
+  accent-color: var(--green);
+}
+
+.tissue-color-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.color-metric {
+  position: relative;
+  min-width: 0;
+  padding: 12px 12px 10px 36px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: rgba(255,255,255,0.82);
+}
+
+.color-dot {
+  position: absolute;
+  left: 13px;
+  top: 15px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px rgba(15, 23, 42, 0.04);
+}
+
+.color-metric b {
+  display: block;
+  font-size: 18px;
+  line-height: 1;
+  font-weight: 850;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.color-metric small {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.color-metric.black .color-dot { background: #1f2937; }
+.color-metric.red .color-dot { background: #ef4444; }
+.color-metric.yellow .color-dot { background: #facc15; }
+.color-metric.other .color-dot { background: #14b8a6; }
 
 /* ── Data management page ────────────────────────────────────────────────── */
 

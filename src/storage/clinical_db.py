@@ -133,6 +133,27 @@ CREATE TABLE IF NOT EXISTS measurements (
     measured_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS tissue_color_analyses (
+    id BIGSERIAL PRIMARY KEY,
+    image_id TEXT NOT NULL REFERENCES wound_images(id) ON DELETE CASCADE,
+    mask_id BIGINT REFERENCES masks(id) ON DELETE SET NULL,
+    calibration_id BIGINT REFERENCES calibrations(id) ON DELETE SET NULL,
+    method TEXT NOT NULL,
+    source_key TEXT,
+    wound_area_cm2 DOUBLE PRECISION NOT NULL,
+    black_area_cm2 DOUBLE PRECISION NOT NULL,
+    red_area_cm2 DOUBLE PRECISION NOT NULL,
+    yellow_area_cm2 DOUBLE PRECISION NOT NULL,
+    other_area_cm2 DOUBLE PRECISION NOT NULL,
+    black_ratio DOUBLE PRECISION NOT NULL,
+    red_ratio DOUBLE PRECISION NOT NULL,
+    yellow_ratio DOUBLE PRECISION NOT NULL,
+    other_ratio DOUBLE PRECISION NOT NULL,
+    overlay_uri TEXT,
+    analysis_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    analyzed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS llm_report_reviews (
     id TEXT PRIMARY KEY,
     patient_id TEXT REFERENCES patients(id) ON DELETE SET NULL,
@@ -154,6 +175,7 @@ CREATE TABLE IF NOT EXISTS llm_report_reviews (
 CREATE INDEX IF NOT EXISTS idx_wound_images_patient_visit ON wound_images(patient_id, visit_id);
 CREATE INDEX IF NOT EXISTS idx_wound_images_wound_visit ON wound_images(wound_id, visit_id);
 CREATE INDEX IF NOT EXISTS idx_measurements_image_time ON measurements(image_id, measured_at);
+CREATE INDEX IF NOT EXISTS idx_tissue_color_analyses_image_time ON tissue_color_analyses(image_id, analyzed_at);
 CREATE INDEX IF NOT EXISTS idx_visits_patient_date ON visits(patient_id, visit_date);
 CREATE INDEX IF NOT EXISTS idx_llm_report_reviews_patient_wound_time ON llm_report_reviews(patient_id, wound_id, created_at);
 
@@ -162,8 +184,10 @@ ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS method TEXT;
 ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS auto_candidate_id TEXT;
 ALTER TABLE calibrations ADD COLUMN IF NOT EXISTS detection_metadata JSONB;
 ALTER TABLE measurements ADD COLUMN IF NOT EXISTS source_key TEXT;
+ALTER TABLE tissue_color_analyses ADD COLUMN IF NOT EXISTS source_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calibrations_source_key ON calibrations(source_key) WHERE source_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_measurements_source_key ON measurements(source_key) WHERE source_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tissue_color_analyses_source_key ON tissue_color_analyses(source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_calibration_candidates_image_time ON calibration_candidates(image_id, created_at);
 """
 
@@ -393,6 +417,54 @@ class ClinicalDatabase:
                     float(measurement["max_width_cm"]),
                     result.get("timestamp") or datetime.now().isoformat(timespec="seconds"),
                     self._source_key("measurement", image_id, result),
+                ),
+            )
+            conn.commit()
+
+    def save_tissue_color_analysis(self, result: dict[str, Any]) -> None:
+        analysis = result["analysis"]
+        regions = analysis["regions"]
+        image_id = str(result["image_id"])
+        mask_kind = str(result.get("mask_kind", ""))
+        with self._connect() as conn:
+            mask_id = conn.execute(
+                "SELECT id FROM masks WHERE image_id = %s AND mask_type = %s",
+                (image_id, mask_kind),
+            ).fetchone()
+            calibration_id = conn.execute(
+                "SELECT id FROM calibrations WHERE image_id = %s ORDER BY created_at DESC LIMIT 1",
+                (image_id,),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO tissue_color_analyses (
+                    image_id, mask_id, calibration_id, method, source_key,
+                    wound_area_cm2,
+                    black_area_cm2, red_area_cm2, yellow_area_cm2, other_area_cm2,
+                    black_ratio, red_ratio, yellow_ratio, other_ratio,
+                    overlay_uri, analysis_payload, analyzed_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (source_key) WHERE source_key IS NOT NULL DO NOTHING
+                """,
+                (
+                    image_id,
+                    mask_id[0] if mask_id else None,
+                    calibration_id[0] if calibration_id else None,
+                    str(analysis.get("method") or "hsv_anchor_wound_mask_v1"),
+                    self._source_key("tissue_color_analysis", image_id, result),
+                    float(analysis["wound_area_cm2"]),
+                    float(regions["black"]["area_cm2"]),
+                    float(regions["red"]["area_cm2"]),
+                    float(regions["yellow"]["area_cm2"]),
+                    float(regions["other"]["area_cm2"]),
+                    float(regions["black"]["ratio"]),
+                    float(regions["red"]["ratio"]),
+                    float(regions["yellow"]["ratio"]),
+                    float(regions["other"]["ratio"]),
+                    self.storage_uri(result.get("overlay_path")),
+                    self._json(result),
+                    result.get("timestamp") or datetime.now().isoformat(timespec="seconds"),
                 ),
             )
             conn.commit()

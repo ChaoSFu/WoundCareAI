@@ -43,6 +43,11 @@ Measurements produced later by segmentation refinement, ruler calibration, and
 quantification attach back to the same `wound_images` row. This enables
 longitudinal queries by patient, wound, and visit date.
 
+Color-region analysis also attaches to the same image row after a refined mask
+and calibration are available. It stores black, red, yellow, and other-region
+areas/ratios inside the wound mask so longitudinal recovery models can compare
+tissue-color composition over time.
+
 ## Annotation Readiness
 
 For downstream training, the project treats different artifacts as different
@@ -59,6 +64,10 @@ levels of supervision:
   training label.
 - Calibration and measurement: required for wound area, perimeter, length, and
   width trend analysis.
+- Tissue color analysis: black/red/yellow/other region area and ratio computed
+  inside the refined wound mask. The first implementation is an auditable
+  image-color classifier, not a clinical diagnosis; it can later be replaced or
+  calibrated with clinician-reviewed labels.
 - LLM report review: original model output plus clinician correction. This is
   the preferred supervised signal for later report-model fine-tuning.
 
@@ -78,6 +87,8 @@ Key readiness fields:
   row has a patient-level split.
 - `quantification_ready`: image, refined mask, calibration, and measurement are
   all available.
+- `tissue_color_ready`: quantification is ready and color-region analysis has
+  been saved.
 - `llm_review_ready`: at least one saved clinician review exists for the
   patient/wound pair.
 
@@ -96,6 +107,8 @@ data/processed/segmentation/refined_masks_web/
 data/processed/segmentation/refined_polygons_web/
 data/processed/quantification/calibrations/
 data/processed/quantification/measurements/
+data/processed/quantification/tissue_color_analysis/
+data/processed/quantification/tissue_color_overlays/
 data/processed/quantification/llm_report_reviews/
 data/processed/datasets/segmentation/{version}/
 data/processed/datasets/llm_reviews/{version}/
