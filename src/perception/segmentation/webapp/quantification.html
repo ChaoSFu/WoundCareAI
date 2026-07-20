@@ -62,6 +62,13 @@
         </div>
 
         <div id="quantStatus" class="status"></div>
+        <div id="quantViewSwitcher" class="quant-view-switcher" aria-label="主展示视图">
+          <span>主视图</span>
+          <button type="button" class="active" data-view-mode="combined">综合叠加</button>
+          <button type="button" data-view-mode="original">原图</button>
+          <button type="button" data-view-mode="mask">精修 mask</button>
+          <button type="button" data-view-mode="color">颜色分区</button>
+        </div>
         <div class="canvas-wrap">
           <canvas id="quantCanvas"></canvas>
           <canvas id="quantOverlayCanvas" class="quant-canvas-overlay" aria-hidden="true"></canvas>
@@ -94,29 +101,8 @@
           <div class="tissue-color-head">
             <div>
               <div class="tissue-color-title">伤口颜色分区</div>
-              <div class="tissue-color-note">仅统计精修 mask 内像素，作为黑 / 红 / 黄区域面积变化的辅助量化。</div>
+              <div class="tissue-color-note">RYB 分类仅统计精修 mask 内像素：红色偏修复/增生，黄色提示腐肉/渗出或炎症风险，黑色提示坏死/焦痂与血供复核。</div>
             </div>
-            <label class="color-overlay-toggle">
-              <input id="colorOverlayToggle" type="checkbox" checked />
-              显示叠加
-            </label>
-          </div>
-          <div id="tissueColorCompare" class="tissue-color-compare" aria-label="颜色分区对比">
-            <a id="colorOriginalLink" class="tissue-preview-card" target="_blank" rel="noopener">
-              <img id="colorOriginalPreview" alt="原图预览" />
-              <span>原图</span>
-            </a>
-            <a id="colorMaskLink" class="tissue-preview-card" target="_blank" rel="noopener">
-              <img id="colorMaskPreview" alt="精修 mask 预览" />
-              <span>精修 mask</span>
-            </a>
-            <a id="colorOverlayLink" class="tissue-preview-card tissue-preview-overlay" target="_blank" rel="noopener">
-              <div class="tissue-preview-stack">
-                <img id="colorOverlayBasePreview" alt="颜色分区原图底图" />
-                <img id="colorOverlayPreview" alt="颜色分区叠加预览" />
-              </div>
-              <span>颜色分区</span>
-            </a>
           </div>
           <div class="tissue-color-grid">
             <div class="color-metric black">

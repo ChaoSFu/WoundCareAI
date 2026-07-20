@@ -45,8 +45,12 @@ longitudinal queries by patient, wound, and visit date.
 
 Color-region analysis also attaches to the same image row after a refined mask
 and calibration are available. It stores black, red, yellow, and other-region
-areas/ratios inside the wound mask so longitudinal recovery models can compare
-tissue-color composition over time.
+areas/ratios inside the wound mask using the RYB wound-bed color classification:
+red is usually associated with active perfused tissue such as granulation or
+new epithelium, yellow with slough/fibrin/exudate or possible inflammatory
+burden, and black with necrosis or dry eschar that requires blood-supply review.
+These fields support longitudinal tissue-color comparison and clinician review;
+they are not standalone diagnoses.
 
 ## Annotation Readiness
 
@@ -64,10 +68,10 @@ levels of supervision:
   training label.
 - Calibration and measurement: required for wound area, perimeter, length, and
   width trend analysis.
-- Tissue color analysis: black/red/yellow/other region area and ratio computed
-  inside the refined wound mask. The first implementation is an auditable
-  image-color classifier, not a clinical diagnosis; it can later be replaced or
-  calibrated with clinician-reviewed labels.
+- Tissue color analysis: RYB black/red/yellow/other region area and ratio
+  computed inside the refined wound mask. The first implementation is an
+  auditable image-color classifier, not a clinical diagnosis; it can later be
+  replaced or calibrated with clinician-reviewed labels.
 - LLM report review: original model output plus clinician correction. This is
   the preferred supervised signal for later report-model fine-tuning.
 

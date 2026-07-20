@@ -19,6 +19,13 @@ REGION_LABELS: dict[str, str] = {
     "other": "其他/不确定",
 }
 
+RYB_CLINICAL_BASIS: dict[str, str] = {
+    "red": "红色通常代表血供较好、具有活性的组织，常见为健康肉芽组织或新生上皮，提示创面处于修复、增生阶段。",
+    "yellow": "黄色多代表失活组织、纤维蛋白性腐肉、较多渗出物或脓性分泌物，可能提示炎症、细菌负荷增加或感染，需要进一步清创和评估。",
+    "black": "黑色通常代表坏死组织或干性焦痂，提示组织缺血、失活程度较重，通常需要评估血供后决定是否清创。",
+    "other": "其他/不确定区域仅表示当前图像规则无法稳定归入红、黄、黑三类，需结合原图和临床记录复核。",
+}
+
 
 def analyze_wound_color_regions(
     image_rgb: np.ndarray,
@@ -70,6 +77,7 @@ def analyze_wound_color_regions(
         pixel_count = int(np.sum(region_mask))
         regions[key] = {
             "label": REGION_LABELS[key],
+            "clinical_basis": RYB_CLINICAL_BASIS[key],
             "pixel_count": pixel_count,
             "area_cm2": round(pixel_count * pixel_area_cm2, 4),
             "ratio": round(pixel_count / wound_pixel_count, 4),
@@ -79,6 +87,8 @@ def analyze_wound_color_regions(
     wound_area_cm2 = round(wound_pixel_count * pixel_area_cm2, 4)
     return {
         "method": "hsv_anchor_wound_mask_v1",
+        "classification_system": "RYB wound bed color classification",
+        "clinical_basis": RYB_CLINICAL_BASIS,
         "wound_pixel_count": wound_pixel_count,
         "wound_area_cm2": wound_area_cm2,
         "regions": regions,

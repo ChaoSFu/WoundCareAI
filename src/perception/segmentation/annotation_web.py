@@ -768,7 +768,10 @@ class AnnotationServerState:
             "analysis": analysis,
             "calibration": calibration,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "note": "Color labels are image-derived auxiliary regions inside the wound mask; they are not clinical diagnoses.",
+            "note": (
+                "RYB color labels are image-derived auxiliary regions inside the wound mask. "
+                "They support wound-bed documentation and longitudinal comparison, but are not clinical diagnoses."
+            ),
         }
         path = self._tissue_color_analysis_path(image_id)
         path.parent.mkdir(parents=True, exist_ok=True)

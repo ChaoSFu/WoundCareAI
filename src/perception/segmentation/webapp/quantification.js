@@ -17,6 +17,7 @@ function initQuantificationPage() {
   const fitBtn = document.getElementById('quantFitBtn');
   const zoomOutBtn = document.getElementById('quantZoomOutBtn');
   const zoomInBtn = document.getElementById('quantZoomInBtn');
+  const viewSwitcher = document.getElementById('quantViewSwitcher');
 
   // Calibration toolbar
   const calibToolbar = document.getElementById('calibrationToolbar');
@@ -37,14 +38,6 @@ function initQuantificationPage() {
   const resultWidth = document.getElementById('resultWidth');
   const resultDownloadBtn = document.getElementById('resultDownloadBtn');
   const tissueColorPanel = document.getElementById('tissueColorPanel');
-  const colorOverlayToggle = document.getElementById('colorOverlayToggle');
-  const colorOriginalLink = document.getElementById('colorOriginalLink');
-  const colorOriginalPreview = document.getElementById('colorOriginalPreview');
-  const colorMaskLink = document.getElementById('colorMaskLink');
-  const colorMaskPreview = document.getElementById('colorMaskPreview');
-  const colorOverlayLink = document.getElementById('colorOverlayLink');
-  const colorOverlayBasePreview = document.getElementById('colorOverlayBasePreview');
-  const colorOverlayPreview = document.getElementById('colorOverlayPreview');
   const colorBlackArea = document.getElementById('colorBlackArea');
   const colorBlackRatio = document.getElementById('colorBlackRatio');
   const colorRedArea = document.getElementById('colorRedArea');
@@ -64,6 +57,7 @@ function initQuantificationPage() {
   let zoomScale = 1;
   let fitScale = 1;
   let currentMaskKind = '';
+  let viewMode = 'combined';
 
   // Calibration state
   let calibMode = false;
@@ -76,6 +70,12 @@ function initQuantificationPage() {
   let calibrationSaveSeq = 0;
   let currentMeasurement = null;
   let currentTissueColorAnalysis = null;
+  const rybClinicalBasis = {
+    black: '黑色通常代表坏死组织或干性焦痂，提示组织缺血、失活程度较重，通常需要评估血供后决定是否清创。',
+    red: '红色通常代表血供较好、具有活性的组织，常见为健康肉芽组织或新生上皮，提示创面处于修复、增生阶段。',
+    yellow: '黄色多代表失活组织、纤维蛋白性腐肉、较多渗出物或脓性分泌物，可能提示炎症、细菌负荷增加或感染，需要进一步清创和评估。',
+    other: '其他/不确定区域仅表示当前图像规则无法稳定归入红、黄、黑三类，需结合原图和临床记录复核。',
+  };
 
   function currentRecord() {
     return records[currentIndex] || null;
@@ -113,6 +113,49 @@ function initQuantificationPage() {
     return !!currentCalibration && !!currentMeasurement && !!activeQuantMaskKind() && !calibMode;
   }
 
+  function viewModeLabel(mode = viewMode) {
+    return {
+      combined: '综合叠加',
+      original: '原图',
+      mask: '精修 mask',
+      color: '颜色分区',
+    }[mode] || '主视图';
+  }
+
+  function canUseViewMode(mode) {
+    if (mode === 'original') return true;
+    if (mode === 'mask' || mode === 'combined') return !!activeQuantMaskKind();
+    if (mode === 'color') return !!currentTissueColorAnalysis && !!colorOverlayImage;
+    return false;
+  }
+
+  function updateViewSwitcher() {
+    if (!viewSwitcher) return;
+    viewSwitcher.querySelectorAll('[data-view-mode]').forEach((btn) => {
+      const mode = btn.dataset.viewMode;
+      const enabled = canUseViewMode(mode);
+      btn.disabled = !enabled;
+      btn.classList.toggle('active', mode === viewMode);
+      if (!enabled) {
+        btn.title = mode === 'color'
+          ? '完成颜色分区后可查看'
+          : '需要先加载精修 mask';
+      } else {
+        btn.removeAttribute('title');
+      }
+    });
+  }
+
+  function setViewMode(mode, { announce = true } = {}) {
+    if (!canUseViewMode(mode)) return;
+    viewMode = mode;
+    draw();
+    updateViewSwitcher();
+    if (announce) {
+      status(`${currentRecord()?.image_id || ''} · ${viewModeLabel()} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    }
+  }
+
   /** Show/hide toolbar buttons based on current step context. */
   function updateToolbarButtons() {
     const hasCalib = !!currentCalibration;
@@ -128,6 +171,7 @@ function initQuantificationPage() {
     const canRunColor = canRunTissueColorAnalysis();
     colorBtn.classList.toggle('toolbar-hidden', !canRunColor || calibMode);
     colorBtn.disabled = !canRunColor;
+    updateViewSwitcher();
   }
 
   // ── Canvas zoom / fit ─────────────────────────────────────────────────────────
@@ -173,7 +217,7 @@ function initQuantificationPage() {
       wrap.scrollLeft = Math.max(0, canvas.width * zoomScale * ratioX - wrap.clientWidth / 2);
       wrap.scrollTop = Math.max(0, canvas.height * zoomScale * ratioY - wrap.clientHeight / 2);
     }
-    status(`${currentRecord()?.image_id || ''} · ${currentMaskKind ? '精修 mask 已加载' : '暂无精修 mask'} · 缩放 ${Math.round(zoomScale * 100)}%`);
+    status(`${currentRecord()?.image_id || ''} · ${viewModeLabel()} · 缩放 ${Math.round(zoomScale * 100)}%`);
   }
 
   function fitToWindow() {
@@ -210,34 +254,46 @@ function initQuantificationPage() {
     canvas.width = naturalWidth;
     canvas.height = naturalHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(image, 0, 0, naturalWidth, naturalHeight);
+    const hasMask = maskImage?.complete && maskImage.naturalWidth > 0;
+    const hasColorOverlay = colorOverlayImage?.complete && colorOverlayImage.naturalWidth > 0;
+    const drawOriginal = viewMode !== 'mask' || !hasMask;
 
-    // Gamma-based brightness (works cross-browser, lifts shadows effectively)
-    const bv = Number(brightnessEl.value);
-    if (bv !== 100) {
-      const lut = buildBrightnessLUT(bv);
-      const imageData = ctx.getImageData(0, 0, naturalWidth, naturalHeight);
-      const d = imageData.data;
-      for (let i = 0; i < d.length; i += 4) {
-        d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+    if (drawOriginal) {
+      ctx.drawImage(image, 0, 0, naturalWidth, naturalHeight);
+
+      // Gamma-based brightness (works cross-browser, lifts shadows effectively)
+      const bv = Number(brightnessEl.value);
+      if (bv !== 100) {
+        const lut = buildBrightnessLUT(bv);
+        const imageData = ctx.getImageData(0, 0, naturalWidth, naturalHeight);
+        const d = imageData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+        }
+        ctx.putImageData(imageData, 0, 0);
       }
-      ctx.putImageData(imageData, 0, 0);
+    } else {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, naturalWidth, naturalHeight);
     }
 
-    if (maskImage?.complete && maskImage.naturalWidth > 0) {
+    if (hasMask && (viewMode === 'combined' || viewMode === 'mask')) {
       ctx.save();
-      ctx.globalAlpha = Number(opacityEl.value) / 100;
+      ctx.globalAlpha = viewMode === 'mask' ? 1 : Number(opacityEl.value) / 100;
       ctx.drawImage(maskImage, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
-    if (colorOverlayToggle?.checked && colorOverlayImage?.complete && colorOverlayImage.naturalWidth > 0) {
+    if (hasColorOverlay && viewMode === 'color') {
       ctx.save();
       ctx.globalAlpha = 0.78;
       ctx.drawImage(colorOverlayImage, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
     applyCanvasDisplaySize();
-    drawCalibOverlay();
+    if (calibMode || viewMode === 'combined' || viewMode === 'original') {
+      drawCalibOverlay();
+    }
+    updateViewSwitcher();
   }
 
   function drawCalibOverlay() {
@@ -583,12 +639,15 @@ function initQuantificationPage() {
           currentTissueColorAnalysis = data.tissue_color_analysis;
           await loadColorOverlay(imageId);
           displayTissueColorAnalysis(data.tissue_color_analysis);
+          viewMode = 'color';
+          updateViewSwitcher();
           return;
         }
       }
     } catch { /* ignore */ }
     currentTissueColorAnalysis = null;
     tissueColorPanel.hidden = true;
+    updateViewSwitcher();
   }
 
   async function runMeasurement() {
@@ -643,6 +702,7 @@ function initQuantificationPage() {
       currentTissueColorAnalysis = result;
       await loadColorOverlay(record.image_id);
       displayTissueColorAnalysis(result);
+      viewMode = 'color';
       draw();
       markCurrentRecordColorAnalyzed();
       showToast('颜色分区完成');
@@ -686,35 +746,20 @@ function initQuantificationPage() {
     setColorMetric(colorRedArea, colorRedRatio, regions.red);
     setColorMetric(colorYellowArea, colorYellowRatio, regions.yellow);
     setColorMetric(colorOtherArea, colorOtherRatio, regions.other);
-    updateTissueColorComparison();
     tissueColorPanel.hidden = false;
     resultDownloadBtn.disabled = false;
     resultDownloadBtn._data = buildDownloadPayload();
-  }
-
-  function updateTissueColorComparison() {
-    const record = currentRecord();
-    const imageId = record?.image_id;
-    const maskKind = activeQuantMaskKind();
-    if (!imageId || !maskKind) return;
-
-    const cacheKey = Date.now();
-    const imageUrl = `/image?image_id=${encodeURIComponent(imageId)}&t=${cacheKey}`;
-    const maskUrl = `/mask?kind=${encodeURIComponent(maskKind)}&image_id=${encodeURIComponent(imageId)}&t=${cacheKey}`;
-    const overlayUrl = `/tissue-color-overlay?image_id=${encodeURIComponent(imageId)}&t=${cacheKey}`;
-
-    colorOriginalPreview.src = imageUrl;
-    colorOriginalLink.href = imageUrl;
-    colorMaskPreview.src = maskUrl;
-    colorMaskLink.href = maskUrl;
-    colorOverlayBasePreview.src = imageUrl;
-    colorOverlayPreview.src = overlayUrl;
-    colorOverlayLink.href = overlayUrl;
+    updateViewSwitcher();
   }
 
   function setColorMetric(areaEl, ratioEl, region) {
     areaEl.textContent = region?.area_cm2 != null ? String(region.area_cm2) : '—';
     ratioEl.textContent = region?.ratio != null ? `${Math.round(Number(region.ratio) * 1000) / 10}%` : '—';
+    const card = areaEl.closest('.color-metric');
+    if (card) {
+      const basis = region?.clinical_basis || rybClinicalBasis[[...card.classList].find((name) => rybClinicalBasis[name])];
+      if (basis) card.title = basis;
+    }
   }
 
   function buildDownloadPayload() {
@@ -816,6 +861,7 @@ function initQuantificationPage() {
     currentMeasurement = null;
     currentTissueColorAnalysis = null;
     colorOverlayImage = null;
+    viewMode = 'combined';
     resultPanel.hidden = true;
     tissueColorPanel.hidden = true;
     resultDownloadBtn.disabled = true;
@@ -829,13 +875,15 @@ function initQuantificationPage() {
       naturalWidth = image.naturalWidth;
       naturalHeight = image.naturalHeight;
       await loadMask(record);
+      if (!currentMaskKind && viewMode === 'combined') viewMode = 'original';
       draw();
       fitToWindow();
       updateToolbarButtons();
+      updateViewSwitcher();
       if (!currentMaskKind) {
         status(`${record.image_id} · 暂无精修 mask，请先在分割页完成人工精修后再量化`);
       } else {
-        status(`${record.image_id} · 精修 mask 已加载 · 缩放 ${Math.round(zoomScale * 100)}%`);
+        status(`${record.image_id} · ${viewModeLabel()} · 缩放 ${Math.round(zoomScale * 100)}%`);
       }
     };
     image.onerror = () => showToast(`原图加载失败：${record.image_id}`, 'error');
@@ -885,6 +933,11 @@ function initQuantificationPage() {
   fitBtn.addEventListener('click', fitToWindow);
   zoomOutBtn.addEventListener('click', () => setZoom(zoomScale * 0.85));
   zoomInBtn.addEventListener('click', () => setZoom(zoomScale * 1.15));
+  viewSwitcher?.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-view-mode]');
+    if (!btn || btn.disabled) return;
+    setViewMode(btn.dataset.viewMode);
+  });
 
   // ── Pinch / Ctrl+wheel zoom (cursor-centred) ─────────────────────────────────
   const wrap = canvas.parentElement;
@@ -941,8 +994,6 @@ function initQuantificationPage() {
     brightnessLabel.textContent = `${brightnessEl.value}%`;
     draw();
   });
-
-  colorOverlayToggle.addEventListener('input', draw);
 
   resultDownloadBtn.addEventListener('click', () => {
     const data = resultDownloadBtn._data || currentMeasurement;
