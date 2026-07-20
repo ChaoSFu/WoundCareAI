@@ -101,6 +101,23 @@
               显示叠加
             </label>
           </div>
+          <div id="tissueColorCompare" class="tissue-color-compare" aria-label="颜色分区对比">
+            <a id="colorOriginalLink" class="tissue-preview-card" target="_blank" rel="noopener">
+              <img id="colorOriginalPreview" alt="原图预览" />
+              <span>原图</span>
+            </a>
+            <a id="colorMaskLink" class="tissue-preview-card" target="_blank" rel="noopener">
+              <img id="colorMaskPreview" alt="精修 mask 预览" />
+              <span>精修 mask</span>
+            </a>
+            <a id="colorOverlayLink" class="tissue-preview-card tissue-preview-overlay" target="_blank" rel="noopener">
+              <div class="tissue-preview-stack">
+                <img id="colorOverlayBasePreview" alt="颜色分区原图底图" />
+                <img id="colorOverlayPreview" alt="颜色分区叠加预览" />
+              </div>
+              <span>颜色分区</span>
+            </a>
+          </div>
           <div class="tissue-color-grid">
             <div class="color-metric black">
               <span class="color-dot"></span>

@@ -779,6 +779,12 @@ code {
   .tissue-color-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .tissue-color-compare {
+    grid-template-columns: 1fr;
+  }
+  .tissue-preview-card {
+    grid-template-rows: minmax(180px, 34vh) auto;
+  }
   .tissue-color-head {
     align-items: flex-start;
     flex-direction: column;
@@ -1281,6 +1287,83 @@ code {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
+}
+
+.tissue-color-compare {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tissue-preview-card {
+  display: grid;
+  grid-template-rows: minmax(120px, 18vh) auto;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px;
+  border-radius: 16px;
+  border: 1px solid rgba(129, 148, 168, 0.26);
+  background: rgba(255, 255, 255, 0.86);
+  color: var(--ink);
+  text-decoration: none;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.72);
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.tissue-preview-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(15, 159, 110, 0.34);
+  box-shadow: 0 12px 26px rgba(16, 24, 40, 0.07);
+}
+
+.tissue-preview-card img,
+.tissue-preview-stack {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-radius: 12px;
+  background:
+    linear-gradient(45deg, rgba(15, 23, 42, 0.04) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(15, 23, 42, 0.04) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(15, 23, 42, 0.04) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(15, 23, 42, 0.04) 75%);
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-size: 16px 16px;
+  object-fit: contain;
+  overflow: hidden;
+}
+
+.tissue-preview-stack {
+  position: relative;
+}
+
+.tissue-preview-stack img {
+  position: absolute;
+  inset: 0;
+}
+
+.tissue-preview-stack img:first-child {
+  object-fit: contain;
+}
+
+.tissue-preview-stack img:last-child {
+  opacity: 0.82;
+  object-fit: contain;
+}
+
+.tissue-preview-card span {
+  justify-self: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(15, 159, 110, 0.08);
+  color: var(--green-dark);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+.tissue-preview-overlay {
+  border-color: rgba(15, 159, 110, 0.3);
+  background: linear-gradient(180deg, rgba(240, 253, 247, 0.96), rgba(255,255,255,0.9));
 }
 
 .color-metric {
