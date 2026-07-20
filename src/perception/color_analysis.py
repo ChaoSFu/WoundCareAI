@@ -35,8 +35,8 @@ def analyze_wound_color_regions(
 ) -> dict[str, object]:
     """Estimate black/red/yellow wound regions and their physical areas.
 
-    This intentionally works only inside the refined wound mask. The first
-    The current version is a deterministic HSV/luminance classifier with
+    This intentionally works only inside the refined wound mask. The current
+    version is a deterministic HSV/luminance classifier with
     connected-region cleanup, keeping the data reproducible and easy to audit
     before a supervised tissue model exists.
     """
@@ -68,7 +68,7 @@ def analyze_wound_color_regions(
 
     wound_area_cm2 = round(wound_pixel_count * pixel_area_cm2, 4)
     return {
-        "method": "ryb_hsv_luminance_neighbor_refined_v2",
+        "method": "ryb_adaptive_hsv_connected_regions_v3",
         "classification_system": "RYB wound bed color classification",
         "clinical_basis": RYB_CLINICAL_BASIS,
         "wound_pixel_count": wound_pixel_count,
@@ -101,54 +101,67 @@ def classify_wound_color_masks(image_rgb: np.ndarray, mask_array: np.ndarray) ->
 
 
 def _classify_ryb_masks(image: np.ndarray, mask: np.ndarray) -> dict[str, np.ndarray]:
-    """Classify wound-bed pixels with conservative RYB rules and local cleanup."""
+    """Classify wound-bed pixels with adaptive RYB rules and local cleanup."""
 
     hue, sat, value, luminance = _rgb_to_hsv_luminance(image)
     r = image[..., 0]
     g = image[..., 1]
     b = image[..., 2]
-    red_hue = (hue <= 26) | (hue >= 335)
-    yellow_hue = (hue >= 28) & (hue <= 88)
+    red_hue = (hue <= 28) | (hue >= 335)
+    yellow_hue = (hue >= 22) & (hue <= 96)
     red_dominance = r - np.maximum(g, b)
     yellow_dominance = np.minimum(r, g) - b
-    strong_red = red_hue & (red_dominance > 0.04) & (sat > 0.16)
-    strong_yellow = yellow_hue & (yellow_dominance > 0.045) & (value > 0.34)
+    wound_luminance = luminance[mask]
+    wound_value = value[mask]
+    dark_luminance_cut = float(min(0.34, max(0.20, np.percentile(wound_luminance, 24) + 0.025)))
+    dark_value_cut = float(min(0.44, max(0.25, np.percentile(wound_value, 28) + 0.035)))
 
-    # Black/eschar should be truly dark. Avoid turning dark-red wound edges or
-    # camera shadows into black by excluding strong red/yellow color evidence.
-    black = mask & (
-        ((luminance < 0.16) & (value < 0.24))
-        | ((luminance < 0.22) & (value < 0.30) & (sat < 0.52) & ~strong_red & ~strong_yellow)
-        | (
-            (luminance < 0.25)
-            & (value < 0.28)
-            & (hue >= 12)
-            & (hue <= 55)
-            & (sat < 0.60)
-            & ~strong_red
-            & ~strong_yellow
-        )
-    )
+    # Yellow includes yellow slough, fibrin and pale cream areas. Keep this
+    # before black so dark outlines do not eat the central yellow tissue.
     yellow = (
         mask
-        & ~black
         & yellow_hue
-        & (value > 0.34)
+        & (value > 0.28)
+        & (r > b * 1.06)
+        & (g > b * 1.02)
         & (
-            ((sat > 0.16) & (yellow_dominance > 0.025))
-            | ((r > b * 1.08) & (g > b * 1.04) & (np.abs(r - g) < 0.30))
+            ((sat > 0.12) & (yellow_dominance > 0.018))
+            | ((luminance > 0.40) & (np.abs(r - g) < 0.24) & (yellow_dominance > -0.015))
         )
-        & ~((r > g * 1.28) & (red_dominance > 0.08))
+        & ~((r > g * 1.32) & (red_dominance > 0.075) & (sat > 0.26))
     )
+
+    # Black/eschar should be a continuous dark or dark-brown/black region. The
+    # threshold is adaptive to the current wound, which is more stable across
+    # exposure changes than a single global luminance cutoff.
+    dark_relative = (luminance <= dark_luminance_cut) & (value <= dark_value_cut)
+    dark_brown = (
+        (luminance < 0.34)
+        & (value < 0.50)
+        & (sat > 0.18)
+        & ((hue <= 45) | (hue >= 335) | ((hue >= 45) & (hue <= 70) & (r > b * 1.02)))
+        & (r < 0.56)
+        & (g < 0.46)
+    )
+    black = mask & (
+        ~yellow
+        & (
+            ((luminance < 0.18) & (value < 0.28))
+            | dark_relative
+            | dark_brown
+        )
+    )
+
     red = (
         mask
         & ~black
         & ~yellow
-        & (value > 0.20)
+        & (value > 0.18)
         & (
             (red_hue & (sat > 0.10))
             | ((r > g * 1.03) & (r > b * 1.03))
             | ((hue <= 35) & (sat > 0.14) & (red_dominance > 0.02))
+            | ((hue <= 55) & (sat > 0.10) & (r > b * 1.04))
         )
     )
     other = mask & ~(black | red | yellow)

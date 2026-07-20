@@ -43,7 +43,27 @@ def test_ryb_classifier_keeps_large_dark_region() -> None:
 
     assert int(np.sum(masks["black"])) > 300
     assert int(np.sum(masks["yellow"])) > 250
-    assert analysis["method"] == "ryb_hsv_luminance_neighbor_refined_v2"
+    assert analysis["method"] == "ryb_adaptive_hsv_connected_regions_v3"
+
+
+def test_ryb_classifier_keeps_dark_brown_wound_edge() -> None:
+    """Dark-brown continuous wound edges should not be swallowed by red."""
+
+    image = np.zeros((90, 130, 3), dtype=np.uint8)
+    image[:, :] = [196, 104, 94]
+    mask = np.zeros((90, 130), dtype=bool)
+    mask[18:72, 24:108] = True
+
+    image[24:58, 30:48] = [112, 48, 38]
+    image[30:62, 48:74] = [220, 186, 76]
+    image[34:66, 74:102] = [205, 72, 68]
+
+    masks = classify_wound_color_masks(image, mask)
+    wound_pixels = int(np.sum(mask))
+
+    assert int(np.sum(masks["black"])) / wound_pixels > 0.08
+    assert int(np.sum(masks["yellow"])) / wound_pixels > 0.10
+    assert int(np.sum(masks["red"])) / wound_pixels > 0.20
 
 
 def test_ryb_classifier_rejects_shape_mismatch() -> None:
