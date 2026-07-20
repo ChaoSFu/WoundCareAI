@@ -36,8 +36,9 @@ def analyze_wound_color_regions(
     """Estimate black/red/yellow wound regions and their physical areas.
 
     This intentionally works only inside the refined wound mask. The first
-    version is a deterministic HSV/luminance classifier, which keeps the data
-    reproducible and easy to audit before a supervised tissue model exists.
+    The current version is a deterministic HSV/luminance classifier with
+    connected-region cleanup, keeping the data reproducible and easy to audit
+    before a supervised tissue model exists.
     """
 
     image = _validate_rgb(image_rgb)
@@ -49,31 +50,12 @@ def analyze_wound_color_regions(
     if wound_pixel_count == 0:
         raise ValueError("Cannot analyze color regions from an empty wound mask.")
 
-    hue, sat, value, luminance = _rgb_to_hsv_luminance(image)
-
-    black = mask & ((luminance < 0.26) | ((value < 0.36) & (sat > 0.16)))
-    yellow = (
-        mask
-        & ~black
-        & (hue >= 24)
-        & (hue <= 86)
-        & (value > 0.34)
-        & ((sat > 0.16) | ((image[..., 0] > image[..., 2] * 1.12) & (image[..., 1] > image[..., 2] * 1.08)))
-    )
-    red = (
-        mask
-        & ~black
-        & ~yellow
-        & ((hue <= 24) | (hue >= 330))
-        & (value > 0.24)
-        & ((sat > 0.14) | ((image[..., 0] > image[..., 1] * 1.05) & (image[..., 0] > image[..., 2] * 1.05)))
-    )
-    classified = black | red | yellow
-    other = mask & ~classified
+    class_masks = _classify_ryb_masks(image, mask)
 
     pixel_area_cm2 = (scale_x_mm_per_pixel * scale_y_mm_per_pixel) / 100.0
     regions: dict[str, dict[str, object]] = {}
-    for key, region_mask in (("black", black), ("red", red), ("yellow", yellow), ("other", other)):
+    for key in ("black", "red", "yellow", "other"):
+        region_mask = class_masks[key]
         pixel_count = int(np.sum(region_mask))
         regions[key] = {
             "label": REGION_LABELS[key],
@@ -86,7 +68,7 @@ def analyze_wound_color_regions(
 
     wound_area_cm2 = round(wound_pixel_count * pixel_area_cm2, 4)
     return {
-        "method": "hsv_anchor_wound_mask_v1",
+        "method": "ryb_hsv_luminance_neighbor_refined_v2",
         "classification_system": "RYB wound bed color classification",
         "clinical_basis": RYB_CLINICAL_BASIS,
         "wound_pixel_count": wound_pixel_count,
@@ -113,26 +95,195 @@ def classify_wound_color_masks(image_rgb: np.ndarray, mask_array: np.ndarray) ->
 
     image = _validate_rgb(image_rgb)
     mask = mask_array.astype(bool)
+    if mask.shape != image.shape[:2]:
+        raise ValueError(f"Image/mask shape mismatch: image={image.shape[:2]}, mask={mask.shape}")
+    return _classify_ryb_masks(image, mask)
+
+
+def _classify_ryb_masks(image: np.ndarray, mask: np.ndarray) -> dict[str, np.ndarray]:
+    """Classify wound-bed pixels with conservative RYB rules and local cleanup."""
+
     hue, sat, value, luminance = _rgb_to_hsv_luminance(image)
-    black = mask & ((luminance < 0.26) | ((value < 0.36) & (sat > 0.16)))
+    r = image[..., 0]
+    g = image[..., 1]
+    b = image[..., 2]
+    red_hue = (hue <= 26) | (hue >= 335)
+    yellow_hue = (hue >= 28) & (hue <= 88)
+    red_dominance = r - np.maximum(g, b)
+    yellow_dominance = np.minimum(r, g) - b
+    strong_red = red_hue & (red_dominance > 0.04) & (sat > 0.16)
+    strong_yellow = yellow_hue & (yellow_dominance > 0.045) & (value > 0.34)
+
+    # Black/eschar should be truly dark. Avoid turning dark-red wound edges or
+    # camera shadows into black by excluding strong red/yellow color evidence.
+    black = mask & (
+        ((luminance < 0.16) & (value < 0.24))
+        | ((luminance < 0.22) & (value < 0.30) & (sat < 0.52) & ~strong_red & ~strong_yellow)
+        | (
+            (luminance < 0.25)
+            & (value < 0.28)
+            & (hue >= 12)
+            & (hue <= 55)
+            & (sat < 0.60)
+            & ~strong_red
+            & ~strong_yellow
+        )
+    )
     yellow = (
         mask
         & ~black
-        & (hue >= 24)
-        & (hue <= 86)
+        & yellow_hue
         & (value > 0.34)
-        & ((sat > 0.16) | ((image[..., 0] > image[..., 2] * 1.12) & (image[..., 1] > image[..., 2] * 1.08)))
+        & (
+            ((sat > 0.16) & (yellow_dominance > 0.025))
+            | ((r > b * 1.08) & (g > b * 1.04) & (np.abs(r - g) < 0.30))
+        )
+        & ~((r > g * 1.28) & (red_dominance > 0.08))
     )
     red = (
         mask
         & ~black
         & ~yellow
-        & ((hue <= 24) | (hue >= 330))
-        & (value > 0.24)
-        & ((sat > 0.14) | ((image[..., 0] > image[..., 1] * 1.05) & (image[..., 0] > image[..., 2] * 1.05)))
+        & (value > 0.20)
+        & (
+            (red_hue & (sat > 0.10))
+            | ((r > g * 1.03) & (r > b * 1.03))
+            | ((hue <= 35) & (sat > 0.14) & (red_dominance > 0.02))
+        )
     )
     other = mask & ~(black | red | yellow)
-    return {"black": black, "red": red, "yellow": yellow, "other": other}
+    return _smooth_ryb_masks({"black": black, "red": red, "yellow": yellow, "other": other}, mask)
+
+
+def _smooth_ryb_masks(class_masks: dict[str, np.ndarray], mask: np.ndarray) -> dict[str, np.ndarray]:
+    """Prefer clinically readable continuous regions over pixel-level speckles."""
+
+    labels = np.zeros(mask.shape, dtype=np.uint8)
+    labels[class_masks["black"]] = 1
+    labels[class_masks["red"]] = 2
+    labels[class_masks["yellow"]] = 3
+
+    wound_pixels = int(np.sum(mask))
+    min_region_pixels = max(16, int(round(wound_pixels * 0.006)))
+    min_dark_pixels = max(24, int(round(wound_pixels * 0.010)))
+
+    for label, min_pixels in ((1, min_dark_pixels), (3, min_region_pixels), (2, min_region_pixels)):
+        labels = _remove_small_components(labels, label, min_pixels, mask)
+
+    for _ in range(3):
+        counts = {label: _neighbor_count(labels == label) for label in (1, 2, 3)}
+
+        # Small dark dots inside red/yellow tissue are usually texture, blood
+        # crust shadow, or specular artifacts rather than a separate black bed.
+        black_noise = (labels == 1) & mask & (counts[1] <= 4) & ((counts[2] >= 4) | (counts[3] >= 4))
+        labels[black_noise & (counts[3] > counts[2])] = 3
+        labels[black_noise & (counts[2] >= counts[3])] = 2
+
+        for label in (1, 2, 3):
+            current = (labels == label) & mask
+            isolated = current & (counts[label] <= 2)
+            if not np.any(isolated):
+                continue
+            best_label, best_count = _dominant_neighbor_label(counts)
+            labels[isolated & (best_count > counts[label])] = best_label[isolated & (best_count > counts[label])]
+
+    labels[~mask] = 0
+    return {
+        "black": labels == 1,
+        "red": labels == 2,
+        "yellow": labels == 3,
+        "other": mask & (labels == 0),
+    }
+
+
+def _remove_small_components(
+    labels: np.ndarray,
+    target_label: int,
+    min_pixels: int,
+    valid_mask: np.ndarray,
+) -> np.ndarray:
+    cleaned = labels.copy()
+    visited = np.zeros(labels.shape, dtype=bool)
+    height, width = labels.shape
+
+    for y in range(height):
+        for x in range(width):
+            if visited[y, x] or labels[y, x] != target_label:
+                continue
+            component = _trace_component(labels, target_label, y, x, visited)
+            if len(component) >= min_pixels:
+                continue
+            replacement = _component_neighbor_label(labels, component, valid_mask, fallback=2)
+            for cy, cx in component:
+                cleaned[cy, cx] = replacement
+    return cleaned
+
+
+def _trace_component(
+    labels: np.ndarray,
+    target_label: int,
+    start_y: int,
+    start_x: int,
+    visited: np.ndarray,
+) -> list[tuple[int, int]]:
+    height, width = labels.shape
+    stack = [(start_y, start_x)]
+    visited[start_y, start_x] = True
+    component: list[tuple[int, int]] = []
+    while stack:
+        y, x = stack.pop()
+        component.append((y, x))
+        for ny in range(max(0, y - 1), min(height, y + 2)):
+            for nx in range(max(0, x - 1), min(width, x + 2)):
+                if visited[ny, nx] or labels[ny, nx] != target_label:
+                    continue
+                visited[ny, nx] = True
+                stack.append((ny, nx))
+    return component
+
+
+def _component_neighbor_label(
+    labels: np.ndarray,
+    component: list[tuple[int, int]],
+    valid_mask: np.ndarray,
+    fallback: int,
+) -> int:
+    height, width = labels.shape
+    counts = {1: 0, 2: 0, 3: 0}
+    component_set = set(component)
+    for y, x in component:
+        for ny in range(max(0, y - 1), min(height, y + 2)):
+            for nx in range(max(0, x - 1), min(width, x + 2)):
+                if (ny, nx) in component_set or not valid_mask[ny, nx]:
+                    continue
+                label = int(labels[ny, nx])
+                if label in counts:
+                    counts[label] += 1
+    best_label = max(counts, key=counts.get)
+    return best_label if counts[best_label] > 0 else fallback
+
+
+def _dominant_neighbor_label(counts: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    stacked = np.stack([counts[1], counts[2], counts[3]], axis=0)
+    best_index = np.argmax(stacked, axis=0)
+    best_label = (best_index + 1).astype(np.uint8)
+    best_count = np.take_along_axis(stacked, best_index[None, ...], axis=0)[0]
+    return best_label, best_count
+
+
+def _neighbor_count(mask: np.ndarray) -> np.ndarray:
+    padded = np.pad(mask.astype(np.uint8), 1, mode="constant", constant_values=0)
+    return (
+        padded[:-2, :-2]
+        + padded[:-2, 1:-1]
+        + padded[:-2, 2:]
+        + padded[1:-1, :-2]
+        + padded[1:-1, 1:-1]
+        + padded[1:-1, 2:]
+        + padded[2:, :-2]
+        + padded[2:, 1:-1]
+        + padded[2:, 2:]
+    )
 
 
 def _validate_rgb(image_rgb: np.ndarray) -> np.ndarray:
