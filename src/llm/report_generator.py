@@ -18,6 +18,10 @@ _TISSUE_COLOR_LABELS = {
 }
 
 
+class ModelOutputParseError(ValueError):
+    """Raised when the LLM response cannot be converted to the report schema."""
+
+
 def generate_wound_analysis(context: dict[str, Any], llm_config: dict[str, Any]) -> dict[str, Any]:
     """Generate a wound analysis summary from structured longitudinal context.
 
@@ -32,7 +36,12 @@ def generate_wound_analysis(context: dict[str, Any], llm_config: dict[str, Any])
 
     try:
         text = _call_chat_completion(context, runtime)
-        analysis = _parse_model_json(text)
+        try:
+            analysis = _parse_model_json(text)
+        except ModelOutputParseError as exc:
+            fallback = _fallback_analysis(context, f"LLM output could not be parsed: {exc}")
+            fallback["raw_text"] = _sanitize_unstructured_model_text(text)
+            return fallback
         return {
             "status": "llm",
             "provider": runtime["provider"],
@@ -61,6 +70,7 @@ def build_wound_analysis_request_preview(
         "temperature": runtime["temperature"],
         "max_tokens": runtime["max_tokens"],
         "timeout_seconds": runtime["timeout_seconds"],
+        "disable_thinking": runtime["disable_thinking"],
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": _system_prompt()},
@@ -89,6 +99,7 @@ def _runtime_config(config: dict[str, Any]) -> dict[str, Any]:
         "temperature": float(config.get("temperature", 0.2)),
         "max_tokens": int(config.get("max_tokens", 1200)),
         "timeout_seconds": float(config.get("timeout_seconds", 60)),
+        "disable_thinking": _env_bool("WOUNDCARE_LLM_DISABLE_THINKING", config.get("disable_thinking", True)),
     }
 
 
@@ -97,7 +108,7 @@ def _system_prompt() -> str:
         "你是伤口照护团队的临床资料整理助手。"
         "只能根据提供的结构化数据生成辅助分析，不能替代医生诊断。"
         "输出必须是一个合法 JSON 对象，不要输出 Markdown、解释、推理过程、"
-        "thinking process、分析步骤或 JSON 之外的任何文字。"
+        "thinking process、分析步骤、<think> 内容或 JSON 之外的任何文字。"
         "回答的第一个字符必须是 {，最后一个字符必须是 }。"
     )
 
@@ -120,6 +131,8 @@ def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> s
             },
         ],
     }
+    if runtime.get("disable_thinking"):
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if runtime["api_key"]:
@@ -131,7 +144,16 @@ def _call_chat_completion(context: dict[str, Any], runtime: dict[str, Any]) -> s
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
         raise RuntimeError(f"{exc.code} {exc.reason}: {detail}") from exc
-    return str(body["choices"][0]["message"]["content"]).strip()
+    message = body["choices"][0].get("message", {})
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(str(part.get("text") or "") if isinstance(part, dict) else str(part) for part in content)
+    if content is None:
+        content = body["choices"][0].get("text")
+    text = str(content or "").strip()
+    if not text or text.lower() in {"none", "null"}:
+        raise RuntimeError("model returned empty content; check Qwen thinking mode and JSON output settings")
+    return text
 
 
 def _analysis_prompt(context: dict[str, Any]) -> str:
@@ -234,13 +256,7 @@ def _parse_model_json(text: str) -> dict[str, Any]:
             continue
         if isinstance(payload, dict):
             return _normalize_analysis(payload)
-    return _normalize_analysis({
-        "summary": _sanitize_unstructured_model_text(cleaned),
-        "trend": "模型返回内容未能解析为结构化 JSON，请重试生成或复核模型配置。",
-        "risk_flags": ["模型输出格式异常，当前结果不应用于临床判断。"],
-        "care_suggestions": ["建议重新生成 AI 分析，并核对模型服务是否启用了 JSON 输出约束。"],
-        "follow_up_focus": ["优先确保后续输出为结构化 JSON，再进行随访趋势解读。"],
-    })
+    raise ModelOutputParseError(_sanitize_unstructured_model_text(cleaned))
 
 
 def _json_candidates(text: str) -> list[str]:
@@ -283,6 +299,8 @@ def _strip_markdown_fence(text: str) -> str:
 
 def _sanitize_unstructured_model_text(text: str) -> str:
     cleaned = re.sub(r"```(?:json)?", "", text, flags=re.IGNORECASE).replace("```", "").strip()
+    if not cleaned or cleaned.lower() in {"none", "null", "undefined", "nan"}:
+        return "模型未返回可展示摘要。"
     if re.search(r"thinking process|analyze user input|mental refinement", cleaned, flags=re.IGNORECASE):
         return "模型返回了推理过程而非结构化 JSON，已阻止展示原始推理文本。请重新生成分析。"
     if len(cleaned) > 500:
@@ -299,6 +317,13 @@ def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
     summary = "当前数据已完成基础整理，可用于临床人员复核。"
     trend = "可量化随访点不足，暂不能可靠判断变化趋势。"
     risk_flags: list[str] = []
+    if latest_m:
+        summary = (
+            f"最新随访（{latest.get('visit_date') or latest.get('visit_id') or '未记录日期'}）"
+            f"伤口面积约 {_format_number(latest_m.get('area_cm2'))} cm²，"
+            f"最大长度约 {_format_number(latest_m.get('max_length_cm'))} cm，"
+            f"最大宽度约 {_format_number(latest_m.get('max_width_cm'))} cm。"
+        )
     if latest_m and first_m and len(timeline) >= 2:
         area_change = _percent_change(first_m.get("area_cm2"), latest_m.get("area_cm2"))
         if area_change is not None:
@@ -343,21 +368,38 @@ def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
 
 
 def _normalize_analysis(payload: dict[str, Any]) -> dict[str, Any]:
+    def text_value(value: Any, fallback: str = "") -> str:
+        if value is None:
+            return fallback
+        text = str(value).strip()
+        if not text or text.lower() in {"none", "null", "undefined", "nan"}:
+            return fallback
+        return text
+
     def list_value(key: str) -> list[str]:
         value = payload.get(key, [])
         if isinstance(value, list):
-            return [str(item) for item in value if str(item).strip()]
-        if str(value).strip():
-            return [str(value)]
+            return [text for item in value if (text := text_value(item))]
+        if text := text_value(value):
+            return [text]
         return []
 
     return {
-        "summary": str(payload.get("summary") or "暂无摘要。"),
-        "trend": str(payload.get("trend") or "暂无趋势判断。"),
+        "summary": text_value(payload.get("summary"), "暂无摘要。"),
+        "trend": text_value(payload.get("trend"), "暂无趋势判断。"),
         "risk_flags": list_value("risk_flags"),
         "care_suggestions": list_value("care_suggestions"),
         "follow_up_focus": list_value("follow_up_focus"),
     }
+
+
+def _env_bool(name: str, default: Any = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        raw = default
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "no", "off", ""}
 
 
 def _percent_change(first: Any, latest: Any) -> float | None:
@@ -383,6 +425,13 @@ def _round_number(value: Any, digits: int) -> float | None:
         return round(float(value), digits)
     except (TypeError, ValueError):
         return None
+
+
+def _format_number(value: Any) -> str:
+    numeric = _round_number(value, 4)
+    if numeric is None:
+        return "-"
+    return f"{numeric:g}"
 
 
 def _tissue_color_sentence(summary: dict[str, Any]) -> str:
