@@ -10,6 +10,13 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
+_TISSUE_COLOR_LABELS = {
+    "black": "黑色坏死/焦痂提示区",
+    "red": "红色修复/肉芽提示区",
+    "yellow": "黄色腐肉/渗出风险提示区",
+    "other": "其他/不确定区",
+}
+
 
 def generate_wound_analysis(context: dict[str, Any], llm_config: dict[str, Any]) -> dict[str, Any]:
     """Generate a wound analysis summary from structured longitudinal context.
@@ -132,13 +139,67 @@ def _analysis_prompt(context: dict[str, Any]) -> str:
 
 
 def _compact_analysis_context(context: dict[str, Any]) -> dict[str, Any]:
+    timeline = [_compact_timeline_item(item) for item in context.get("timeline", [])]
+    latest = timeline[-1] if timeline else None
     return {
         "patient_id": context.get("patient_id"),
         "wound_id": context.get("wound_id"),
-        "timeline": context.get("timeline", []),
-        "latest": context.get("latest"),
+        "timeline": timeline,
+        "latest": latest,
         "measurement_count": context.get("measurement_count", 0),
         "image_count": context.get("image_count", 0),
+        "tissue_color_count": sum(1 for item in timeline if item.get("tissue_color_summary")),
+    }
+
+
+def _compact_timeline_item(item: dict[str, Any]) -> dict[str, Any]:
+    compact = {
+        "image_id": item.get("image_id"),
+        "patient_id": item.get("patient_id"),
+        "wound_id": item.get("wound_id"),
+        "visit_id": item.get("visit_id"),
+        "visit_date": item.get("visit_date"),
+        "visit_sequence": item.get("visit_sequence"),
+        "has_refined_mask": bool(item.get("has_refined_mask")),
+        "has_calibration": bool(item.get("has_calibration")),
+        "has_measurement": bool(item.get("has_measurement")),
+        "measurement": item.get("measurement"),
+    }
+    tissue_color = _compact_tissue_color_analysis(item.get("tissue_color_analysis"))
+    if tissue_color:
+        compact["tissue_color_summary"] = tissue_color
+    return compact
+
+
+def _compact_tissue_color_analysis(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    regions = value.get("regions")
+    if not isinstance(regions, dict):
+        return None
+
+    compact_regions: dict[str, dict[str, Any]] = {}
+    for key in ("black", "red", "yellow", "other"):
+        region = regions.get(key)
+        if not isinstance(region, dict):
+            continue
+        compact_regions[key] = {
+            "label": _TISSUE_COLOR_LABELS.get(key, str(region.get("label") or key)),
+            "area_cm2": _round_number(region.get("area_cm2"), 4),
+            "ratio": _round_number(region.get("ratio"), 4),
+            "percent": _round_number(_safe_float(region.get("ratio")) * 100, 1),
+        }
+
+    if not compact_regions:
+        return None
+    return {
+        "method": value.get("method"),
+        "wound_area_cm2": _round_number(value.get("wound_area_cm2"), 4),
+        "regions": compact_regions,
+        "clinical_note": (
+            "RYB 创面床颜色分区仅作为图像辅助量化：红色偏修复/肉芽，"
+            "黄色偏腐肉/渗出或感染风险，黑色偏坏死/焦痂；需结合临床复核。"
+        ),
     }
 
 
@@ -146,11 +207,11 @@ def _analysis_prompt_from_compact_context(compact_context: dict[str, Any]) -> st
     return (
         "请根据下面的伤口随访结构化数据，生成中文辅助分析。"
         "重点关注：1) 当前伤口状态；2) 面积、长宽的变化趋势；"
-        "3) 如果提供 tissue_color_analysis，请按 RYB 创面床颜色分类法解释："
+        "3) 如果提供 tissue_color_summary，请必须纳入摘要、风险提示和随访关注点，并按 RYB 创面床颜色分类法解释："
         "红色通常提示血供较好、活性组织/健康肉芽或新生上皮，偏修复增生；"
         "黄色多提示失活组织、纤维蛋白性腐肉、较多渗出物或脓性分泌物，需关注炎症、细菌负荷或感染风险；"
         "黑色多提示坏死组织或干性焦痂，需结合血供评估后判断是否清创。"
-        "请结合各颜色面积和比例变化进行辅助描述；"
+        "请结合各颜色面积和比例变化进行辅助描述，单次随访时说明这是当前比例而非趋势；"
         "4) 可能需要临床人员复核的风险信号；5) 下一次随访应关注什么。"
         "如果数据不足，请明确说明不足，不要编造。\n\n"
         "输出要求非常重要：直接输出 JSON 对象，不要输出任何思考过程、解释文字、"
@@ -248,6 +309,11 @@ def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
                 risk_flags.append("面积较首个测量点下降，提示可能存在改善趋势，但仍需结合创面外观。")
     if not latest_m:
         risk_flags.append("最新图片尚无定量结果，建议先完成标定和测量。")
+    tissue_summary = _compact_tissue_color_analysis(latest.get("tissue_color_analysis"))
+    if tissue_summary:
+        color_sentence = _tissue_color_sentence(tissue_summary)
+        summary = f"{summary}{color_sentence}"
+        risk_flags.extend(_tissue_color_risk_flags(tissue_summary))
     if not risk_flags:
         risk_flags.append("未从现有结构化数据中发现明确恶化信号。")
     return {
@@ -261,10 +327,12 @@ def _fallback_analysis(context: dict[str, Any], reason: str) -> dict[str, Any]:
             "risk_flags": risk_flags,
             "care_suggestions": [
                 "复核最新图片的标定点、mask 边界和测量结果。",
+                "结合 RYB 颜色分区复核创面床组织状态，尤其关注黄色腐肉/渗出和黑色坏死/焦痂区域。",
                 "结合渗出、感染征象、疼痛和敷料情况补充临床记录。",
             ],
             "follow_up_focus": [
                 "保持同一拍摄距离和标尺位置，减少时序比较误差。",
+                "记录黑、红、黄区域比例变化，观察红色修复组织是否增加、黄色或黑色风险区是否下降。",
                 "优先比较同一患者、同一伤口、相邻随访的面积和长宽变化。",
             ],
         }),
@@ -301,6 +369,45 @@ def _percent_change(first: Any, latest: Any) -> float | None:
     if first_value == 0:
         return None
     return (latest_value - first_value) / first_value * 100
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _round_number(value: Any, digits: int) -> float | None:
+    try:
+        return round(float(value), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tissue_color_sentence(summary: dict[str, Any]) -> str:
+    regions = summary.get("regions") if isinstance(summary.get("regions"), dict) else {}
+    red = regions.get("red", {})
+    yellow = regions.get("yellow", {})
+    black = regions.get("black", {})
+    return (
+        " 颜色分区显示："
+        f"红色约 {red.get('percent', 0)}%，"
+        f"黄色约 {yellow.get('percent', 0)}%，"
+        f"黑色约 {black.get('percent', 0)}%。"
+    )
+
+
+def _tissue_color_risk_flags(summary: dict[str, Any]) -> list[str]:
+    regions = summary.get("regions") if isinstance(summary.get("regions"), dict) else {}
+    flags: list[str] = []
+    yellow_percent = _safe_float((regions.get("yellow") or {}).get("percent"))
+    black_percent = _safe_float((regions.get("black") or {}).get("percent"))
+    if yellow_percent >= 15:
+        flags.append("黄色区域占比较高，需复核是否存在腐肉、渗出增加或感染相关风险。")
+    if black_percent >= 5:
+        flags.append("黑色区域可见，需结合血供评估坏死组织或焦痂情况。")
+    return flags
 
 
 def _now() -> str:

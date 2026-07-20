@@ -1974,6 +1974,38 @@ code {
   font-weight: 750;
 }
 
+.analysis-color-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.analysis-color-summary span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 4px 8px;
+  border: 1px solid rgba(129, 148, 168, 0.18);
+  border-radius: 999px;
+  background: rgba(248, 250, 252, 0.82);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+.analysis-color-summary i {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px rgba(255,255,255,0.9);
+}
+
+.analysis-color-summary .black i { background: #1f2937; }
+.analysis-color-summary .red i { background: #ef4444; }
+.analysis-color-summary .yellow i { background: #facc15; }
+
 .analysis-media-strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));

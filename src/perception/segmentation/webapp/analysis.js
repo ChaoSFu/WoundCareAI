@@ -77,6 +77,55 @@ function initAnalysisPage() {
     return `面积 ${m.area_cm2 ?? '-'} cm² · 长 ${m.max_length_cm ?? '-'} cm · 宽 ${m.max_width_cm ?? '-'} cm · 周长 ${m.perimeter_cm ?? '-'} cm`;
   }
 
+  function formatPercent(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return '-';
+    return `${(numeric * 100).toFixed(numeric > 0.01 ? 1 : 2)}%`;
+  }
+
+  function formatArea(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return '-';
+    return numeric.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  }
+
+  function tissueColorRegions(item) {
+    return item.tissue_color_analysis?.regions || {};
+  }
+
+  function tissueColorText(item) {
+    const regions = tissueColorRegions(item);
+    const parts = [
+      ['black', '黑', regions.black],
+      ['red', '红', regions.red],
+      ['yellow', '黄', regions.yellow],
+    ].filter(([, , region]) => region);
+    if (!parts.length) return '';
+    return parts.map(([, label, region]) => (
+      `${label} ${formatArea(region.area_cm2)} cm²/${formatPercent(region.ratio)}`
+    )).join(' · ');
+  }
+
+  function renderTissueColorSummary(item) {
+    const regions = tissueColorRegions(item);
+    const items = [
+      ['black', '黑色', regions.black],
+      ['red', '红色', regions.red],
+      ['yellow', '黄色', regions.yellow],
+    ].filter(([, , region]) => region);
+    if (!items.length) return '';
+    return `
+      <div class="analysis-color-summary" title="${escapeHtml(tissueColorText(item))}">
+        ${items.map(([key, label, region]) => `
+          <span class="${escapeHtml(key)}">
+            <i aria-hidden="true"></i>
+            ${escapeHtml(label)} ${escapeHtml(formatPercent(region.ratio))}
+          </span>
+        `).join('')}
+      </div>
+    `;
+  }
+
   function renderMediaItems(item) {
     const media = Array.isArray(item.media) ? item.media : [];
     if (!media.length) return '<div class="analysis-media-empty">暂无图片信息</div>';
@@ -125,8 +174,10 @@ function initAnalysisPage() {
             <span>${item.has_refined_mask ? '已精修' : item.has_sam2_mask ? 'SAM2 mask' : '未标注'}</span>
             <span>${item.has_calibration ? '已标定' : '未标定'}</span>
             <span>${item.has_measurement ? '已测量' : '未测量'}</span>
+            ${item.has_tissue_color_analysis ? '<span>已分区</span>' : ''}
           </div>
           <p>${escapeHtml(measurementText(item))}</p>
+          ${renderTissueColorSummary(item)}
         </div>
         <div class="analysis-media-strip" aria-label="${escapeHtml(item.image_id)} 图片预览">
           ${renderMediaItems(item)}
