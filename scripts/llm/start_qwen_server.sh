@@ -17,11 +17,14 @@ LLM_CONDA_ENV="${LLM_CONDA_ENV:-wound-qwen}"
 QWEN_MODEL="${QWEN_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
 QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-wound}"
 QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
-QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-8192}"
+QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-32768}"
 # Qwen3.6 A3B is a hybrid/Mamba-style model in vLLM. The vLLM default
 # max_num_seqs=256 can exceed available Mamba cache blocks on one A100 80GB
 # after loading the 35B checkpoint, so keep a conservative clinical default.
 QWEN_MAX_NUM_SEQS="${QWEN_MAX_NUM_SEQS:-64}"
+QWEN_REASONING_PARSER="${QWEN_REASONING_PARSER:-qwen3}"
+QWEN_ENABLE_AUTO_TOOL_CHOICE="${QWEN_ENABLE_AUTO_TOOL_CHOICE:-1}"
+QWEN_TOOL_CALL_PARSER="${QWEN_TOOL_CALL_PARSER:-qwen3_coder}"
 QWEN_EXTRA_ARGS="${QWEN_EXTRA_ARGS:-}"
 SKIP_QWEN_CUDA_CHECK="${SKIP_QWEN_CUDA_CHECK:-0}"
 SKIP_QWEN_JIT_CHECK="${SKIP_QWEN_JIT_CHECK:-0}"
@@ -98,6 +101,9 @@ Starting Qwen OpenAI-compatible server
   served name:   ${QWEN_SERVED_MODEL_NAME}
   max len:       ${QWEN_MAX_MODEL_LEN}
   max seqs:      ${QWEN_MAX_NUM_SEQS}
+  reasoning:     ${QWEN_REASONING_PARSER:-disabled}
+  auto tools:    ${QWEN_ENABLE_AUTO_TOOL_CHOICE}
+  tool parser:   ${QWEN_TOOL_CALL_PARSER:-disabled}
   log file:      ${QWEN_LOG_FILE}
   pid file:      ${QWEN_PID_FILE}
 EOF
@@ -499,6 +505,15 @@ start_server_background() {
   mkdir -p "$(dirname "$QWEN_LOG_FILE")" "$(dirname "$QWEN_PID_FILE")"
   if [[ -n "$QWEN_EXTRA_ARGS" ]]; then
     read -r -a extra_args <<< "$QWEN_EXTRA_ARGS"
+  fi
+  if [[ -n "$QWEN_REASONING_PARSER" ]]; then
+    extra_args+=(--reasoning-parser "$QWEN_REASONING_PARSER")
+  fi
+  if [[ "$QWEN_ENABLE_AUTO_TOOL_CHOICE" == "1" || "$QWEN_ENABLE_AUTO_TOOL_CHOICE" == "true" ]]; then
+    extra_args+=(--enable-auto-tool-choice)
+  fi
+  if [[ -n "$QWEN_TOOL_CALL_PARSER" ]]; then
+    extra_args+=(--tool-call-parser "$QWEN_TOOL_CALL_PARSER")
   fi
 
   server_cmd=(

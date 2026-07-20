@@ -9,11 +9,34 @@ uses structured wound timeline data to generate a reviewable analysis draft.
 
 ```bash
 cd ~/code/WoundCareAI
-QWEN_MODEL=/data/models_home/qwen/Qwen2.5-7B-Instruct \
-QWEN_SERVED_MODEL_NAME=qwen-wound \
+QWEN_MODEL=/data/models_home/qwen/Qwen3.6-35B-A3B \
+QWEN_SERVED_MODEL_NAME=qwen-vl-wound \
 LLM_CONDA_ENV=wound-qwen \
+QWEN_MAX_MODEL_LEN=32768 \
+QWEN_GPU_MEMORY_UTILIZATION=0.90 \
 scripts/llm/start_qwen_server.sh restart
 ```
+
+`scripts/llm/start_qwen_server.sh` defaults to Qwen3 reasoning and tool-call
+support:
+
+- `QWEN_REASONING_PARSER=qwen3` keeps reasoning text separate from the final
+  response when vLLM supports it.
+- `QWEN_ENABLE_AUTO_TOOL_CHOICE=1` enables OpenAI-compatible automatic tool
+  selection for future tool-augmented workflows.
+- `QWEN_TOOL_CALL_PARSER=qwen3_coder` parses Qwen-style tool calls.
+- `QWEN_MAX_MODEL_LEN=32768` is the stable default for current clinical report
+  drafts. For long multi-visit timelines or larger tool schemas, try 64K with
+  lower concurrency:
+
+```bash
+QWEN_MAX_MODEL_LEN=65536 \
+QWEN_MAX_NUM_SEQS=32 \
+scripts/llm/start_qwen_server.sh restart
+```
+
+If 64K fails during startup because KV/Mamba cache is insufficient, reduce
+`QWEN_MAX_NUM_SEQS` to `16` or fall back to `32768`.
 
 2. Configure the WoundCareAI app to use the Qwen endpoint.
 
@@ -27,14 +50,14 @@ cp configs/model.local.example.yaml configs/model.local.yaml
 llm:
   provider: "qwen"
   base_url: "http://127.0.0.1:8001/v1"
-  model_name: "qwen-wound"
+  model_name: "qwen-vl-wound"
 ```
 
 Environment variables can override the YAML file:
 
 ```bash
 export WOUNDCARE_LLM_BASE_URL="http://127.0.0.1:8001/v1"
-export WOUNDCARE_LLM_MODEL="qwen-wound"
+export WOUNDCARE_LLM_MODEL="qwen-vl-wound"
 ```
 
 3. Restart the WoundCareAI web service.
