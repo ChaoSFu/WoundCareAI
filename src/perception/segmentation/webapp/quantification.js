@@ -136,12 +136,13 @@ function initQuantificationPage() {
       const enabled = canUseViewMode(mode);
       btn.disabled = !enabled;
       btn.classList.toggle('active', mode === viewMode);
+      btn.setAttribute('aria-pressed', String(mode === viewMode));
       if (!enabled) {
         btn.title = mode === 'color'
           ? '完成颜色分区后可查看'
           : '需要先加载精修 mask';
       } else {
-        btn.removeAttribute('title');
+        btn.title = mode === viewMode ? '再次点击切回原图' : `切换到${viewModeLabel(mode)}`;
       }
     });
   }
@@ -936,7 +937,7 @@ function initQuantificationPage() {
   viewSwitcher?.addEventListener('click', (event) => {
     const btn = event.target.closest('[data-view-mode]');
     if (!btn || btn.disabled) return;
-    setViewMode(btn.dataset.viewMode);
+    setViewMode(viewMode === btn.dataset.viewMode ? 'original' : btn.dataset.viewMode);
   });
 
   // ── Pinch / Ctrl+wheel zoom (cursor-centred) ─────────────────────────────────
