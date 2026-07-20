@@ -42,3 +42,67 @@ On upload, the app parses the filename and writes:
 Measurements produced later by segmentation refinement, ruler calibration, and
 quantification attach back to the same `wound_images` row. This enables
 longitudinal queries by patient, wound, and visit date.
+
+## Annotation Readiness
+
+For downstream training, the project treats different artifacts as different
+levels of supervision:
+
+- Original image: required input, stored as a relative path in the manifest and
+  database `storage_uri`.
+- Prompt: box/positive/negative points used to reproduce prompt-based
+  pre-annotation and compare model behavior.
+- SAM2 mask: model-assisted candidate only. It is useful for QA and active
+  learning, but should not be used as ground truth unless a clinician has
+  reviewed it.
+- Refined mask: human-confirmed wound boundary. This is the primary segmentation
+  training label.
+- Calibration and measurement: required for wound area, perimeter, length, and
+  width trend analysis.
+- LLM report review: original model output plus clinician correction. This is
+  the preferred supervised signal for later report-model fine-tuning.
+
+Run the dataset audit before starting a training export:
+
+```bash
+python scripts/perception/segmentation/audit_annotation_dataset.py \
+  --manifest data/processed/segmentation/manifest_web.csv \
+  --prompts-json data/processed/segmentation/prompts_web.json \
+  --output-json data/processed/reports/annotation_audit.json \
+  --output-csv data/processed/reports/annotation_audit.csv
+```
+
+Key readiness fields:
+
+- `segmentation_train_ready`: image exists, human-refined mask exists, and the
+  row has a patient-level split.
+- `quantification_ready`: image, refined mask, calibration, and measurement are
+  all available.
+- `llm_review_ready`: at least one saved clinician review exists for the
+  patient/wound pair.
+
+When splitting data, split by `patient_id`, not by image, to avoid leaking the
+same patient's wound across train/validation/test sets.
+
+## Recommended Dataset Layout
+
+Keep raw clinical assets and generated supervision separated:
+
+```text
+data/processed/segmentation/imported_images/
+data/processed/segmentation/prompts_web.json
+data/processed/segmentation/preannotations/sam2_prompted/
+data/processed/segmentation/refined_masks_web/
+data/processed/segmentation/refined_polygons_web/
+data/processed/quantification/calibrations/
+data/processed/quantification/measurements/
+data/processed/quantification/llm_report_reviews/
+data/processed/datasets/segmentation/{version}/
+data/processed/datasets/llm_reviews/{version}/
+```
+
+The final exported training manifests should include relative `image_uri` and
+`mask_uri` paths plus `patient_id`, `wound_id`, `visit_id`, `split`,
+`label_source`, and `label_version`. Keeping these fields explicit makes it easy
+to train segmentation models, evaluate SAM2 candidates, and later fine-tune
+LLM/VLM report models without changing the clinical workflow.
