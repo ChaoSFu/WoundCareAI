@@ -238,6 +238,16 @@ class AnnotationServerState:
             measurement = self.load_measurement(image_id)
             if measurement is not None:
                 self.clinical_db.save_measurement(measurement)
+        review_dir = self.quant_dir / "llm_report_reviews"
+        if review_dir.exists():
+            for review_path in sorted(review_dir.glob("*.json")):
+                try:
+                    with review_path.open("r", encoding="utf-8") as handle:
+                        review = json.load(handle)
+                    if isinstance(review, dict):
+                        self.clinical_db.save_llm_report_review(review)
+                except Exception as exc:  # noqa: BLE001 - one bad review should not disable DB sync.
+                    LOGGER.warning("Skipping LLM review DB sync for %s: %s", review_path, exc)
 
     def records_payload(self) -> list[dict[str, object]]:
         payloads = []
@@ -1060,8 +1070,7 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             "context": context,
         })
 
-    @app.post("/api/analysis/wound")
-    async def run_wound_analysis(request: Request) -> JSONResponse:
+    async def _run_wound_analysis(request: Request) -> JSONResponse:
         try:
             payload = await request.json()
             patient_id = str(payload.get("patient_id") or "")
@@ -1070,6 +1079,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
         return JSONResponse(result)
+
+    @app.post("/api/analysis/wound")
+    async def run_wound_analysis(request: Request) -> JSONResponse:
+        return await _run_wound_analysis(request)
+
+    @app.post("/api/analysis/generate")
+    async def run_wound_analysis_alias(request: Request) -> JSONResponse:
+        return await _run_wound_analysis(request)
 
     @app.get("/api/analysis/prompt")
     def get_analysis_prompt(patient_id: str = "", wound_id: str = "") -> JSONResponse:
