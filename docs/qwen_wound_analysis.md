@@ -17,6 +17,11 @@ QWEN_GPU_MEMORY_UTILIZATION=0.90 \
 scripts/llm/start_qwen_server.sh restart
 ```
 
+On the GPU server, if `/data/models_home/qwen/Qwen3.6-35B-A3B` exists, the
+startup script uses it by default and serves it as `qwen-vl-wound`. Keep the
+explicit environment variables above when you want the command to be fully
+self-documenting.
+
 `scripts/llm/start_qwen_server.sh` defaults to Qwen3 reasoning and tool-call
 support:
 

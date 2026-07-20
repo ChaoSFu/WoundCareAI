@@ -14,9 +14,18 @@ fi
 LLM_HOST="${LLM_HOST:-127.0.0.1}"
 LLM_PORT="${LLM_PORT:-8001}"
 LLM_CONDA_ENV="${LLM_CONDA_ENV:-wound-qwen}"
+DEFAULT_LOCAL_QWEN_MODEL="/data/models_home/qwen/Qwen3.6-35B-A3B"
+if [[ -z "${QWEN_MODEL:-}" && -d "$DEFAULT_LOCAL_QWEN_MODEL" ]]; then
+  QWEN_MODEL="$DEFAULT_LOCAL_QWEN_MODEL"
+fi
 QWEN_MODEL="${QWEN_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
-QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-wound}"
-QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
+if [[ "$QWEN_MODEL" == "$DEFAULT_LOCAL_QWEN_MODEL" ]]; then
+  QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-vl-wound}"
+  QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.90}"
+else
+  QWEN_SERVED_MODEL_NAME="${QWEN_SERVED_MODEL_NAME:-qwen-wound}"
+  QWEN_GPU_MEMORY_UTILIZATION="${QWEN_GPU_MEMORY_UTILIZATION:-0.82}"
+fi
 QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-32768}"
 # Qwen3.6 A3B is a hybrid/Mamba-style model in vLLM. The vLLM default
 # max_num_seqs=256 can exceed available Mamba cache blocks on one A100 80GB
@@ -409,7 +418,26 @@ print("  FlashInfer sampling JIT: ok")
 PY
 }
 
+preflight_model_path() {
+  if [[ "$QWEN_MODEL" == /* || "$QWEN_MODEL" == ./* || "$QWEN_MODEL" == ../* ]]; then
+    echo "Checking local Qwen model path"
+    if [[ ! -d "$QWEN_MODEL" ]]; then
+      echo "Local Qwen model directory does not exist: ${QWEN_MODEL}"
+      echo "  hint: set QWEN_MODEL to /data/models_home/qwen/Qwen3.6-35B-A3B,"
+      echo "        or download the model before starting vLLM."
+      return 15
+    fi
+    if [[ ! -f "${QWEN_MODEL}/config.json" ]]; then
+      echo "Local Qwen model directory is missing config.json: ${QWEN_MODEL}"
+      echo "  hint: the model download may be incomplete."
+      return 16
+    fi
+    echo "  model config: ${QWEN_MODEL}/config.json"
+  fi
+}
+
 run_preflight_checks() {
+  preflight_model_path
   configure_conda_path
   configure_cuda_home
   configure_cuda_libraries
