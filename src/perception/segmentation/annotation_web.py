@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from dataclasses import asdict, replace
@@ -32,12 +36,73 @@ LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
 DEFAULT_STORAGE_CONFIG = Path("configs/storage.yaml")
 DEFAULT_MODEL_CONFIG = Path("configs/model.yaml")
+AUTH_COOKIE_NAME = "woundcare_session"
+AUTH_SESSION_SECONDS = 12 * 60 * 60
+AUTH_USERNAME = os.environ.get("WOUNDCARE_AUTH_USERNAME", "admin")
+AUTH_PASSWORD = os.environ.get("WOUNDCARE_AUTH_PASSWORD", "xinhua@2026")
+AUTH_SECRET = os.environ.get("WOUNDCARE_AUTH_SECRET") or hashlib.sha256(
+    f"WoundCareAI:{AUTH_USERNAME}:{AUTH_PASSWORD}".encode("utf-8")
+).hexdigest()
+AUTH_PUBLIC_PATHS = {"/login", "/api/login", "/api/logout", "/favicon.ico"}
 MANAGED_IMAGE_NAME_RE = re.compile(
     r"^(?P<patient_id>P[A-Za-z0-9-]+)_"
     r"(?P<wound_id>W[A-Za-z0-9-]+)_"
     r"(?P<visit_id>V(?P<visit_date>\d{8})(?P<visit_sequence>\d{2}))_"
     r"(?P<image_local_id>I[A-Za-z0-9-]+)$"
 )
+
+
+def _auth_signature(username: str, expires: str, nonce: str) -> str:
+    payload = f"{username}:{expires}:{nonce}".encode("utf-8")
+    return hmac.new(AUTH_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def _make_auth_cookie(username: str) -> str:
+    expires = str(int(time.time()) + AUTH_SESSION_SECONDS)
+    nonce = secrets.token_urlsafe(16)
+    signature = _auth_signature(username, expires, nonce)
+    return f"{username}:{expires}:{nonce}:{signature}"
+
+
+def _is_authenticated(request: Request) -> bool:
+    cookie = request.cookies.get(AUTH_COOKIE_NAME, "")
+    parts = cookie.split(":", 3)
+    if len(parts) != 4:
+        return False
+    username, expires, nonce, signature = parts
+    if username != AUTH_USERNAME:
+        return False
+    try:
+        if int(expires) < int(time.time()):
+            return False
+    except ValueError:
+        return False
+    expected = _auth_signature(username, expires, nonce)
+    return hmac.compare_digest(signature, expected)
+
+
+def _is_public_path(path: str) -> bool:
+    return path in AUTH_PUBLIC_PATHS or path.startswith("/static/")
+
+
+def _wants_json(request: Request) -> bool:
+    accept = request.headers.get("accept", "")
+    return request.url.path.startswith("/api/") or "application/json" in accept
+
+
+def configure_auth(auth_config: dict[str, object]) -> None:
+    """Apply auth config after YAML/local/env resolution."""
+
+    global AUTH_USERNAME, AUTH_PASSWORD, AUTH_SECRET
+
+    username_env = str(auth_config.get("username_env") or "WOUNDCARE_AUTH_USERNAME")
+    password_env = str(auth_config.get("password_env") or "WOUNDCARE_AUTH_PASSWORD")
+    secret_env = str(auth_config.get("secret_env") or "WOUNDCARE_AUTH_SECRET")
+    AUTH_USERNAME = os.environ.get(username_env) or str(auth_config.get("username") or AUTH_USERNAME)
+    AUTH_PASSWORD = os.environ.get(password_env) or str(auth_config.get("password") or AUTH_PASSWORD)
+    AUTH_SECRET = os.environ.get(secret_env) or str(auth_config.get("secret") or "") or hashlib.sha256(
+        f"WoundCareAI:{AUTH_USERNAME}:{AUTH_PASSWORD}".encode("utf-8")
+    ).hexdigest()
 
 
 def _deep_merge(left: dict[str, object], right: dict[str, object]) -> dict[str, object]:
@@ -104,6 +169,14 @@ def resolve_model_runtime_config(config_path: Path) -> dict[str, object]:
     config = load_storage_config(config_path)
     llm_config = config.get("llm", {})
     return llm_config if isinstance(llm_config, dict) else {}
+
+
+def resolve_auth_runtime_config(config_path: Path) -> dict[str, object]:
+    """Resolve login settings from storage YAML plus optional local overrides."""
+
+    config = load_storage_config(config_path)
+    auth_config = config.get("auth", {})
+    return auth_config if isinstance(auth_config, dict) else {}
 
 
 class PromptStore:
@@ -1112,6 +1185,51 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     app.state.annotation_state = state
     app.mount("/static", StaticFiles(directory=WEBAPP_DIR), name="static")
 
+    @app.middleware("http")
+    async def require_login(request: Request, call_next):
+        path = request.url.path
+        if _is_public_path(path) or _is_authenticated(request):
+            return await call_next(request)
+        if _wants_json(request):
+            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+        next_url = str(request.url.path)
+        if request.url.query:
+            next_url = f"{next_url}?{request.url.query}"
+        return RedirectResponse(url=f"/login?{urlencode({'next': next_url})}", status_code=303)
+
+    @app.get("/login")
+    def login_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "login.html")
+
+    @app.post("/api/login")
+    async def login(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError:
+            payload = {}
+        username = str(payload.get("username") or "")
+        password = str(payload.get("password") or "")
+        if not (
+            secrets.compare_digest(username, AUTH_USERNAME)
+            and secrets.compare_digest(password, AUTH_PASSWORD)
+        ):
+            return JSONResponse({"detail": "账号或密码错误。"}, status_code=401)
+        response = JSONResponse({"status": "ok", "username": AUTH_USERNAME})
+        response.set_cookie(
+            AUTH_COOKIE_NAME,
+            _make_auth_cookie(AUTH_USERNAME),
+            max_age=AUTH_SESSION_SECONDS,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.post("/api/logout")
+    def logout() -> JSONResponse:
+        response = JSONResponse({"status": "logged_out"})
+        response.delete_cookie(AUTH_COOKIE_NAME)
+        return response
+
     @app.get("/")
     def home() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "index.html")
@@ -1496,6 +1614,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
     args = parse_args()
     database_url, storage_root = resolve_storage_runtime_config(args)
+    configure_auth(resolve_auth_runtime_config(args.storage_config))
     llm_config = resolve_model_runtime_config(args.model_config)
     clinical_db = ClinicalDatabase.from_optional_config(database_url, storage_root)
     app = build_app(

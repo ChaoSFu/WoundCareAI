@@ -929,6 +929,11 @@ code {
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
 }
 
+.nav-logout {
+  cursor: pointer;
+  color: var(--muted);
+}
+
 .nav-pill:hover {
   border-color: rgba(44, 109, 242, 0.22);
 }

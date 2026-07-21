@@ -9,3 +9,13 @@ database:
   # configs/storage.local.yaml on the server, or set WOUNDCARE_DATABASE_URL.
   url: ""
   url_env: WOUNDCARE_DATABASE_URL
+
+auth:
+  # Single-account guard for the web UI and data APIs. Keep production
+  # passwords in configs/storage.local.yaml or environment variables.
+  username: "admin"
+  username_env: WOUNDCARE_AUTH_USERNAME
+  password: ""
+  password_env: WOUNDCARE_AUTH_PASSWORD
+  secret: ""
+  secret_env: WOUNDCARE_AUTH_SECRET

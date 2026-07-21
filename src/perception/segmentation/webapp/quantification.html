@@ -20,6 +20,7 @@
       <a class="nav-pill" href="/segmentation">分割标注流水线</a>
       <a class="nav-pill active" href="/quantification">伤口定量分析</a>
       <a class="nav-pill" href="/analysis">AI 伤口分析</a>
+      <button class="nav-pill nav-logout" type="button" data-logout>退出</button>
     </nav>
   </header>
   <div class="layout quant-layout">
@@ -130,6 +131,7 @@
     </main>
   </div>
   <div id="toastHost" class="toast-host toast-center" aria-live="polite" aria-atomic="true"></div>
+  <script type="module" src="/static/auth.js"></script>
   <script type="module" src="/static/quantification.js"></script>
 </body>
 </html>
