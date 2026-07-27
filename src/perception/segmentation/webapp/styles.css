@@ -809,6 +809,58 @@ code {
   gap: 8px;
 }
 
+.record-filter-bar {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 12px;
+  padding: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 18px;
+  background:
+    radial-gradient(circle at 18% 0%, rgba(16, 185, 129, 0.09), transparent 42%),
+    rgba(248, 252, 250, 0.9);
+}
+
+.record-filter-control {
+  display: grid;
+  gap: 5px;
+}
+
+.record-filter-control span {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.03em;
+}
+
+.record-filter-control input,
+.record-filter-control select {
+  width: 100%;
+  min-height: 34px;
+  border: 1px solid rgba(148, 163, 184, 0.36);
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 7px 10px;
+  outline: none;
+}
+
+.record-filter-control input:focus,
+.record-filter-control select:focus {
+  border-color: rgba(16, 185, 129, 0.52);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.12);
+}
+
+.record-filter-summary {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.4;
+}
+
 .record-group-toggle {
   width: 100%;
   justify-content: space-between;

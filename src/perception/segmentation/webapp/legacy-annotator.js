@@ -4,6 +4,9 @@ export function initLegacyAnnotator() {
     const statusEl = document.getElementById("status");
     const jsonBox = document.getElementById("jsonBox");
     const recordList = document.getElementById("recordList");
+    const patientFilterInput = document.getElementById("recordPatientFilter");
+    const statusFilterSelect = document.getElementById("recordStatusFilter");
+    const filterSummary = document.getElementById("recordFilterSummary");
     const flowToggleBtn = document.getElementById("flowToggleBtn");
     const flowDetails = document.getElementById("flowDetails");
     const openImageLink = document.getElementById("openImageLink");
@@ -581,6 +584,51 @@ export function initLegacyAnnotator() {
       if (sam2UnavailableHint) sam2UnavailableHint.hidden = enabled;
     }
 
+    function recordPatientId(record) {
+      return record.patient_id || String(record.image_id || "").split("_")[0] || "";
+    }
+
+    function recordHasPrompt(record) {
+      return Boolean(record.prompt && (record.prompt.bounding_box || record.prompt.points?.length));
+    }
+
+    function recordMatchesStatus(record, statusFilter) {
+      if (!statusFilter || statusFilter === "all") return true;
+      if (statusFilter === "unmarked") return !recordHasPrompt(record);
+      if (statusFilter === "prompted") return recordHasPrompt(record);
+      if (statusFilter === "sam2") return Boolean(record.has_sam2_mask);
+      if (statusFilter === "refined") return Boolean(record.has_web_refined_mask);
+      return true;
+    }
+
+    function filteredRecordEntries() {
+      const patientFilter = (patientFilterInput?.value || "").trim().toLowerCase();
+      const statusFilter = statusFilterSelect?.value || "all";
+      return records
+        .map((record, index) => ({ record, index }))
+        .filter(({ record }) => {
+          const patientOk = !patientFilter || recordPatientId(record).toLowerCase().includes(patientFilter);
+          return patientOk && recordMatchesStatus(record, statusFilter);
+        });
+    }
+
+    function updateFilterSummary(shownCount) {
+      if (!filterSummary) return;
+      const totalCount = records.length;
+      const hasFilter = Boolean((patientFilterInput?.value || "").trim()) || (statusFilterSelect?.value || "all") !== "all";
+      filterSummary.textContent = hasFilter
+        ? `当前显示 ${shownCount} / ${totalCount} 张`
+        : `全部 ${totalCount} 张`;
+    }
+
+    function applyRecordFilters() {
+      const entries = filteredRecordEntries();
+      renderRecordList();
+      if (entries.length && !entries.some(({ index }) => index === currentIndex)) {
+        loadRecord(entries[0].index);
+      }
+    }
+
     function renderRecordCard(record, index) {
       const item = document.createElement("div");
       item.className = `record ${index === currentIndex ? "active" : ""}`;
@@ -592,7 +640,7 @@ export function initLegacyAnnotator() {
       title.textContent = record.image_id;
       titleLine.appendChild(title);
       const badgeItems = [];
-      if (record.prompt && (record.prompt.bounding_box || record.prompt.points?.length)) badgeItems.push("已标");
+      if (recordHasPrompt(record)) badgeItems.push("已标");
       if (record.has_sam2_mask) badgeItems.push("有结果");
       if (record.has_web_refined_mask) badgeItems.push("已修正");
       if (badgeItems.length) {
@@ -620,9 +668,11 @@ export function initLegacyAnnotator() {
 
     function renderRecordList() {
       recordList.innerHTML = "";
+      const entries = filteredRecordEntries();
+      updateFilterSummary(entries.length);
       const importedGroups = new Map();
       const regularEntries = [];
-      records.forEach((record, index) => {
+      entries.forEach(({ record, index }) => {
         if (record.is_imported && record.imported_date) {
           if (!importedGroups.has(record.imported_date)) importedGroups.set(record.imported_date, []);
           importedGroups.get(record.imported_date).push({ record, index });
@@ -671,7 +721,7 @@ export function initLegacyAnnotator() {
       if (!recordList.childElementCount) {
         const empty = document.createElement("div");
         empty.className = "record-empty";
-        empty.textContent = "暂无图片，请先导入图片。";
+        empty.textContent = records.length ? "没有符合筛选条件的图片。" : "暂无图片，请先导入图片。";
         recordList.appendChild(empty);
       }
     }
@@ -1629,6 +1679,8 @@ export function initLegacyAnnotator() {
     document.getElementById("stepTripleCompareBtn").onclick = () => viewTripleCompare();
     flowToggleBtn.onclick = () => setFlowDetailsOpen(!flowDetails.classList.contains("open"));
     importImagesInput.onchange = () => importImages(importImagesInput.files);
+    patientFilterInput?.addEventListener("input", applyRecordFilters);
+    statusFilterSelect?.addEventListener("change", applyRecordFilters);
     stepCards.annotate.onclick = () => setViewMode("annotate");
     stepCards.result.onclick = () => viewSam2Result();
     stepCards.refine.onclick = () => setViewMode("refine");

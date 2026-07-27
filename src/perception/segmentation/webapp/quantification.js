@@ -1,5 +1,8 @@
 function initQuantificationPage() {
   const recordList = document.getElementById('quantRecordList');
+  const patientFilterInput = document.getElementById('quantPatientFilter');
+  const statusFilterSelect = document.getElementById('quantStatusFilter');
+  const filterSummary = document.getElementById('quantFilterSummary');
   const canvas = document.getElementById('quantCanvas');
   const ctx = canvas.getContext('2d');
   const overlayCanvas = document.getElementById('quantOverlayCanvas');
@@ -52,6 +55,7 @@ function initQuantificationPage() {
   let colorOverlayImage = null;
   let records = [];
   let currentIndex = 0;
+  const collapsedImportGroups = new Set();
   let naturalWidth = 0;
   let naturalHeight = 0;
   let zoomScale = 1;
@@ -79,6 +83,43 @@ function initQuantificationPage() {
 
   function currentRecord() {
     return records[currentIndex] || null;
+  }
+
+  function recordPatientId(record) {
+    return record.patient_id || String(record.image_id || '').split('_')[0] || '';
+  }
+
+  function recordHasPrompt(record) {
+    return Boolean(record.prompt && (record.prompt.bounding_box || record.prompt.points?.length));
+  }
+
+  function recordMatchesStatus(record, statusFilter) {
+    if (!statusFilter || statusFilter === 'all') return true;
+    if (statusFilter === 'unmarked') return !recordHasPrompt(record);
+    if (statusFilter === 'prompted') return recordHasPrompt(record);
+    if (statusFilter === 'sam2') return Boolean(record.has_sam2_mask);
+    if (statusFilter === 'refined') return Boolean(record.has_web_refined_mask);
+    return true;
+  }
+
+  function filteredRecordEntries() {
+    const patientFilter = (patientFilterInput?.value || '').trim().toLowerCase();
+    const statusFilter = statusFilterSelect?.value || 'all';
+    return records
+      .map((record, index) => ({ record, index }))
+      .filter(({ record }) => {
+        const patientOk = !patientFilter || recordPatientId(record).toLowerCase().includes(patientFilter);
+        return patientOk && recordMatchesStatus(record, statusFilter);
+      });
+  }
+
+  function updateFilterSummary(shownCount) {
+    if (!filterSummary) return;
+    const totalCount = records.length;
+    const hasFilter = Boolean((patientFilterInput?.value || '').trim()) || (statusFilterSelect?.value || 'all') !== 'all';
+    filterSummary.textContent = hasFilter
+      ? `当前显示 ${shownCount} / ${totalCount} 张`
+      : `全部 ${totalCount} 张`;
   }
 
   function status(message) {
@@ -779,58 +820,116 @@ function initQuantificationPage() {
 
   // ── Image / mask loading ───────────────────────────────────────────────────────
 
+  function renderRecordCard(record, index) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = `record ${index === currentIndex ? 'active' : ''}`;
+
+    const titleLine = document.createElement('div');
+    titleLine.className = 'record-title';
+    const idEl = document.createElement('b');
+    idEl.textContent = record.image_id;
+    titleLine.appendChild(idEl);
+    const badgeItems = [];
+    if (record.has_web_refined_mask) badgeItems.push('精修');
+    if (record.has_calibration) badgeItems.push('已标定');
+    if (record.has_measurement) badgeItems.push('已测量');
+    if (record.has_tissue_color_analysis) badgeItems.push('已分区');
+    if (badgeItems.length) {
+      const statusWrap = document.createElement('span');
+      statusWrap.className = 'record-badges';
+      badgeItems.forEach((label) => {
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = label;
+        statusWrap.appendChild(badge);
+      });
+      titleLine.appendChild(statusWrap);
+    }
+
+    const subtitle = document.createElement('small');
+    const fullPath = record.image_path || '';
+    subtitle.textContent = fullPath ? '悬停查看原图路径' : '暂无原图路径';
+    subtitle.title = fullPath;
+    item.title = fullPath ? `原图路径：${fullPath}` : record.image_id;
+
+    const meta = document.createElement('div');
+    meta.className = 'record-main';
+    meta.appendChild(titleLine);
+    meta.appendChild(subtitle);
+
+    item.appendChild(meta);
+    item.addEventListener('click', () => selectRecord(index));
+    return item;
+  }
+
   function renderRecords() {
     recordList.innerHTML = '';
-    if (!records.length) {
+    const entries = filteredRecordEntries();
+    updateFilterSummary(entries.length);
+
+    const importedGroups = new Map();
+    const regularEntries = [];
+    entries.forEach(({ record, index }) => {
+      if (record.is_imported && record.imported_date) {
+        if (!importedGroups.has(record.imported_date)) importedGroups.set(record.imported_date, []);
+        importedGroups.get(record.imported_date).push({ record, index });
+      } else {
+        regularEntries.push({ record, index });
+      }
+    });
+
+    Array.from(importedGroups.keys()).sort((a, b) => b.localeCompare(a)).forEach((dateKey) => {
+      const groupEntries = importedGroups.get(dateKey) || [];
+      const section = document.createElement('section');
+      section.className = 'record-group';
+      const header = document.createElement('button');
+      header.type = 'button';
+      header.className = `record-group-toggle ${collapsedImportGroups.has(dateKey) ? 'collapsed' : ''}`;
+      header.innerHTML = `<span>导入日期 · ${dateKey}</span><span class="record-group-count">${groupEntries.length} 张</span>`;
+      header.addEventListener('click', () => {
+        if (collapsedImportGroups.has(dateKey)) collapsedImportGroups.delete(dateKey);
+        else collapsedImportGroups.add(dateKey);
+        renderRecords();
+      });
+      section.appendChild(header);
+      if (!collapsedImportGroups.has(dateKey)) {
+        const body = document.createElement('div');
+        body.className = 'record-group-body';
+        groupEntries.forEach(({ record, index }) => body.appendChild(renderRecordCard(record, index)));
+        section.appendChild(body);
+      }
+      recordList.appendChild(section);
+    });
+
+    if (regularEntries.length) {
+      const section = document.createElement('section');
+      section.className = 'record-group record-group-regular';
+      const header = document.createElement('div');
+      header.className = 'record-group-label';
+      header.textContent = '已有图片';
+      section.appendChild(header);
+      const body = document.createElement('div');
+      body.className = 'record-group-body';
+      regularEntries.forEach(({ record, index }) => body.appendChild(renderRecordCard(record, index)));
+      section.appendChild(body);
+      recordList.appendChild(section);
+    }
+
+    if (!recordList.childElementCount) {
       const empty = document.createElement('div');
       empty.className = 'record-empty';
-      empty.textContent = '暂无图片，请先在分割页面导入或生成记录。';
+      empty.textContent = records.length ? '没有符合筛选条件的图片。' : '暂无图片，请先在数据管理页面导入记录。';
       recordList.appendChild(empty);
-      return;
     }
-    records.forEach((record, index) => {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = `record ${index === currentIndex ? 'active' : ''}`;
+  }
 
-      // Title line: concise ID + status badges. Keep long paths out of the layout;
-      // the full source path remains available via hover title.
-      const titleLine = document.createElement('div');
-      titleLine.className = 'record-title';
-      const idEl = document.createElement('b');
-      idEl.textContent = record.image_id;
-      titleLine.appendChild(idEl);
-      const badgeItems = [];
-      if (record.has_web_refined_mask) badgeItems.push('精修');
-      if (record.has_calibration) badgeItems.push('已标定');
-      if (record.has_measurement) badgeItems.push('已测量');
-      if (record.has_tissue_color_analysis) badgeItems.push('已分区');
-      if (badgeItems.length) {
-        const statusWrap = document.createElement('span');
-        statusWrap.className = 'record-badges';
-        badgeItems.forEach((label) => {
-          const badge = document.createElement('span');
-          badge.className = 'badge';
-          badge.textContent = label;
-          statusWrap.appendChild(badge);
-        });
-        titleLine.appendChild(statusWrap);
-      }
-      const subtitle = document.createElement('small');
-      const fullPath = record.image_path || '';
-      subtitle.textContent = fullPath ? '悬停查看原图路径' : '暂无原图路径';
-      subtitle.title = fullPath;
-      item.title = fullPath ? `原图路径：${fullPath}` : record.image_id;
-
-      const meta = document.createElement('div');
-      meta.className = 'record-main';
-      meta.appendChild(titleLine);
-      meta.appendChild(subtitle);
-
-      item.appendChild(meta);
-      item.addEventListener('click', () => selectRecord(index));
-      recordList.appendChild(item);
-    });
+  function applyRecordFilters() {
+    const entries = filteredRecordEntries();
+    renderRecords();
+    if (entries.length && !entries.some(({ index }) => index === currentIndex)) {
+      selectRecord(entries[0].index);
+    }
   }
 
   function loadMask(record) {
@@ -897,7 +996,13 @@ function initQuantificationPage() {
     const payload = await resp.json();
     records = payload.records || [];
     renderRecords();
-    if (records.length) selectRecord(Math.min(currentIndex, records.length - 1));
+    const entries = filteredRecordEntries();
+    if (entries.length) {
+      const nextIndex = entries.some(({ index }) => index === currentIndex)
+        ? currentIndex
+        : entries[0].index;
+      selectRecord(nextIndex);
+    }
   }
 
   // ── Event wiring ───────────────────────────────────────────────────────────────
@@ -906,6 +1011,8 @@ function initQuantificationPage() {
     if (calibMode) exitCalibMode();
     else enterCalibMode();
   });
+  patientFilterInput?.addEventListener('input', applyRecordFilters);
+  statusFilterSelect?.addEventListener('change', applyRecordFilters);
   autoCalibrationBtn.addEventListener('click', runAutoCalibration);
   measureBtn.addEventListener('click', runMeasurement);
   colorBtn.addEventListener('click', runTissueColorAnalysis);

@@ -50,6 +50,23 @@
           <a id="importImagesBtn" class="primary compact import-trigger" href="/data">数据管理</a>
           <input id="importImagesInput" class="visually-hidden-input" type="file" accept="image/*,.png,.jpg,.jpeg,.tif,.tiff,.bmp" multiple />
         </div>
+        <div class="record-filter-bar" aria-label="图像筛选">
+          <label class="record-filter-control">
+            <span>患者 ID</span>
+            <input id="recordPatientFilter" type="search" placeholder="全部患者" autocomplete="off" />
+          </label>
+          <label class="record-filter-control">
+            <span>状态</span>
+            <select id="recordStatusFilter">
+              <option value="all">全部状态</option>
+              <option value="unmarked">未标记</option>
+              <option value="prompted">已标</option>
+              <option value="sam2">有结果</option>
+              <option value="refined">已修正</option>
+            </select>
+          </label>
+          <div id="recordFilterSummary" class="record-filter-summary">全部图片</div>
+        </div>
         <div id="recordList" class="record-list"></div>
       </section>
     </aside>

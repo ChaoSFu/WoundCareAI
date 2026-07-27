@@ -30,6 +30,23 @@
           <h2>图像列表</h2>
           <span class="status-chip progress">Phase 1</span>
         </div>
+        <div class="record-filter-bar" aria-label="图像筛选">
+          <label class="record-filter-control">
+            <span>患者 ID</span>
+            <input id="quantPatientFilter" type="search" placeholder="全部患者" autocomplete="off" />
+          </label>
+          <label class="record-filter-control">
+            <span>状态</span>
+            <select id="quantStatusFilter">
+              <option value="all">全部状态</option>
+              <option value="unmarked">未标记</option>
+              <option value="prompted">已标</option>
+              <option value="sam2">有结果</option>
+              <option value="refined">已修正</option>
+            </select>
+          </label>
+          <div id="quantFilterSummary" class="record-filter-summary">全部图片</div>
+        </div>
         <div id="quantRecordList" class="record-list"></div>
       </section>
     </aside>

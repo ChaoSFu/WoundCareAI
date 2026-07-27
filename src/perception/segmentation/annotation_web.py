@@ -44,6 +44,17 @@ AUTH_SECRET = os.environ.get("WOUNDCARE_AUTH_SECRET") or hashlib.sha256(
     f"WoundCareAI:{AUTH_USERNAME}:{AUTH_PASSWORD}".encode("utf-8")
 ).hexdigest()
 AUTH_PUBLIC_PATHS = {"/login", "/api/login", "/api/logout", "/favicon.ico"}
+OFFLINE_CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "frame-ancestors 'self'",
+])
 MANAGED_IMAGE_NAME_RE = re.compile(
     r"^(?P<patient_id>P[A-Za-z0-9-]+)_"
     r"(?P<wound_id>W[A-Za-z0-9-]+)_"
@@ -1189,13 +1200,19 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def require_login(request: Request, call_next):
         path = request.url.path
         if _is_public_path(path) or _is_authenticated(request):
-            return await call_next(request)
+            response = await call_next(request)
+            response.headers.setdefault("Content-Security-Policy", OFFLINE_CONTENT_SECURITY_POLICY)
+            return response
         if _wants_json(request):
-            return JSONResponse({"detail": "Authentication required."}, status_code=401)
+            response = JSONResponse({"detail": "Authentication required."}, status_code=401)
+            response.headers.setdefault("Content-Security-Policy", OFFLINE_CONTENT_SECURITY_POLICY)
+            return response
         next_url = str(request.url.path)
         if request.url.query:
             next_url = f"{next_url}?{request.url.query}"
-        return RedirectResponse(url=f"/login?{urlencode({'next': next_url})}", status_code=303)
+        response = RedirectResponse(url=f"/login?{urlencode({'next': next_url})}", status_code=303)
+        response.headers.setdefault("Content-Security-Policy", OFFLINE_CONTENT_SECURITY_POLICY)
+        return response
 
     @app.get("/login")
     def login_page() -> FileResponse:
