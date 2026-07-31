@@ -19,6 +19,15 @@ REGION_LABELS: dict[str, str] = {
     "other": "其他/不确定",
 }
 
+REGION_LABEL_IDS: dict[str, int] = {
+    "black": 1,
+    "red": 2,
+    "yellow": 3,
+    "other": 4,
+}
+
+REGION_KEYS = ("black", "red", "yellow", "other")
+
 RYB_CLINICAL_BASIS: dict[str, str] = {
     "red": "红色通常代表血供较好、具有活性的组织，常见为健康肉芽组织或新生上皮，提示创面处于修复、增生阶段。",
     "yellow": "黄色多代表失活组织、纤维蛋白性腐肉、较多渗出物或脓性分泌物，可能提示炎症、细菌负荷增加或感染，需要进一步清创和评估。",
@@ -51,10 +60,87 @@ def analyze_wound_color_regions(
         raise ValueError("Cannot analyze color regions from an empty wound mask.")
 
     class_masks = _classify_ryb_masks(image, mask)
+    return _summarize_region_masks(
+        class_masks,
+        mask,
+        scale_x_mm_per_pixel,
+        scale_y_mm_per_pixel,
+        method="ryb_adaptive_hsv_connected_regions_v3",
+    )
+
+
+def analyze_wound_color_label_mask(
+    label_array: np.ndarray,
+    mask_array: np.ndarray,
+    scale_x_mm_per_pixel: float,
+    scale_y_mm_per_pixel: float,
+) -> dict[str, object]:
+    """Summarize a human-refined RYB label mask.
+
+    Label ids are stable training targets:
+    1=black, 2=red, 3=yellow, 4=other/uncertain. Pixels outside the wound mask
+    are ignored even if the label image contains values there.
+    """
+
+    mask = mask_array.astype(bool)
+    if label_array.shape != mask.shape:
+        raise ValueError(f"Label/mask shape mismatch: label={label_array.shape}, mask={mask.shape}")
+    if int(np.sum(mask)) == 0:
+        raise ValueError("Cannot analyze color regions from an empty wound mask.")
+    return _summarize_region_masks(
+        label_array_to_region_masks(label_array, mask),
+        mask,
+        scale_x_mm_per_pixel,
+        scale_y_mm_per_pixel,
+        method="ryb_manual_refined_regions_v1",
+    )
+
+
+def region_masks_to_label_array(region_masks: dict[str, np.ndarray], mask_array: np.ndarray) -> np.ndarray:
+    """Convert per-region masks into a compact label PNG array."""
+
+    mask = mask_array.astype(bool)
+    labels = np.zeros(mask.shape, dtype=np.uint8)
+    for key in ("red", "yellow", "black", "other"):
+        region = region_masks.get(key)
+        if region is None:
+            continue
+        labels[region.astype(bool) & mask] = REGION_LABEL_IDS[key]
+    labels[mask & (labels == 0)] = REGION_LABEL_IDS["other"]
+    labels[~mask] = 0
+    return labels
+
+
+def label_array_to_region_masks(label_array: np.ndarray, mask_array: np.ndarray) -> dict[str, np.ndarray]:
+    """Convert a compact label image back into per-region boolean masks."""
+
+    labels = label_array.astype(np.uint8)
+    mask = mask_array.astype(bool)
+    regions = {
+        key: (labels == label_id) & mask
+        for key, label_id in REGION_LABEL_IDS.items()
+    }
+    regions["other"] = regions["other"] | (mask & ~(
+        regions["black"] | regions["red"] | regions["yellow"] | regions["other"]
+    ))
+    return regions
+
+
+def _summarize_region_masks(
+    class_masks: dict[str, np.ndarray],
+    mask: np.ndarray,
+    scale_x_mm_per_pixel: float,
+    scale_y_mm_per_pixel: float,
+    *,
+    method: str,
+) -> dict[str, object]:
+    wound_pixel_count = int(np.sum(mask))
+    if wound_pixel_count == 0:
+        raise ValueError("Cannot analyze color regions from an empty wound mask.")
 
     pixel_area_cm2 = (scale_x_mm_per_pixel * scale_y_mm_per_pixel) / 100.0
     regions: dict[str, dict[str, object]] = {}
-    for key in ("black", "red", "yellow", "other"):
+    for key in REGION_KEYS:
         region_mask = class_masks[key]
         pixel_count = int(np.sum(region_mask))
         regions[key] = {
@@ -68,7 +154,7 @@ def analyze_wound_color_regions(
 
     wound_area_cm2 = round(wound_pixel_count * pixel_area_cm2, 4)
     return {
-        "method": "ryb_adaptive_hsv_connected_regions_v3",
+        "method": method,
         "classification_system": "RYB wound bed color classification",
         "clinical_basis": RYB_CLINICAL_BASIS,
         "wound_pixel_count": wound_pixel_count,

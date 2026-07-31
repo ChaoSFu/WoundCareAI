@@ -49,6 +49,13 @@ function initQuantificationPage() {
   const colorYellowRatio = document.getElementById('colorYellowRatio');
   const colorOtherArea = document.getElementById('colorOtherArea');
   const colorOtherRatio = document.getElementById('colorOtherRatio');
+  const colorEditStartBtn = document.getElementById('colorEditStartBtn');
+  const colorEditSaveBtn = document.getElementById('colorEditSaveBtn');
+  const colorEditExitBtn = document.getElementById('colorEditExitBtn');
+  const colorEditTools = document.getElementById('colorEditTools');
+  const colorBrushSize = document.getElementById('colorBrushSize');
+  const colorBrushSizeLabel = document.getElementById('colorBrushSizeLabel');
+  const colorEditUndoBtn = document.getElementById('colorEditUndoBtn');
 
   let image = new Image();
   let maskImage = null;
@@ -74,6 +81,22 @@ function initQuantificationPage() {
   let calibrationSaveSeq = 0;
   let currentMeasurement = null;
   let currentTissueColorAnalysis = null;
+  let colorEditMode = false;
+  let colorEditLabel = 'red';
+  let colorLabelCanvas = null;
+  let colorLabelCtx = null;
+  let colorEditOverlayCanvas = null;
+  let colorEditOverlayCtx = null;
+  let colorEditableMask = null;
+  let colorEditHistory = [];
+  let colorPainting = false;
+  const colorLabelIds = { black: 1, red: 2, yellow: 3, other: 4 };
+  const colorOverlayRgba = {
+    black: [31, 41, 55, 176],
+    red: [239, 68, 68, 168],
+    yellow: [250, 204, 21, 176],
+    other: [20, 184, 166, 0],
+  };
   const rybClinicalBasis = {
     black: '黑色通常代表坏死组织或干性焦痂，提示组织缺血、失活程度较重，通常需要评估血供后决定是否清创。',
     red: '红色通常代表血供较好、具有活性的组织，常见为健康肉芽组织或新生上皮，提示创面处于修复、增生阶段。',
@@ -297,7 +320,10 @@ function initQuantificationPage() {
     canvas.height = naturalHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const hasMask = maskImage?.complete && maskImage.naturalWidth > 0;
-    const hasColorOverlay = colorOverlayImage?.complete && colorOverlayImage.naturalWidth > 0;
+    const activeColorOverlay = colorEditMode && colorEditOverlayCanvas ? colorEditOverlayCanvas : colorOverlayImage;
+    const hasColorOverlay = activeColorOverlay
+      && (activeColorOverlay instanceof HTMLCanvasElement
+        || (activeColorOverlay.complete && activeColorOverlay.naturalWidth > 0));
     const drawOriginal = viewMode !== 'mask' || !hasMask;
 
     if (drawOriginal) {
@@ -328,7 +354,7 @@ function initQuantificationPage() {
     if (hasColorOverlay && viewMode === 'color') {
       ctx.save();
       ctx.globalAlpha = 0.78;
-      ctx.drawImage(colorOverlayImage, 0, 0, naturalWidth, naturalHeight);
+      ctx.drawImage(activeColorOverlay, 0, 0, naturalWidth, naturalHeight);
       ctx.restore();
     }
     applyCanvasDisplaySize();
@@ -672,6 +698,7 @@ function initQuantificationPage() {
   }
 
   async function loadTissueColorAnalysis(imageId) {
+    resetColorEditState();
     colorOverlayImage = null;
     try {
       const resp = await fetch(`/api/tissue-color-analysis?image_id=${encodeURIComponent(imageId)}`);
@@ -742,6 +769,7 @@ function initQuantificationPage() {
       if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '颜色分区失败');
       const result = await resp.json();
       currentTissueColorAnalysis = result;
+      resetColorEditState();
       await loadColorOverlay(record.image_id);
       displayTissueColorAnalysis(result);
       viewMode = 'color';
@@ -779,6 +807,214 @@ function initQuantificationPage() {
       nextOverlay.onerror = () => { colorOverlayImage = null; resolve(); };
       nextOverlay.src = `/tissue-color-overlay?image_id=${encodeURIComponent(imageId)}&t=${Date.now()}`;
     });
+  }
+
+  function resetColorEditState() {
+    colorEditMode = false;
+    colorPainting = false;
+    colorLabelCanvas = null;
+    colorLabelCtx = null;
+    colorEditOverlayCanvas = null;
+    colorEditOverlayCtx = null;
+    colorEditableMask = null;
+    colorEditHistory = [];
+    canvas.parentElement?.classList.remove('color-editing');
+    if (colorEditTools) colorEditTools.hidden = true;
+    if (colorEditStartBtn) colorEditStartBtn.hidden = false;
+    if (colorEditSaveBtn) colorEditSaveBtn.hidden = true;
+    if (colorEditExitBtn) colorEditExitBtn.hidden = true;
+    if (colorEditUndoBtn) colorEditUndoBtn.disabled = true;
+  }
+
+  function setColorEditUi(active) {
+    colorEditMode = active;
+    canvas.parentElement?.classList.toggle('color-editing', active);
+    if (colorEditTools) colorEditTools.hidden = !active;
+    if (colorEditStartBtn) colorEditStartBtn.hidden = active;
+    if (colorEditSaveBtn) colorEditSaveBtn.hidden = !active;
+    if (colorEditExitBtn) colorEditExitBtn.hidden = !active;
+    if (colorEditUndoBtn) colorEditUndoBtn.disabled = colorEditHistory.length === 0;
+    colorEditTools?.querySelectorAll('[data-color-edit-label]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.colorEditLabel === colorEditLabel);
+    });
+  }
+
+  function ensureColorEditCanvases() {
+    if (!naturalWidth || !naturalHeight) throw new Error('原图尚未加载，无法修正颜色分区。');
+    colorLabelCanvas = colorLabelCanvas || document.createElement('canvas');
+    colorEditOverlayCanvas = colorEditOverlayCanvas || document.createElement('canvas');
+    colorLabelCanvas.width = naturalWidth;
+    colorLabelCanvas.height = naturalHeight;
+    colorEditOverlayCanvas.width = naturalWidth;
+    colorEditOverlayCanvas.height = naturalHeight;
+    colorLabelCtx = colorLabelCanvas.getContext('2d', { willReadFrequently: true });
+    colorEditOverlayCtx = colorEditOverlayCanvas.getContext('2d', { willReadFrequently: true });
+    colorLabelCtx.imageSmoothingEnabled = false;
+    colorEditOverlayCtx.imageSmoothingEnabled = false;
+  }
+
+  async function loadColorLabel(imageId) {
+    ensureColorEditCanvases();
+    return new Promise((resolve, reject) => {
+      const labelImg = new Image();
+      labelImg.onload = () => {
+        colorLabelCtx.clearRect(0, 0, naturalWidth, naturalHeight);
+        colorLabelCtx.drawImage(labelImg, 0, 0, naturalWidth, naturalHeight);
+        buildColorEditableMask();
+        rebuildColorEditOverlay();
+        resolve();
+      };
+      labelImg.onerror = () => reject(new Error('当前颜色分区缺少可编辑标签图，请重新执行颜色分区。'));
+      labelImg.src = `/tissue-color-label?image_id=${encodeURIComponent(imageId)}&t=${Date.now()}`;
+    });
+  }
+
+  function buildColorEditableMask() {
+    const imageData = colorLabelCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+    colorEditableMask = new Uint8Array(naturalWidth * naturalHeight);
+    for (let i = 0, p = 0; i < imageData.data.length; i += 4, p += 1) {
+      colorEditableMask[p] = imageData.data[i] > 0 ? 1 : 0;
+    }
+  }
+
+  function rebuildColorEditOverlay() {
+    if (!colorLabelCtx || !colorEditOverlayCtx) return;
+    const labelData = colorLabelCtx.getImageData(0, 0, naturalWidth, naturalHeight);
+    const overlayData = colorEditOverlayCtx.createImageData(naturalWidth, naturalHeight);
+    const labelToKey = { 1: 'black', 2: 'red', 3: 'yellow', 4: 'other' };
+    for (let i = 0; i < labelData.data.length; i += 4) {
+      const key = labelToKey[labelData.data[i]];
+      if (!key) continue;
+      const rgba = colorOverlayRgba[key];
+      overlayData.data[i] = rgba[0];
+      overlayData.data[i + 1] = rgba[1];
+      overlayData.data[i + 2] = rgba[2];
+      overlayData.data[i + 3] = rgba[3];
+    }
+    colorEditOverlayCtx.putImageData(overlayData, 0, 0);
+    draw();
+  }
+
+  async function startColorEdit() {
+    const record = currentRecord();
+    if (!record || !currentTissueColorAnalysis) {
+      showToast('请先执行颜色分区，再进行人工修正。', 'error');
+      return;
+    }
+    if (calibMode) exitCalibMode();
+    try {
+      await loadColorLabel(record.image_id);
+    } catch (err) {
+      showToast(err.message || '标签图加载失败', 'error');
+      return;
+    }
+    colorEditHistory = [];
+    setColorEditUi(true);
+    viewMode = 'color';
+    updateViewSwitcher();
+    status(`${record.image_id} · 正在人工修正颜色分区，保存后会重新计算面积比例`);
+  }
+
+  function exitColorEdit({ redraw = true } = {}) {
+    resetColorEditState();
+    if (redraw) draw();
+    status(`${currentRecord()?.image_id || ''} · ${viewModeLabel()} · 缩放 ${Math.round(zoomScale * 100)}%`);
+  }
+
+  function pushColorEditHistory() {
+    if (!colorLabelCtx) return;
+    colorEditHistory.push(colorLabelCtx.getImageData(0, 0, naturalWidth, naturalHeight));
+    if (colorEditHistory.length > 12) colorEditHistory.shift();
+    if (colorEditUndoBtn) colorEditUndoBtn.disabled = false;
+  }
+
+  function undoColorEdit() {
+    const previous = colorEditHistory.pop();
+    if (!previous || !colorLabelCtx) return;
+    colorLabelCtx.putImageData(previous, 0, 0);
+    rebuildColorEditOverlay();
+    if (colorEditUndoBtn) colorEditUndoBtn.disabled = colorEditHistory.length === 0;
+  }
+
+  function colorCanvasPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: Math.round(((event.clientX - rect.left) / rect.width) * naturalWidth),
+      y: Math.round(((event.clientY - rect.top) / rect.height) * naturalHeight),
+    };
+  }
+
+  function paintColorLabel(event) {
+    if (!colorEditMode || viewMode !== 'color' || !colorLabelCtx || !colorEditableMask) return;
+    const point = colorCanvasPoint(event);
+    const brushDisplayPx = Number(colorBrushSize?.value || 24);
+    const radius = Math.max(1, brushDisplayPx / Math.max(zoomScale, 0.01));
+    const x0 = Math.max(0, Math.floor(point.x - radius));
+    const y0 = Math.max(0, Math.floor(point.y - radius));
+    const x1 = Math.min(naturalWidth - 1, Math.ceil(point.x + radius));
+    const y1 = Math.min(naturalHeight - 1, Math.ceil(point.y + radius));
+    const width = x1 - x0 + 1;
+    const height = y1 - y0 + 1;
+    if (width <= 0 || height <= 0) return;
+    const imageData = colorLabelCtx.getImageData(x0, y0, width, height);
+    const labelValue = colorLabelIds[colorEditLabel] || colorLabelIds.red;
+    const radius2 = radius * radius;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const px = x0 + x;
+        const py = y0 + y;
+        const dx = px - point.x;
+        const dy = py - point.y;
+        if ((dx * dx + dy * dy) > radius2) continue;
+        if (!colorEditableMask[py * naturalWidth + px]) continue;
+        const offset = (y * width + x) * 4;
+        imageData.data[offset] = labelValue;
+        imageData.data[offset + 1] = labelValue;
+        imageData.data[offset + 2] = labelValue;
+        imageData.data[offset + 3] = 255;
+      }
+    }
+    colorLabelCtx.putImageData(imageData, x0, y0);
+    rebuildColorEditOverlay();
+  }
+
+  async function saveColorEditRefinement() {
+    const record = currentRecord();
+    const maskKind = activeQuantMaskKind();
+    if (!record || !maskKind || !colorLabelCanvas) return;
+    colorEditSaveBtn.disabled = true;
+    colorEditSaveBtn.classList.add('running');
+    colorEditSaveBtn.textContent = '保存中…';
+    try {
+      const resp = await fetch('/api/tissue-color-analysis/refine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image_id: record.image_id,
+          mask_kind: maskKind,
+          label_png: colorLabelCanvas.toDataURL('image/png'),
+        }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || '保存颜色修正失败');
+      const result = await resp.json();
+      currentTissueColorAnalysis = result;
+      await loadColorOverlay(record.image_id);
+      displayTissueColorAnalysis(result);
+      markCurrentRecordColorAnalyzed();
+      exitColorEdit({ redraw: false });
+      viewMode = 'color';
+      draw();
+      renderRecords();
+      showToast('颜色分区修正已保存');
+      status(`${record.image_id} · 颜色分区人工修正已保存 · 缩放 ${Math.round(zoomScale * 100)}%`);
+    } catch (err) {
+      showToast(err.message || '保存颜色修正失败', 'error');
+      status(err.message || '保存颜色修正失败');
+    } finally {
+      colorEditSaveBtn.disabled = false;
+      colorEditSaveBtn.classList.remove('running');
+      colorEditSaveBtn.textContent = '保存修正';
+    }
   }
 
   function displayTissueColorAnalysis(result) {
@@ -961,6 +1197,7 @@ function initQuantificationPage() {
     currentMeasurement = null;
     currentTissueColorAnalysis = null;
     colorOverlayImage = null;
+    resetColorEditState();
     viewMode = 'combined';
     resultPanel.hidden = true;
     tissueColorPanel.hidden = true;
@@ -1016,6 +1253,20 @@ function initQuantificationPage() {
   autoCalibrationBtn.addEventListener('click', runAutoCalibration);
   measureBtn.addEventListener('click', runMeasurement);
   colorBtn.addEventListener('click', runTissueColorAnalysis);
+  colorEditStartBtn?.addEventListener('click', startColorEdit);
+  colorEditSaveBtn?.addEventListener('click', saveColorEditRefinement);
+  colorEditExitBtn?.addEventListener('click', () => exitColorEdit());
+  colorEditUndoBtn?.addEventListener('click', undoColorEdit);
+  colorBrushSize?.addEventListener('input', () => {
+    if (colorBrushSizeLabel) colorBrushSizeLabel.textContent = `${colorBrushSize.value}px`;
+  });
+  colorEditTools?.addEventListener('click', (event) => {
+    const target = event.target;
+    const btn = target instanceof Element ? target.closest('[data-color-edit-label]') : null;
+    if (!btn) return;
+    colorEditLabel = btn.dataset.colorEditLabel || 'red';
+    setColorEditUi(colorEditMode);
+  });
 
   calibOriginBtn.addEventListener('click', () => setCalibSubMode('O'));
   calibXBtn.addEventListener('click', () => setCalibSubMode('X'));
@@ -1049,6 +1300,19 @@ function initQuantificationPage() {
 
   // ── Pinch / Ctrl+wheel zoom (cursor-centred) ─────────────────────────────────
   const wrap = canvas.parentElement;
+  canvas.addEventListener('mousedown', (e) => {
+    if (!colorEditMode || viewMode !== 'color' || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    pushColorEditHistory();
+    colorPainting = true;
+    paintColorLabel(e);
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    if (!colorPainting) return;
+    e.preventDefault();
+    paintColorLabel(e);
+  });
   wrap.addEventListener('wheel', (e) => {
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
@@ -1067,6 +1331,7 @@ function initQuantificationPage() {
   // because the browser suppresses the click event when the pointer has moved.
   let panState = null;
   wrap.addEventListener('mousedown', (e) => {
+    if (colorEditMode) return;
     if (e.button !== 0) return;
     panState = { x: e.clientX, y: e.clientY, sl: wrap.scrollLeft, st: wrap.scrollTop, dragging: false };
   });
@@ -1082,6 +1347,7 @@ function initQuantificationPage() {
     canvas.style.cursor = 'grabbing';
   });
   document.addEventListener('mouseup', () => {
+    colorPainting = false;
     if (panState?.dragging) {
       wrap.style.cursor = '';
       canvas.style.cursor = calibMode ? 'crosshair' : '';

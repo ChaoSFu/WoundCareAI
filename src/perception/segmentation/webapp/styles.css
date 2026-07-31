@@ -1363,6 +1363,70 @@ code {
   color: var(--ink-soft);
 }
 
+.tissue-color-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tissue-color-actions button,
+.tissue-color-edit-tools button {
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+}
+
+.tissue-color-edit-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 10px;
+  border: 1px solid rgba(15, 159, 110, 0.16);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.74);
+}
+
+.tissue-color-edit-tools[hidden] {
+  display: none;
+}
+
+.color-edit-label {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.86);
+}
+
+.color-edit-label::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: -1px;
+}
+
+.color-edit-label.black::before { background: #1f2937; }
+.color-edit-label.red::before { background: #ef4444; }
+.color-edit-label.yellow::before { background: #facc15; }
+.color-edit-label.other::before { background: #14b8a6; }
+
+.color-edit-label.active {
+  color: #fff;
+  background: #111827;
+  border-color: #111827;
+}
+
+.canvas-wrap.color-editing {
+  cursor: crosshair;
+}
+
+.canvas-wrap.color-editing canvas {
+  cursor: crosshair;
+}
+
 .tissue-color-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

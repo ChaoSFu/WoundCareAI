@@ -120,6 +120,20 @@
               <div class="tissue-color-title">伤口颜色分区</div>
               <div class="tissue-color-note">RYB 分类仅统计精修 mask 内像素：红色偏修复/增生，黄色提示腐肉/渗出或炎症风险，黑色提示坏死/焦痂与血供复核。</div>
             </div>
+            <div class="tissue-color-actions">
+              <button id="colorEditStartBtn" type="button">人工修正</button>
+              <button id="colorEditSaveBtn" class="primary" type="button" hidden>保存修正</button>
+              <button id="colorEditExitBtn" type="button" hidden>退出</button>
+            </div>
+          </div>
+          <div id="colorEditTools" class="tissue-color-edit-tools" hidden>
+            <span class="toolbar-label">修正笔刷</span>
+            <button type="button" class="color-edit-label black" data-color-edit-label="black">黑色</button>
+            <button type="button" class="color-edit-label red active" data-color-edit-label="red">红色</button>
+            <button type="button" class="color-edit-label yellow" data-color-edit-label="yellow">黄色</button>
+            <button type="button" class="color-edit-label other" data-color-edit-label="other">其他</button>
+            <label class="field">笔刷 <input id="colorBrushSize" type="range" min="4" max="80" value="24" /> <span id="colorBrushSizeLabel">24px</span></label>
+            <button id="colorEditUndoBtn" type="button" disabled>撤销</button>
           </div>
           <div class="tissue-color-grid">
             <div class="color-metric black">

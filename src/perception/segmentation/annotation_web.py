@@ -670,6 +670,9 @@ class AnnotationServerState:
     def _tissue_color_overlay_path(self, image_id: str) -> Path:
         return self.quant_dir / "tissue_color_overlays" / f"{image_id}.png"
 
+    def _tissue_color_label_path(self, image_id: str) -> Path:
+        return self.quant_dir / "tissue_color_labels" / f"{image_id}.png"
+
     def _calibration_candidate_path(self, candidate_id: str) -> Path:
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate_id)
         return self.quant_dir / "calibration_candidates" / f"{safe_id}.json"
@@ -814,6 +817,7 @@ class AnnotationServerState:
             analyze_wound_color_regions,
             build_color_overlay,
             classify_wound_color_masks,
+            region_masks_to_label_array,
         )
 
         if image_id not in self.record_by_image_id:
@@ -838,6 +842,11 @@ class AnnotationServerState:
             float(calibration["scale_y_mm_per_pixel"]),
         )
         region_masks = classify_wound_color_masks(image_array, mask_array)
+        label_array = region_masks_to_label_array(region_masks, mask_array)
+        label_path = self._tissue_color_label_path(image_id)
+        label_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.fromarray(label_array, mode="L").save(label_path)
+
         overlay_array = build_color_overlay(mask_array.shape, region_masks)
         overlay_path = self._tissue_color_overlay_path(image_id)
         overlay_path.parent.mkdir(parents=True, exist_ok=True)
@@ -848,7 +857,9 @@ class AnnotationServerState:
             "mask_kind": mask_kind,
             "image_path": str(image_path),
             "mask_path": str(mask_path),
+            "label_path": str(label_path),
             "overlay_path": str(overlay_path),
+            "source": "auto",
             "analysis": analysis,
             "calibration": calibration,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -866,6 +877,102 @@ class AnnotationServerState:
         tmp.replace(path)
         self._sync_clinical_db(
             f"tissue color analysis {image_id}",
+            lambda db: db.save_tissue_color_analysis(result),
+        )
+        return result
+
+    def save_tissue_color_refinement(
+        self,
+        image_id: str,
+        mask_kind: str,
+        label_png: str,
+    ) -> dict[str, object]:
+        try:
+            import numpy as np
+            from PIL import Image as PILImage
+        except ImportError as exc:
+            raise RuntimeError("numpy and Pillow are required for tissue color refinement.") from exc
+        from ..color_analysis import (
+            analyze_wound_color_label_mask,
+            build_color_overlay,
+            label_array_to_region_masks,
+        )
+
+        if image_id not in self.record_by_image_id:
+            raise KeyError(image_id)
+        if "," not in label_png:
+            raise ValueError("Expected a data URL containing base64 PNG content.")
+        calibration = self.load_calibration(image_id)
+        if calibration is None:
+            raise ValueError(f"No calibration for {image_id}. Please calibrate first.")
+
+        previous = self.load_tissue_color_analysis(image_id)
+        image_path = self.image_path_for(image_id)
+        mask_path = self.mask_path_for(image_id, mask_kind)
+        image_img = PILImage.open(image_path).convert("RGB")
+        mask_img = PILImage.open(mask_path).convert("L")
+        if mask_img.size != image_img.size:
+            mask_img = mask_img.resize(image_img.size, resample=PILImage.Resampling.NEAREST)
+
+        _, encoded = label_png.split(",", 1)
+        label_bytes = base64.b64decode(encoded)
+        with tempfile.NamedTemporaryFile("wb", delete=False) as handle:
+            handle.write(label_bytes)
+            temp_label_input = Path(handle.name)
+        try:
+            label_img = PILImage.open(temp_label_input).convert("L")
+            if label_img.size != image_img.size:
+                label_img = label_img.resize(image_img.size, resample=PILImage.Resampling.NEAREST)
+            mask_array = np.array(mask_img) > 127
+            label_array = np.array(label_img, dtype=np.uint8)
+            label_array[~mask_array] = 0
+            label_array[mask_array & ~np.isin(label_array, [1, 2, 3, 4])] = 4
+        finally:
+            temp_label_input.unlink(missing_ok=True)
+
+        analysis = analyze_wound_color_label_mask(
+            label_array,
+            mask_array,
+            float(calibration["scale_x_mm_per_pixel"]),
+            float(calibration["scale_y_mm_per_pixel"]),
+        )
+        region_masks = label_array_to_region_masks(label_array, mask_array)
+
+        label_path = self._tissue_color_label_path(image_id)
+        label_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.fromarray(label_array, mode="L").save(label_path)
+
+        overlay_array = build_color_overlay(mask_array.shape, region_masks)
+        overlay_path = self._tissue_color_overlay_path(image_id)
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        PILImage.fromarray(overlay_array, mode="RGBA").save(overlay_path)
+
+        result: dict[str, object] = {
+            "image_id": image_id,
+            "mask_kind": mask_kind,
+            "image_path": str(image_path),
+            "mask_path": str(mask_path),
+            "label_path": str(label_path),
+            "overlay_path": str(overlay_path),
+            "source": "manual_refined",
+            "analysis": analysis,
+            "calibration": calibration,
+            "previous_analysis": previous.get("analysis") if isinstance(previous, dict) else None,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "note": (
+                "RYB color labels were manually refined by a human reviewer inside the wound mask. "
+                "They are auxiliary documentation/training data and are not clinical diagnoses."
+            ),
+        }
+        path = self._tissue_color_analysis_path(image_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as fh:
+            json.dump(result, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            tmp = Path(fh.name)
+        tmp.replace(path)
+        self._sync_clinical_db(
+            f"tissue color refinement {image_id}",
             lambda db: db.save_tissue_color_analysis(result),
         )
         return result
@@ -1487,12 +1594,31 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             _raise_bad_request(exc)
         return JSONResponse(result)
 
+    @app.post("/api/tissue-color-analysis/refine")
+    async def refine_tissue_color_analysis(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            image_id = str(payload["image_id"])
+            mask_kind = str(payload.get("mask_kind", "web_refined"))
+            label_png = str(payload["label_png"])
+            result = state.save_tissue_color_refinement(image_id, mask_kind, label_png)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        return JSONResponse(result)
+
     @app.get("/tissue-color-overlay")
     def get_tissue_color_overlay(image_id: str) -> FileResponse:
         overlay_path = state._tissue_color_overlay_path(image_id)
         if not overlay_path.exists():
             raise HTTPException(status_code=404, detail=f"No tissue color overlay for {image_id}")
         return FileResponse(overlay_path)
+
+    @app.get("/tissue-color-label")
+    def get_tissue_color_label(image_id: str) -> FileResponse:
+        label_path = state._tissue_color_label_path(image_id)
+        if not label_path.exists():
+            raise HTTPException(status_code=404, detail=f"No tissue color label mask for {image_id}")
+        return FileResponse(label_path)
 
     @app.get("/polygon")
     def get_polygon(image_id: str, kind: str = "sam2") -> JSONResponse:
