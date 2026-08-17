@@ -1702,7 +1702,7 @@ code {
 
 .data-stats {
   display: grid;
-  grid-template-columns: minmax(150px, 1.05fr) repeat(5, minmax(112px, 1fr));
+  grid-template-columns: minmax(150px, 1.05fr) repeat(6, minmax(112px, 1fr));
   gap: 8px;
   margin: 0 0 12px;
 }
@@ -1770,6 +1770,7 @@ code {
 .data-stat-card.sam2::before { background: rgba(245, 158, 11, 0.5); }
 .data-stat-card.refined::before { background: rgba(15, 159, 110, 0.58); }
 .data-stat-card.measured::before { background: rgba(20, 184, 166, 0.54); }
+.data-stat-card.ai-report::before { background: rgba(99, 102, 241, 0.52); }
 
 .data-table {
   width: 100%;

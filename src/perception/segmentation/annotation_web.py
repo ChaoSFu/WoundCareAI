@@ -336,8 +336,46 @@ class AnnotationServerState:
                 except Exception as exc:  # noqa: BLE001 - one bad review should not disable DB sync.
                     LOGGER.warning("Skipping LLM review DB sync for %s: %s", review_path, exc)
 
+    def _llm_review_status_by_wound(self) -> dict[tuple[str, str], dict[str, object]]:
+        """Return latest saved AI report review status keyed by patient and wound."""
+
+        review_dir = self.quant_dir / "llm_report_reviews"
+        if not review_dir.exists():
+            return {}
+
+        latest: dict[tuple[str, str], tuple[tuple[str, float], dict[str, object]]] = {}
+        for path in review_dir.glob("*.json"):
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    review = json.load(handle)
+            except (OSError, json.JSONDecodeError) as exc:
+                LOGGER.warning("Skipping unreadable LLM report review %s: %s", path, exc)
+                continue
+            if not isinstance(review, dict):
+                continue
+            patient_id = str(review.get("patient_id") or "")
+            wound_id = str(review.get("wound_id") or "")
+            if not patient_id or not wound_id:
+                continue
+            sort_key = (str(review.get("created_at") or ""), path.stat().st_mtime)
+            current = latest.get((patient_id, wound_id))
+            if current is None or sort_key > current[0]:
+                latest[(patient_id, wound_id)] = (sort_key, review)
+
+        return {
+            key: {
+                "review_id": str(review.get("review_id") or ""),
+                "created_at": str(review.get("created_at") or ""),
+                "provider": str(review.get("provider") or ""),
+                "model": str(review.get("model") or review.get("model_name") or ""),
+                "status": str(review.get("status") or ""),
+            }
+            for key, (_, review) in latest.items()
+        }
+
     def records_payload(self) -> list[dict[str, object]]:
         payloads = []
+        llm_review_by_wound = self._llm_review_status_by_wound()
         for record in self.records:
             image_path = Path(record.image_path)
             is_imported = record.notes.startswith("imported_via") or self.import_output_dir in image_path.parents
@@ -351,11 +389,13 @@ class AnnotationServerState:
             local_image_match = re.search(r"image_local_id=([^;]+)", record.notes or "")
             visit_date_match = re.search(r"visit_date=([^;]+)", record.notes or "")
             visit_seq_match = re.search(r"visit_sequence=([^;]+)", record.notes or "")
+            wound_id = wound_match.group(1) if wound_match else ""
+            llm_review = llm_review_by_wound.get((record.patient_id, wound_id))
             payloads.append({
                 "image_id": record.image_id,
                 "patient_id": record.patient_id,
                 "visit_id": record.visit_id,
-                "wound_id": wound_match.group(1) if wound_match else "",
+                "wound_id": wound_id,
                 "image_local_id": local_image_match.group(1) if local_image_match else "",
                 "visit_date": visit_date_match.group(1) if visit_date_match else "",
                 "visit_sequence": visit_seq_match.group(1) if visit_seq_match else "",
@@ -375,6 +415,8 @@ class AnnotationServerState:
                 "has_calibration": self._calibration_path(record.image_id).exists(),
                 "has_measurement": self._measurement_path(record.image_id).exists(),
                 "has_tissue_color_analysis": self._tissue_color_analysis_path(record.image_id).exists(),
+                "has_llm_report_review": bool(llm_review),
+                "llm_report_review": llm_review or {},
                 "is_imported": is_imported,
                 "can_delete": is_imported,
                 "source_filename": image_path.name,

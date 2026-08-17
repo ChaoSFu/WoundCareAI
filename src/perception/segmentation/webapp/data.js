@@ -120,6 +120,7 @@ function initDataPage() {
     if (record.has_web_refined_mask) badges.push('精修');
     if (record.has_calibration) badges.push('标定');
     if (record.has_measurement) badges.push('测量');
+    if (record.has_llm_report_review) badges.push('AI报告');
     return badges.length ? badges : ['原图'];
   }
 
@@ -135,6 +136,7 @@ function initDataPage() {
       if (record.has_sam2_mask) counts.sam2 += 1;
       if (record.has_web_refined_mask) counts.refined += 1;
       if (record.has_measurement) counts.measured += 1;
+      if (record.has_llm_report_review) counts.aiReport += 1;
       return counts;
     }, {
       total: 0,
@@ -143,6 +145,7 @@ function initDataPage() {
       sam2: 0,
       refined: 0,
       measured: 0,
+      aiReport: 0,
     });
   }
 
@@ -159,6 +162,7 @@ function initDataPage() {
       { label: '有结果', value: filteredCounts.sam2, note: '已有 SAM2 结果', accent: 'sam2' },
       { label: '已修正', value: filteredCounts.refined, note: '人工精修 mask', accent: 'refined' },
       { label: '已测量', value: filteredCounts.measured, note: '已有定量结果', accent: 'measured' },
+      { label: 'AI 报告', value: filteredCounts.aiReport, note: '已有 AI 分析', accent: 'ai-report' },
     ];
     statsEl.innerHTML = `
       <div class="data-stats-summary">
@@ -224,6 +228,7 @@ function initDataPage() {
           record.image_local_id,
           record.image_path,
           recordStatus(record),
+          record.has_llm_report_review ? 'AI报告 AI分析 已分析' : '',
           measurementSummary(record),
         ].join(' '));
         return (!patient || normalized(record.patient_id).includes(patient))
