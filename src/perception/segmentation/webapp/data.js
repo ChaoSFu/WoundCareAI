@@ -12,6 +12,7 @@ function initDataPage() {
   const filterPatient = document.getElementById('filterPatient');
   const filterWound = document.getElementById('filterWound');
   const filterKeyword = document.getElementById('filterKeyword');
+  const statsEl = document.getElementById('dataStats');
   const sortHeaders = Array.from(document.querySelectorAll('.data-sort-header'));
   const previewModal = document.getElementById('dataPreviewModal');
   const previewClose = document.getElementById('dataPreviewClose');
@@ -122,6 +123,59 @@ function initDataPage() {
     return badges.length ? badges : ['原图'];
   }
 
+  function recordHasPrompt(record) {
+    return Boolean(record.prompt && (record.prompt.bounding_box || record.prompt.points?.length));
+  }
+
+  function recordStatusStats(records) {
+    return records.reduce((counts, record) => {
+      counts.total += 1;
+      if (!recordHasPrompt(record)) counts.unmarked += 1;
+      if (recordHasPrompt(record)) counts.prompted += 1;
+      if (record.has_sam2_mask) counts.sam2 += 1;
+      if (record.has_web_refined_mask) counts.refined += 1;
+      if (record.has_measurement) counts.measured += 1;
+      return counts;
+    }, {
+      total: 0,
+      unmarked: 0,
+      prompted: 0,
+      sam2: 0,
+      refined: 0,
+      measured: 0,
+    });
+  }
+
+  function renderStats(filteredRecords) {
+    if (!statsEl) return;
+    const allCounts = recordStatusStats(allRecords);
+    const filteredCounts = recordStatusStats(filteredRecords);
+    const hasFilter = filteredRecords.length !== allRecords.length
+      || Boolean(filterPatient.value || filterWound.value || filterKeyword.value);
+    const scopeLabel = hasFilter ? '当前筛选' : '全部数据';
+    const items = [
+      { label: '未标记', value: filteredCounts.unmarked, note: '未做 Prompt 标注', accent: 'neutral' },
+      { label: '已标', value: filteredCounts.prompted, note: '已有 Prompt', accent: 'prompted' },
+      { label: '有结果', value: filteredCounts.sam2, note: '已有 SAM2 结果', accent: 'sam2' },
+      { label: '已修正', value: filteredCounts.refined, note: '人工精修 mask', accent: 'refined' },
+      { label: '已测量', value: filteredCounts.measured, note: '已有定量结果', accent: 'measured' },
+    ];
+    statsEl.innerHTML = `
+      <div class="data-stats-summary">
+        <span>${scopeLabel}</span>
+        <strong>${filteredCounts.total}</strong>
+        <small>/ ${allCounts.total} 张</small>
+      </div>
+      ${items.map((item) => `
+        <div class="data-stat-card ${item.accent}">
+          <span>${item.label}</span>
+          <strong>${item.value}</strong>
+          <small>${item.note}</small>
+        </div>
+      `).join('')}
+    `;
+  }
+
   function bestMaskKind(record) {
     if (record.has_web_refined_mask) return 'web_refined';
     if (record.has_sam2_mask) return 'sam2';
@@ -189,9 +243,11 @@ function initDataPage() {
   }
 
   function renderCurrentRecords() {
-    renderRecords(currentFilteredRecords());
+    const filteredRecords = currentFilteredRecords();
+    renderRecords(filteredRecords);
+    renderStats(filteredRecords);
     updateSortHeaders();
-    status(`当前显示 ${currentFilteredRecords().length} / ${allRecords.length} 张图片。`);
+    status(`当前显示 ${filteredRecords.length} / ${allRecords.length} 张图片。`);
   }
 
   function updateSortHeaders() {
