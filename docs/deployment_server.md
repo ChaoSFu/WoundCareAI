@@ -81,3 +81,11 @@ nano configs/storage.local.yaml
 
 The app reads `configs/storage.yaml` and then automatically applies
 `configs/storage.local.yaml` when present.
+
+## Offline Interview ASR and SOP Pipeline
+
+The Qwen3-ASR server setup, model directory layout, local preflight and four-demo
+workflow are documented in [interview corpus SOP bootstrap](interview_corpus_sop_bootstrap.md#6-服务器-cli-运行顺序).
+It uses a separate `wound-asr` Python 3.12 environment and stores model weights
+under `/data/models_home/asr/`; the existing web application environment is not
+modified.

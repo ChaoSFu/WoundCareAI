@@ -123,22 +123,40 @@ approved_at: null
 
 ## 6. 服务器 CLI 运行顺序
 
-入口：`scripts/interviews/offline_sop_pipeline.py`。流程只接收本机 faster-whisper 模型目录和绑定在 loopback 地址的 OpenAI-compatible LLM 服务；模型未就绪或授权未确认时会停止。录音、原始转写、受控脱敏复核文件权限设为仅当前用户可读写（POSIX 系统）。
+入口：`scripts/interviews/offline_sop_pipeline.py`。ASR 可选本地 Qwen3-ASR vLLM 后端或 faster-whisper；Qwen3-ASR 模型和 ForcedAligner 均要求传本地目录，Hugging Face/Transformers 离线变量会阻止加载时联网回退。脱敏、抽取和 SOP 构建只访问绑定在 loopback 地址的 OpenAI-compatible LLM 服务。未完成授权登记的音频不能转写。录音、原始转写、受控脱敏复核文件权限设为仅当前用户可读写（POSIX 系统）。
 
-先在服务器准备 Python 环境和模型文件。模型目录必须是 faster-whisper 可直接读取的 CTranslate2 格式，包含 `model.bin` 等文件；脚本只传入本地目录并启用 `local_files_only=True`，不会依据模型名称联网下载。ASR JSONL 转写准确性仍需人工检查。当前 ASR 不做说话人分离，识别出的片段角色初始为 `unknown`。[faster-whisper 官方说明](https://github.com/SYSTRAN/faster-whisper/blob/master/README.md)
+推荐先用 A100 80G 对四个 demo 试跑 Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B。它返回的强制对齐时间戳会被合并为适合人工校对的文本片段；分段的说话人仍置为 `unknown`，必须人工标注。ForcedAligner 官方说明支持最长 5 分钟语音；超过此长度的录音需先切分后分别转写。安装 Qwen ASR 时使用独立 Python 3.12 环境，避免与项目现有应用及 vLLM 依赖冲突。模型仓库及安装方式见[上游 README](https://github.com/QwenLM/Qwen3-ASR/blob/main/README.md)。
 
 ```bash
-cd /srv/WoundCareAI
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements/interview_pipeline.txt
+# 在项目服务器上获取部署分支；模型权重不提交到 Git。
+cd ~/code/WoundCareAI
+git fetch origin codex/offline-sop-workflow
+git checkout -B codex/offline-sop-workflow origin/codex/offline-sop-workflow
 
-# 先做无患者数据的服务器预检：只加载本地 ASR 模型，并给本机 LLM 发送合成 JSON 探测文本。
+# 单独创建 ASR 环境。服务器上已有 conda 时使用此方式；不要装进 wound-base。
+conda create -n wound-asr python=3.12 -y
+conda activate wound-asr
+python -m pip install --upgrade pip
+python -m pip install -r requirements/interview_pipeline_qwen_asr.txt
+
+# 模型放在现有 /data/models_home 布局下。ModelScope 下载只发生在准备阶段。
+mkdir -p /data/models_home/asr
+modelscope download --model Qwen/Qwen3-ASR-1.7B \
+  --local_dir /data/models_home/asr/Qwen3-ASR-1.7B
+modelscope download --model Qwen/Qwen3-ForcedAligner-0.6B \
+  --local_dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B
+
+# 确认本地快照完整：两目录均应含 config.json 与权重文件。
+ls -lah /data/models_home/asr/Qwen3-ASR-1.7B
+ls -lah /data/models_home/asr/Qwen3-ForcedAligner-0.6B
+
+# 先做无患者数据预检：向本机 LLM 发合成 JSON，再加载本地 ASR 与 ForcedAligner。
 python scripts/interviews/offline_sop_pipeline.py preflight \
-  --model-dir /srv/models/faster-whisper-large-v3 \
-  --device cuda --compute-type float16 \
+  --asr-backend qwen3-asr \
+  --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
+  --aligner-dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B \
+  --device cuda --gpu-memory-utilization 0.7 \
   --llm-base-url http://127.0.0.1:8001/v1 --model qwen-vl-wound
-# 若 Qwen 与 ASR 共用 GPU 且 ASR 因显存不足加载失败，先试 --device cpu --compute-type int8；预检不读取录音。
 
 # input 目录中只放本批四段音频；支持 wav/mp3/m4a/flac/aac/ogg/opus
 python scripts/interviews/offline_sop_pipeline.py init \
@@ -152,11 +170,13 @@ for id in demo_001 demo_002 demo_003 demo_004; do
     --reviewer "数据负责人" --note "按机构批准的语料用途登记"
 done
 
-# model-dir 是服务器上的本地模型目录；GPU 示例。CPU 可改为 --device cpu --compute-type int8
+# 转写需要授权已批准的录音。Qwen ASR 使用 vLLM + ForcedAligner；启动后仅从本地模型目录读取权重。
 python scripts/interviews/offline_sop_pipeline.py transcribe \
   --batch-id demo_2026_01 \
-  --model-dir /srv/models/faster-whisper-large-v3 \
-  --device cuda --compute-type float16 --language zh
+  --asr-backend qwen3-asr \
+  --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
+  --aligner-dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B \
+  --device cuda --gpu-memory-utilization 0.7 --language zh
 
 # 准备可校对 JSONL；逐段核对 raw_text、否定词/药名/数量/时间，并填写 speaker_role。
 python scripts/interviews/offline_sop_pipeline.py prepare-review --batch-id demo_2026_01
@@ -183,6 +203,8 @@ python scripts/interviews/offline_sop_pipeline.py build-sop \
   --batch-id demo_2026_01 --llm-base-url "$LLM" --model "$MODEL"
 python scripts/interviews/offline_sop_pipeline.py review-pack --batch-id demo_2026_01
 ```
+
+若需保留 faster-whisper 作为对照，使用现有独立环境并在 `preflight` / `transcribe` 上指定 `--asr-backend faster-whisper`，`--model-dir` 指向 CTranslate2 模型（包含 `model.bin`）。不要把 HF 格式的 Qwen 模型目录传给 faster-whisper。
 
 命令每阶段写回清单，可在检查 `corpus_manifest.csv` 后按阶段续跑。`redact` 会先做电话/证件号/邮箱规则替换，再让本地 LLM 找剩余直接标识符；每条改写只接受原文中精确匹配的片段。脱敏输出带一份受控的原文对照复核稿，必须由授权人员在服务器核验后执行 `approve-redaction`。LLM 响应和报错不会把原始对话打印到终端。网络层只接受 `localhost`、`127.0.0.1`、`::1` 的 HTTP 地址，避免把原文或病患文本发给远端 API。
 

@@ -1,0 +1,4 @@
+# Separate Python 3.12 environment for the Qwen3-ASR vLLM backend.
+# qwen-asr 0.0.6 pins the tested vLLM dependency in its [vllm] extra.
+qwen-asr[vllm]==0.0.6
+modelscope>=1.25,<2.0

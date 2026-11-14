@@ -35,7 +35,8 @@ MANIFEST_FIELDS = [
     "demo_id", "audio_path", "sha256", "format", "duration_seconds",
     "encounter_stage", "wound_type_hint", "speaker_roles",
     "authorization_status", "authorization_reviewer", "authorization_note",
-    "asr_status", "language", "transcript_status", "transcript_reviewer",
+    "asr_status", "asr_backend", "asr_model", "aligner_model", "language",
+    "transcript_status", "transcript_reviewer",
     "redaction_status", "redaction_reviewer", "annotation_status",
 ]
 DIRECT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -186,6 +187,120 @@ def digest_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def validate_hf_model_dir(model_dir: Path, label: str) -> None:
+    """Require a complete, local Hugging Face model snapshot."""
+    if not model_dir.is_dir() or not (model_dir / "config.json").is_file():
+        raise PipelineError(f"{label} 必须是包含 config.json 的本地模型目录：{model_dir}")
+    has_weights = any(model_dir.glob("*.safetensors")) or any(model_dir.glob("*.bin"))
+    if not has_weights:
+        raise PipelineError(f"{label} 缺少本地权重文件（*.safetensors 或 *.bin）：{model_dir}")
+
+
+def load_asr_backend(args: argparse.Namespace) -> tuple[Any, str, str]:
+    """Load a selected ASR backend exclusively from local model directories."""
+    model_dir = Path(args.model_dir).expanduser().resolve()
+    if args.asr_backend == "faster-whisper":
+        if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
+            raise PipelineError("--model-dir 必须指向本地 faster-whisper/CTranslate2 模型目录（需包含 model.bin）；不会自动下载模型。")
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            raise PipelineError("未安装 faster-whisper。请安装 requirements/interview_pipeline.txt 中的依赖。") from exc
+        try:
+            model = WhisperModel(str(model_dir), device=args.device, compute_type=args.compute_type, local_files_only=True)
+        except Exception as exc:
+            raise PipelineError(f"本地 faster-whisper 模型加载失败（{type(exc).__name__}）") from exc
+        return model, str(model_dir), ""
+
+    if args.device != "cuda":
+        raise PipelineError("Qwen3-ASR vLLM 后端需要 CUDA；请使用 --device cuda")
+    validate_hf_model_dir(model_dir, "Qwen3-ASR 模型")
+    if not args.aligner_dir:
+        raise PipelineError("Qwen3-ASR 需要通过 --aligner-dir 指定本地 Qwen3-ForcedAligner 模型目录")
+    aligner_dir = Path(args.aligner_dir).expanduser().resolve()
+    validate_hf_model_dir(aligner_dir, "Qwen3-ForcedAligner 模型")
+    # Prevent Hugging Face/Transformers fallback downloads if a local snapshot is incomplete.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        import torch
+        from qwen_asr import Qwen3ASRModel
+    except ImportError as exc:
+        raise PipelineError("未安装 Qwen3-ASR 运行依赖。请在独立环境安装 requirements/interview_pipeline_qwen_asr.txt。") from exc
+    try:
+        model = Qwen3ASRModel.LLM(
+            model=str(model_dir),
+            gpu_memory_utilization=args.gpu_memory_utilization,
+            max_inference_batch_size=1,
+            max_new_tokens=args.max_new_tokens,
+            forced_aligner=str(aligner_dir),
+            forced_aligner_kwargs={"dtype": torch.bfloat16, "device_map": "cuda:0"},
+        )
+    except Exception as exc:
+        raise PipelineError(f"本地 Qwen3-ASR/ForcedAligner 加载失败（{type(exc).__name__}）；检查 CUDA、依赖版本和模型文件") from exc
+    return model, str(model_dir), str(aligner_dir)
+
+
+def qwen_language(language: str) -> str | None:
+    value = language.strip().lower()
+    if value in {"", "auto", "none"}:
+        return None
+    aliases = {"zh": "Chinese", "zh-cn": "Chinese", "en": "English", "yue": "Cantonese"}
+    return aliases.get(value, language)
+
+
+def qwen_segments(result: Any, demo_id: str, asr_model: str, aligner_model: str) -> list[dict[str, Any]]:
+    timestamps = getattr(result, "time_stamps", None)
+    if not timestamps:
+        raise PipelineError(f"{demo_id} Qwen3-ASR 没有返回时间戳；请确认 ForcedAligner 加载成功和录音时长不超过 5 分钟")
+    language = str(getattr(result, "language", "") or "")
+    separator = "" if language.lower() in {"chinese", "zh", "cantonese", "yue"} else " "
+    chunks: list[list[Any]] = []
+    current: list[Any] = []
+    current_chars = 0
+    previous_end: float | None = None
+    sentence_end = re.compile(r"[。！？!?；;.!…]$")
+    for item in timestamps:
+        text = str(getattr(item, "text", "") or "")
+        if not text.strip():
+            continue
+        start = float(getattr(item, "start_time"))
+        end = float(getattr(item, "end_time"))
+        if current and previous_end is not None and start - previous_end >= 0.8:
+            chunks.append(current)
+            current, current_chars = [], 0
+        current.append(item)
+        current_chars += len(text)
+        previous_end = end
+        if current_chars >= 60 or sentence_end.search(text.strip()):
+            chunks.append(current)
+            current, current_chars = [], 0
+            previous_end = None
+    if current:
+        chunks.append(current)
+
+    segments: list[dict[str, Any]] = []
+    for index, chunk in enumerate(chunks, 1):
+        pieces = [str(getattr(item, "text", "") or "") for item in chunk]
+        start = min(float(getattr(item, "start_time")) for item in chunk)
+        end = max(float(getattr(item, "end_time")) for item in chunk)
+        segments.append({
+            "demo_id": demo_id,
+            "segment_id": f"{demo_id}_s{index:04d}",
+            "start_ms": round(start * 1000),
+            "end_ms": round(end * 1000),
+            "speaker_role": "unknown",
+            "speaker_review_status": "unreviewed",
+            "raw_text": separator.join(pieces).strip(),
+            "asr_backend": "qwen3-asr-vllm",
+            "asr_model": asr_model,
+            "aligner_model": aligner_model,
+            "asr_confidence": None,
+            "review_status": "unreviewed",
+        })
+    return segments
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     source = Path(args.input_dir).expanduser().resolve()
     if not source.is_dir():
@@ -255,56 +370,66 @@ def cmd_authorize(args: argparse.Namespace) -> None:
 
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
-    model_dir = Path(args.model_dir).expanduser().resolve()
-    if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
-        raise PipelineError("--model-dir 必须指向本地 faster-whisper/CTranslate2 模型目录（需包含 model.bin）；不会自动下载模型。")
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:
-        raise PipelineError("未安装 faster-whisper。请安装 requirements/interview_pipeline.txt 中的依赖。") from exc
     root = batch_root(args.batch_id, args.project_root)
     manifest_path, rows = manifest_for(root)
     selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
     if any(row.get("authorization_status") != "approved" for row in selected):
         blocked = ", ".join(row["demo_id"] for row in selected if row.get("authorization_status") != "approved")
         raise PipelineError(f"以下样本授权状态不是 approved，已停止：{blocked}")
-    try:
-        model = WhisperModel(str(model_dir), device=args.device, compute_type=args.compute_type, local_files_only=True)
-    except Exception as exc:
-        raise PipelineError(f"本地 ASR 模型加载失败（不会尝试联网下载）：{type(exc).__name__}") from exc
+    model, model_path, aligner_path = load_asr_backend(args)
     for row in selected:
         audio_path = args.project_root / row["audio_path"]
         if not audio_path.is_file() or digest_file(audio_path) != row["sha256"]:
             raise PipelineError(f"{row['demo_id']} 音频缺失或 SHA-256 与登记时不符")
         try:
-            segments, info = model.transcribe(
-                str(audio_path),
-                language=args.language,
-                vad_filter=True,
-                word_timestamps=False,
-                beam_size=5,
-            )
-            transcript = []
-            for index, seg in enumerate(segments, 1):
-                transcript.append({
-                    "demo_id": row["demo_id"],
-                    "segment_id": f"{row['demo_id']}_s{index:04d}",
-                    "start_ms": round(float(seg.start) * 1000),
-                    "end_ms": round(float(seg.end) * 1000),
-                    "speaker_role": "unknown",
-                    "speaker_review_status": "unreviewed",
-                    "raw_text": str(seg.text).strip(),
-                    "asr_avg_logprob": round(float(seg.avg_logprob), 4),
-                    "asr_no_speech_prob": round(float(seg.no_speech_prob), 4),
-                    "review_status": "unreviewed",
-                })
+            if args.asr_backend == "qwen3-asr":
+                results = model.transcribe(
+                    audio=str(audio_path),
+                    language=qwen_language(args.language),
+                    return_time_stamps=True,
+                )
+                if not results:
+                    raise PipelineError(f"{row['demo_id']} 未识别出语音内容")
+                result = results[0]
+                transcript = qwen_segments(result, row["demo_id"], model_path, aligner_path)
+                language = str(getattr(result, "language", "unknown") or "unknown")
+            else:
+                segments, info = model.transcribe(
+                    str(audio_path),
+                    language=args.language,
+                    vad_filter=True,
+                    word_timestamps=False,
+                    beam_size=5,
+                )
+                transcript = []
+                for index, seg in enumerate(segments, 1):
+                    transcript.append({
+                        "demo_id": row["demo_id"],
+                        "segment_id": f"{row['demo_id']}_s{index:04d}",
+                        "start_ms": round(float(seg.start) * 1000),
+                        "end_ms": round(float(seg.end) * 1000),
+                        "speaker_role": "unknown",
+                        "speaker_review_status": "unreviewed",
+                        "raw_text": str(seg.text).strip(),
+                        "asr_backend": "faster-whisper",
+                        "asr_model": model_path,
+                        "aligner_model": "",
+                        "asr_avg_logprob": round(float(seg.avg_logprob), 4),
+                        "asr_no_speech_prob": round(float(seg.no_speech_prob), 4),
+                        "review_status": "unreviewed",
+                    })
+                language = str(info.language)
             if not transcript:
                 raise PipelineError(f"{row['demo_id']} 未识别出语音片段，请检查音频或 ASR 配置")
             write_jsonl(root / "asr" / f"{row['demo_id']}.jsonl", transcript)
             row["asr_status"] = "complete"
-            row["language"] = str(info.language)
-            row["duration_seconds"] = str(round(float(info.duration), 3))
-            print(f"ASR 完成：{row['demo_id']}，{len(transcript)} 段，语言={info.language}")
+            row["asr_backend"] = "qwen3-asr-vllm" if args.asr_backend == "qwen3-asr" else "faster-whisper"
+            row["asr_model"] = model_path
+            row["aligner_model"] = aligner_path
+            row["language"] = language
+            if args.asr_backend == "faster-whisper":
+                row["duration_seconds"] = str(round(float(info.duration), 3))
+            print(f"ASR 完成：{row['demo_id']}，{len(transcript)} 段，语言={language}")
         except PipelineError:
             raise
         except Exception as exc:
@@ -422,19 +547,6 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     """Check local ASR and LLM readiness without reading patient data."""
     if sys.version_info < (3, 10):
         raise PipelineError("需要 Python 3.10 或更新版本")
-    model_dir = Path(args.model_dir).expanduser().resolve()
-    if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
-        raise PipelineError("--model-dir 必须指向本地 faster-whisper/CTranslate2 模型目录（需包含 model.bin）")
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:
-        raise PipelineError("未安装 faster-whisper。请先安装 requirements/interview_pipeline.txt 中的依赖。") from exc
-    try:
-        asr_model = WhisperModel(str(model_dir), device=args.device, compute_type=args.compute_type, local_files_only=True)
-        del asr_model
-    except Exception as exc:
-        raise PipelineError(f"本地 ASR 模型加载失败（{type(exc).__name__}）；检查模型文件、设备和显存") from exc
-    print(f"ASR 本地模型加载通过：device={args.device}, compute_type={args.compute_type}")
     result = local_chat(
         args.llm_base_url,
         args.model,
@@ -448,6 +560,11 @@ def cmd_preflight(args: argparse.Namespace) -> None:
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise PipelineError("本机 LLM 未返回预期 JSON；请检查服务模型及 JSON response_format 支持")
     print("本机 LLM JSON 接口检查通过；只发送了合成探测文本，没有读取患者语料。")
+    asr_model, model_path, aligner_path = load_asr_backend(args)
+    del asr_model
+    print(f"ASR 本地模型加载通过：backend={args.asr_backend}, model={model_path}")
+    if aligner_path:
+        print(f"ForcedAligner 本地模型加载通过：{aligner_path}")
 
 
 def apply_regex_redactions(text: str) -> tuple[str, list[dict[str, str]]]:
@@ -739,13 +856,27 @@ def positive_int(value: str) -> int:
     return parsed
 
 
+def gpu_fraction(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("请输入大于 0 且不超过 1 的比例") from exc
+    if parsed <= 0 or parsed > 1:
+        raise argparse.ArgumentTypeError("请输入大于 0 且不超过 1 的比例")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="离线语料治理与伤口问诊 SOP 候选构建（仅本机模型调用，限制语料外发）")
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("preflight", help="验证本机 ASR 模型和 LLM JSON 接口，不读取患者语料")
+    p.add_argument("--asr-backend", choices=("faster-whisper", "qwen3-asr"), default="faster-whisper")
     p.add_argument("--model-dir", required=True)
+    p.add_argument("--aligner-dir", help="Qwen3-ASR 所需的本地 ForcedAligner 模型目录")
     p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
     p.add_argument("--compute-type", default="float16")
+    p.add_argument("--gpu-memory-utilization", type=gpu_fraction, default=0.7)
+    p.add_argument("--max-new-tokens", type=positive_int, default=4096)
     p.add_argument("--llm-base-url", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--timeout", type=positive_int, default=180)
@@ -766,13 +897,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", required=True, help="授权依据或状态原因，不要写入不必要的身份信息")
     p.set_defaults(func=cmd_authorize)
 
-    p = sub.add_parser("transcribe", help="使用本地 faster-whisper 模型转写")
+    p = sub.add_parser("transcribe", help="使用本地 faster-whisper 或 Qwen3-ASR 模型转写")
     common_batch(p)
     p.add_argument("--demo-id")
+    p.add_argument("--asr-backend", choices=("faster-whisper", "qwen3-asr"), default="faster-whisper")
     p.add_argument("--model-dir", required=True)
+    p.add_argument("--aligner-dir", help="Qwen3-ASR 所需的本地 ForcedAligner 模型目录")
     p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
     p.add_argument("--compute-type", default="float16")
     p.add_argument("--language", default="zh")
+    p.add_argument("--gpu-memory-utilization", type=gpu_fraction, default=0.7)
+    p.add_argument("--max-new-tokens", type=positive_int, default=4096)
     p.set_defaults(func=cmd_transcribe)
 
     p = sub.add_parser("prepare-review", help="从 ASR 结果生成可人工校对的转写副本")
