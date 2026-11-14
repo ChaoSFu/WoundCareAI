@@ -1,0 +1,4 @@
+# Python 3.10+
+# ASR runs only from a pre-positioned local CTranslate2 model directory.
+# Install this package before copying sensitive audio onto the server.
+faster-whisper>=1.1.0,<2.0

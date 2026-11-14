@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Local-only bootstrap pipeline for interview audio -> evidence-backed SOP draft.
+
+All PHI-bearing artifacts are written below ignored ``data/`` paths with
+owner-only permissions where the operating system supports POSIX permissions.
+This tool deliberately does not upload audio or call remote model endpoints.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RAW_ROOT = Path("data/raw/interview_audio")
+PROCESSED_ROOT = Path("data/processed/interviews")
+SUPPORTED_AUDIO = {".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg", ".opus"}
+MANIFEST_FIELDS = [
+    "demo_id", "audio_path", "sha256", "format", "duration_seconds",
+    "encounter_stage", "wound_type_hint", "speaker_roles",
+    "authorization_status", "authorization_reviewer", "authorization_note",
+    "asr_status", "language", "transcript_status", "transcript_reviewer",
+    "redaction_status", "redaction_reviewer", "annotation_status",
+]
+DIRECT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("CHINA_ID", re.compile(r"(?<![0-9Xx])[1-9][0-9]{5}(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9Xx])")),
+    ("PHONE", re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d(?:[- ]?\d){8}(?!\d)")),
+    ("EMAIL", re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Z]{2,}(?![\w.-])")),
+]
+ALLOWED_ROLES = {"unknown", "patient", "clinician", "caregiver", "other"}
+
+
+class PipelineError(Exception):
+    """Expected user-correctable pipeline failure."""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def secure_mkdir(path: Path) -> None:
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    path.mkdir(parents=True, exist_ok=True)
+    for directory in missing:
+        try:
+            directory.chmod(0o700)
+        except OSError:
+            pass
+
+
+def secure_write(path: Path, content: str) -> None:
+    secure_mkdir(path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def write_json(path: Path, value: Any) -> None:
+    secure_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def write_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
+    secure_write(path, "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in values))
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PipelineError(f"无法读取有效 JSON：{path}") from exc
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    try:
+        rows = []
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                raise ValueError("JSONL 每行必须是对象")
+            rows.append(item)
+        return rows
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise PipelineError(f"无法读取有效 JSONL：{path}") from exc
+
+
+def batch_root(batch_id: str, project_root: Path) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", batch_id):
+        raise PipelineError("batch_id 仅允许字母、数字、点、下划线和连字符，长度不超过 64")
+    return project_root / PROCESSED_ROOT / batch_id
+
+
+def read_manifest(path: Path) -> list[dict[str, str]]:
+    if not path.exists():
+        raise PipelineError(f"语料清单不存在：{path}")
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def save_manifest(path: Path, rows: list[dict[str, str]]) -> None:
+    secure_mkdir(path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def manifest_for(root: Path) -> tuple[Path, list[dict[str, str]]]:
+    path = root / "corpus_manifest.csv"
+    return path, read_manifest(path)
+
+
+def row_for(rows: list[dict[str, str]], demo_id: str) -> dict[str, str]:
+    for row in rows:
+        if row.get("demo_id") == demo_id:
+            return row
+    raise PipelineError(f"清单中没有 {demo_id}")
+
+
+def require_status(row: dict[str, str], key: str, expected: str, label: str) -> None:
+    if row.get(key) != expected:
+        raise PipelineError(f"{row.get('demo_id')} 尚未完成{label}（当前状态：{row.get(key) or 'unknown'}）")
+
+
+def mark_stage(rows: list[dict[str, str]], demo_id: str, key: str, value: str, **updates: str) -> None:
+    row = row_for(rows, demo_id)
+    row[key] = value
+    row.update(updates)
+
+
+def digest_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    source = Path(args.input_dir).expanduser().resolve()
+    if not source.is_dir():
+        raise PipelineError(f"输入目录不存在：{source}")
+    files = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO)
+    if len(files) != args.expected_count:
+        raise PipelineError(f"期望 {args.expected_count} 个音频，目录中找到 {len(files)} 个。请确认输入目录只放本批语音。")
+    root = batch_root(args.batch_id, args.project_root)
+    audio_dest = args.project_root / RAW_ROOT / args.batch_id
+    if root.exists() or audio_dest.exists():
+        raise PipelineError(f"批次已存在，不覆盖：{args.batch_id}")
+    secure_mkdir(audio_dest)
+    rows = []
+    try:
+        for index, source_file in enumerate(files, 1):
+            demo_id = f"demo_{index:03d}"
+            dest = audio_dest / f"{demo_id}{source_file.suffix.lower()}"
+            shutil.copyfile(source_file, dest)
+            try:
+                dest.chmod(0o600)
+            except OSError:
+                pass
+            rows.append({
+                "demo_id": demo_id,
+                "audio_path": str(dest.relative_to(args.project_root)),
+                "sha256": digest_file(dest),
+                "format": source_file.suffix.lower().lstrip("."),
+                "duration_seconds": "",
+                "encounter_stage": "unknown",
+                "wound_type_hint": "unknown",
+                "speaker_roles": "unknown",
+                "authorization_status": "pending",
+                "authorization_reviewer": "",
+                "authorization_note": "",
+                "asr_status": "pending",
+                "language": "",
+                "transcript_status": "pending",
+                "transcript_reviewer": "",
+                "redaction_status": "pending",
+                "redaction_reviewer": "",
+                "annotation_status": "pending",
+            })
+        secure_mkdir(root)
+        for subdir in ("asr", "transcripts", "redaction", "annotations", "sop_candidates", "review"):
+            secure_mkdir(root / subdir)
+        save_manifest(root / "corpus_manifest.csv", rows)
+    except Exception:
+        shutil.rmtree(audio_dest, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    print(f"已登记 {len(rows)} 个样本，batch_id={args.batch_id}")
+    print(f"清单：{root / 'corpus_manifest.csv'}")
+    print("当前授权状态均为 pending；请先由数据负责人逐条登记授权后再运行转写。")
+
+
+def cmd_authorize(args: argparse.Namespace) -> None:
+    if not args.reviewer.strip() or not args.note.strip():
+        raise PipelineError("--reviewer 和 --note 不能为空")
+    root = batch_root(args.batch_id, args.project_root)
+    path, rows = manifest_for(root)
+    row = row_for(rows, args.demo_id)
+    row["authorization_status"] = args.status
+    row["authorization_reviewer"] = args.reviewer
+    row["authorization_note"] = args.note
+    save_manifest(path, rows)
+    print(f"{args.demo_id} 授权状态已登记为 {args.status}")
+
+
+def cmd_transcribe(args: argparse.Namespace) -> None:
+    model_dir = Path(args.model_dir).expanduser().resolve()
+    if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
+        raise PipelineError("--model-dir 必须指向本地 faster-whisper/CTranslate2 模型目录（需包含 model.bin）；不会自动下载模型。")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise PipelineError("未安装 faster-whisper。请安装 requirements/interview_pipeline.txt 中的依赖。") from exc
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
+    if any(row.get("authorization_status") != "approved" for row in selected):
+        blocked = ", ".join(row["demo_id"] for row in selected if row.get("authorization_status") != "approved")
+        raise PipelineError(f"以下样本授权状态不是 approved，已停止：{blocked}")
+    try:
+        model = WhisperModel(str(model_dir), device=args.device, compute_type=args.compute_type, local_files_only=True)
+    except Exception as exc:
+        raise PipelineError(f"本地 ASR 模型加载失败（不会尝试联网下载）：{type(exc).__name__}") from exc
+    for row in selected:
+        audio_path = args.project_root / row["audio_path"]
+        if not audio_path.is_file() or digest_file(audio_path) != row["sha256"]:
+            raise PipelineError(f"{row['demo_id']} 音频缺失或 SHA-256 与登记时不符")
+        try:
+            segments, info = model.transcribe(
+                str(audio_path),
+                language=args.language,
+                vad_filter=True,
+                word_timestamps=False,
+                beam_size=5,
+            )
+            transcript = []
+            for index, seg in enumerate(segments, 1):
+                transcript.append({
+                    "demo_id": row["demo_id"],
+                    "segment_id": f"{row['demo_id']}_s{index:04d}",
+                    "start_ms": round(float(seg.start) * 1000),
+                    "end_ms": round(float(seg.end) * 1000),
+                    "speaker_role": "unknown",
+                    "speaker_review_status": "unreviewed",
+                    "raw_text": str(seg.text).strip(),
+                    "asr_avg_logprob": round(float(seg.avg_logprob), 4),
+                    "asr_no_speech_prob": round(float(seg.no_speech_prob), 4),
+                    "review_status": "unreviewed",
+                })
+            if not transcript:
+                raise PipelineError(f"{row['demo_id']} 未识别出语音片段，请检查音频或 ASR 配置")
+            write_jsonl(root / "asr" / f"{row['demo_id']}.jsonl", transcript)
+            row["asr_status"] = "complete"
+            row["language"] = str(info.language)
+            row["duration_seconds"] = str(round(float(info.duration), 3))
+            print(f"ASR 完成：{row['demo_id']}，{len(transcript)} 段，语言={info.language}")
+        except PipelineError:
+            raise
+        except Exception as exc:
+            raise PipelineError(f"{row['demo_id']} ASR 失败（{type(exc).__name__}），请检查音频编解码与模型资源") from exc
+    save_manifest(manifest_path, rows)
+    print("注意：ASR 片段不等于说话轮次；speaker_role 仍为 unknown，必须人工校对后才能继续。")
+
+
+def cmd_prepare_review(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    _, rows = manifest_for(root)
+    selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
+    for row in selected:
+        require_status(row, "asr_status", "complete", "本地语音转写")
+        source = root / "asr" / f"{row['demo_id']}.jsonl"
+        destination = root / "transcripts" / f"{row['demo_id']}.jsonl"
+        if destination.exists() and not args.overwrite:
+            raise PipelineError(f"校对稿已存在，不覆盖：{destination}。人工修改可能会丢失。")
+        segments = read_jsonl(source)
+        for segment in segments:
+            segment["review_status"] = "pending"
+            segment["speaker_review_status"] = "pending"
+        write_jsonl(destination, segments)
+        print(f"已生成待校对稿：{destination}")
+    print("请人工修正 raw_text、设置 speaker_role（patient/clinician/caregiver/other/unknown），保留 segment_id 和时间戳。")
+
+
+def cmd_approve_transcript(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    row = row_for(rows, args.demo_id)
+    require_status(row, "asr_status", "complete", "本地语音转写")
+    path = root / "transcripts" / f"{args.demo_id}.jsonl"
+    segments = read_jsonl(path)
+    if not segments or not any(isinstance(segment.get("raw_text"), str) and segment["raw_text"].strip() for segment in segments):
+        raise PipelineError("校对稿为空或所有片段均为空，不能批准")
+    ids = set()
+    for segment in segments:
+        if not segment.get("segment_id") or segment["segment_id"] in ids:
+            raise PipelineError("校对稿的 segment_id 为空或重复")
+        ids.add(segment["segment_id"])
+        if segment.get("speaker_role", "unknown") not in ALLOWED_ROLES:
+            raise PipelineError(f"{segment['segment_id']} 的 speaker_role 非法")
+        if not isinstance(segment.get("raw_text"), str):
+            raise PipelineError(f"{segment['segment_id']} 缺少 raw_text")
+        segment["review_status"] = "reviewed"
+        segment["speaker_review_status"] = "reviewed"
+    write_jsonl(path, segments)
+    mark_stage(rows, args.demo_id, "transcript_status", "approved", transcript_reviewer=args.reviewer)
+    save_manifest(manifest_path, rows)
+    print(f"{args.demo_id} 转写校对已确认，审核人={args.reviewer}")
+
+
+def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int) -> Any:
+    if not model.strip():
+        raise PipelineError("--model 不能为空")
+    parsed = urllib.parse.urlparse(base_url)
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port or 80
+    except ValueError as exc:
+        raise PipelineError("LLM 地址中的端口无效") from exc
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise PipelineError("LLM 地址不能包含凭据、query 或 fragment")
+    if host.lower() == "localhost":
+        try:
+            resolved = {ipaddress.ip_address(item[4][0]).is_loopback for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+            is_loopback = bool(resolved) and all(resolved)
+        except OSError:
+            is_loopback = False
+    else:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if parsed.scheme != "http" or not is_loopback:
+        raise PipelineError("为防止上传病患语料，LLM 地址只允许 http://localhost、127.0.0.1 或 [::1] 的本机服务。")
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+    payload = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+    }).encode("utf-8")
+    request = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+                return None
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        content = body["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as exc:
+        raise PipelineError(f"本机 LLM 请求失败，HTTP {exc.code}。检查服务、模型名及 OpenAI-compatible 接口。") from exc
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PipelineError(f"无法读取本机 LLM 的结构化响应（{type(exc).__name__}）") from exc
+    if not isinstance(content, str):
+        raise PipelineError("本机 LLM 返回的 message.content 不是文本")
+    try:
+        return json.loads(strip_json_fence(content))
+    except json.JSONDecodeError as exc:
+        raise PipelineError("LLM 输出无法解析为 JSON；请确认服务遵守 response_format=json_object") from exc
+
+
+def strip_json_fence(text: str) -> str:
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I)
+    return cleaned
+
+
+def cmd_preflight(args: argparse.Namespace) -> None:
+    """Check local ASR and LLM readiness without reading patient data."""
+    if sys.version_info < (3, 10):
+        raise PipelineError("需要 Python 3.10 或更新版本")
+    model_dir = Path(args.model_dir).expanduser().resolve()
+    if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
+        raise PipelineError("--model-dir 必须指向本地 faster-whisper/CTranslate2 模型目录（需包含 model.bin）")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise PipelineError("未安装 faster-whisper。请先安装 requirements/interview_pipeline.txt 中的依赖。") from exc
+    try:
+        asr_model = WhisperModel(str(model_dir), device=args.device, compute_type=args.compute_type, local_files_only=True)
+        del asr_model
+    except Exception as exc:
+        raise PipelineError(f"本地 ASR 模型加载失败（{type(exc).__name__}）；检查模型文件、设备和显存") from exc
+    print(f"ASR 本地模型加载通过：device={args.device}, compute_type={args.compute_type}")
+    result = local_chat(
+        args.llm_base_url,
+        args.model,
+        [
+            {"role": "system", "content": "Return a JSON object with exactly one boolean field named ok set to true."},
+            {"role": "user", "content": "This is a synthetic readiness check. Return the requested JSON object."},
+        ],
+        args.timeout,
+        128,
+    )
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise PipelineError("本机 LLM 未返回预期 JSON；请检查服务模型及 JSON response_format 支持")
+    print("本机 LLM JSON 接口检查通过；只发送了合成探测文本，没有读取患者语料。")
+
+
+def apply_regex_redactions(text: str) -> tuple[str, list[dict[str, str]]]:
+    replacements = []
+    output = text
+    for kind, pattern in DIRECT_PATTERNS:
+        matches = list(pattern.finditer(output))
+        for match in reversed(matches):
+            token = f"[{kind}]"
+            replacements.append({"type": kind, "text": match.group(0), "token": token})
+            output = output[:match.start()] + token + output[match.end():]
+    return output, replacements
+
+
+def replace_exact(text: str, spans: list[dict[str, str]]) -> tuple[str, list[dict[str, str]]]:
+    output = text
+    accepted = []
+    seen = set()
+    for span in spans:
+        value = span.get("text")
+        kind = str(span.get("type", "OTHER")).upper()
+        if kind not in {"PERSON", "ADDRESS", "DATE_OF_BIRTH", "ID", "PHONE", "EMAIL", "OTHER"}:
+            continue
+        if not isinstance(value, str) or len(value.strip()) < 2 or value not in output:
+            continue
+        key = (kind, value)
+        if key in seen:
+            continue
+        seen.add(key)
+        token = f"[{kind}]"
+        output = output.replace(value, token)
+        accepted.append({"type": kind, "text": value, "token": token})
+    return output, accepted
+
+
+def cmd_redact(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
+    for row in selected:
+        require_status(row, "authorization_status", "approved", "授权登记")
+        require_status(row, "transcript_status", "approved", "人工转写校对")
+        segments = read_jsonl(root / "transcripts" / f"{row['demo_id']}.jsonl")
+        prepared = []
+        for segment in segments:
+            raw = segment["raw_text"]
+            if not raw.strip():
+                continue
+            partly_redacted, rules = apply_regex_redactions(raw)
+            prepared.append({"segment": segment, "partly_redacted": partly_redacted, "rules": rules})
+        if not prepared:
+            raise PipelineError(f"{row['demo_id']} 校对稿没有可脱敏的文本")
+        redacted = []
+        audit = []
+        for offset in range(0, len(prepared), args.segments_per_chunk):
+            chunk = prepared[offset:offset + args.segments_per_chunk]
+            model_result = local_chat(
+                args.llm_base_url, args.model,
+                [
+                    {"role": "system", "content": "你是本地隐私脱敏工具。只识别仍残留的直接身份标识符（人名、地址、出生日期、证件号、电话、邮箱）。不得改写医疗内容；不得提取病情。输出严格 JSON：{\"spans\":[{\"segment_id\":\"输入中的片段 ID\",\"type\":\"PERSON|ADDRESS|DATE_OF_BIRTH|ID|PHONE|EMAIL|OTHER\",\"text\":\"该片段中连续且完全一致的原文\"}]}。宁可漏报并交人工审核，不要猜测或改写。"},
+                    {"role": "user", "content": "请找出以下片段中的直接身份标识符。对日期，仅识别出生日期或明确身份日期；保留伤口病程日期。\n" + json.dumps([{"segment_id": item["segment"]["segment_id"], "text": item["partly_redacted"]} for item in chunk], ensure_ascii=False)},
+                ], args.timeout, 1500,
+            )
+            if not isinstance(model_result, dict) or not isinstance(model_result.get("spans", []), list):
+                raise PipelineError(f"{row['demo_id']} 脱敏模型结构异常")
+            spans_by_id: dict[str, list[dict[str, str]]] = {}
+            for span in model_result.get("spans", []):
+                if isinstance(span, dict) and isinstance(span.get("segment_id"), str):
+                    spans_by_id.setdefault(span["segment_id"], []).append(span)
+            for item in chunk:
+                segment = item["segment"]
+                raw = segment["raw_text"]
+                final_text, model_replacements = replace_exact(item["partly_redacted"], spans_by_id.get(segment["segment_id"], []))
+                redacted.append({
+                    "demo_id": row["demo_id"],
+                    "segment_id": segment["segment_id"],
+                    "start_ms": segment.get("start_ms"),
+                    "end_ms": segment.get("end_ms"),
+                    "speaker_role": segment.get("speaker_role", "unknown"),
+                    "deidentified_text": final_text,
+                    "review_status": "pending",
+                })
+                audit.append({
+                    "demo_id": row["demo_id"], "segment_id": segment["segment_id"],
+                    "restricted_raw_text": raw,
+                    "deidentified_text": final_text,
+                    "rule_redaction_types": sorted({entry["type"] for entry in item["rules"]}),
+                    "llm_redaction_types": sorted({entry["type"] for entry in model_replacements}),
+                    "review_status": "pending",
+                })
+        write_jsonl(root / "redaction" / f"{row['demo_id']}.jsonl", redacted)
+        write_jsonl(root / "redaction" / f"{row['demo_id']}_restricted_review.jsonl", audit)
+        row["redaction_status"] = "review_pending"
+        print(f"脱敏候选已生成：{row['demo_id']}；请在受控服务器上人工复核 restricted_review 文件。")
+    save_manifest(manifest_path, rows)
+
+
+def cmd_approve_redaction(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    row = row_for(rows, args.demo_id)
+    require_status(row, "redaction_status", "review_pending", "脱敏候选生成")
+    redacted_path = root / "redaction" / f"{args.demo_id}.jsonl"
+    audit_path = root / "redaction" / f"{args.demo_id}_restricted_review.jsonl"
+    sanitized, audit = read_jsonl(redacted_path), read_jsonl(audit_path)
+    if not sanitized or [item.get("segment_id") for item in sanitized] != [item.get("segment_id") for item in audit]:
+        raise PipelineError("脱敏稿与受控复核稿为空或片段 ID 不一致")
+    for item in sanitized:
+        item["review_status"] = "reviewed"
+    for item in audit:
+        item["review_status"] = "reviewed"
+    write_jsonl(redacted_path, sanitized)
+    write_jsonl(audit_path, audit)
+    mark_stage(rows, args.demo_id, "redaction_status", "approved", redaction_reviewer=args.reviewer)
+    save_manifest(manifest_path, rows)
+    print(f"{args.demo_id} 脱敏复核已确认，审核人={args.reviewer}")
+
+
+def validate_evidence(evidence: Any, transcript_index: dict[tuple[str, str], str]) -> list[dict[str, str]]:
+    if not isinstance(evidence, list):
+        return []
+    valid = []
+    for ref in evidence:
+        if not isinstance(ref, dict):
+            continue
+        demo_id, segment_id, quote = ref.get("demo_id"), ref.get("segment_id"), ref.get("quote")
+        if not all(isinstance(v, str) and v.strip() for v in (demo_id, segment_id, quote)):
+            continue
+        source = transcript_index.get((demo_id, segment_id), "")
+        if quote in source:
+            valid.append({"demo_id": demo_id, "segment_id": segment_id, "quote": quote})
+    return valid
+
+
+def deidentified_transcript_index(root: Path, rows: list[dict[str, str]]) -> tuple[dict[tuple[str, str], str], dict[str, list[dict[str, Any]]]]:
+    index: dict[tuple[str, str], str] = {}
+    all_segments = {}
+    for row in rows:
+        path = root / "redaction" / f"{row['demo_id']}.jsonl"
+        segments = read_jsonl(path)
+        all_segments[row["demo_id"]] = segments
+        for segment in segments:
+            index[(row["demo_id"], segment["segment_id"])] = segment.get("deidentified_text", "")
+    return index, all_segments
+
+
+def cmd_extract(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
+    for row in selected:
+        require_status(row, "authorization_status", "approved", "授权登记")
+        require_status(row, "transcript_status", "approved", "人工转写校对")
+        require_status(row, "redaction_status", "approved", "人工脱敏复核")
+        segments = read_jsonl(root / "redaction" / f"{row['demo_id']}.jsonl")
+        useful = [{"segment_id": s["segment_id"], "speaker_role": s.get("speaker_role", "unknown"), "text": s["deidentified_text"]} for s in segments if s.get("deidentified_text", "").strip()]
+        chunks = [useful[i:i + args.segments_per_chunk] for i in range(0, len(useful), args.segments_per_chunk)]
+        items: list[dict[str, Any]] = []
+        for chunk in chunks:
+            result = local_chat(
+                args.llm_base_url, args.model,
+                [
+                    {"role": "system", "content": "你负责把已脱敏的医患问诊对话整理成可追溯的流程观察。不要诊断疾病，不要提出治疗方案，不要把推断写成事实，不要新增原文没有的阈值或临床规则。请保留不确定/否定。输出 JSON：{\"items\":[{\"kind\":\"question|answer|clinician_observation|decision|handoff|missing_information\",\"concept_id\":\"稳定的英文点分字段名或 unknown\",\"observation\":\"简洁概括\",\"question_intent\":\"若有\",\"answer_type\":\"若可判断\",\"directness\":\"direct|inferred\",\"evidence\":[{\"demo_id\":\"给定 demo id\",\"segment_id\":\"给定片段 id\",\"quote\":\"片段中的连续原文子串\"}]}]}。每个条目必须带逐字证据；证据只能来自输入片段。"},
+                    {"role": "user", "content": json.dumps({"demo_id": row["demo_id"], "segments": chunk}, ensure_ascii=False)},
+                ], args.timeout, args.max_tokens,
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("items", []), list):
+                raise PipelineError(f"{row['demo_id']} 的抽取响应结构异常")
+            for item in result.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                evidence = validate_evidence(item.get("evidence"), {(row["demo_id"], s["segment_id"]): s["deidentified_text"] for s in segments})
+                if not evidence:
+                    continue
+                item = {k: item.get(k) for k in ("kind", "concept_id", "observation", "question_intent", "answer_type", "directness")}
+                item.update({"demo_id": row["demo_id"], "evidence": evidence})
+                items.append(item)
+        write_json(root / "annotations" / f"{row['demo_id']}.json", {"demo_id": row["demo_id"], "items": items, "generated_at": now_iso(), "status": "candidate"})
+        row["annotation_status"] = "complete"
+        print(f"信息抽取完成：{row['demo_id']}，保留 {len(items)} 条有逐字证据的候选观察")
+    save_manifest(manifest_path, rows)
+
+
+def cmd_build_sop(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    manifest_path, rows = manifest_for(root)
+    if any(row.get("annotation_status") != "complete" for row in rows):
+        missing = ", ".join(row["demo_id"] for row in rows if row.get("annotation_status") != "complete")
+        raise PipelineError(f"尚未完成信息抽取：{missing}")
+    annotations = [read_json(root / "annotations" / f"{row['demo_id']}.json") for row in rows]
+    evidence_index, segments_by_demo = deidentified_transcript_index(root, rows)
+    result = local_chat(
+        args.llm_base_url, args.model,
+        [
+            {"role": "system", "content": "你是伤口问诊流程整理助手，只能从输入的审核后观察中提出 SOP 候选，不可创造医疗事实、诊断/治疗建议、安全阈值或风险分级规则。任何流程节点均为 draft，不可执行。不要把四例样本概括成普遍临床共识；标明证据样本数与观察局限。每个候选问题/节点必须有逐字证据引用。输出 JSON：{\"protocol_id\":\"wound_intake_core\",\"version\":\"0.1-draft\",\"status\":\"draft\",\"nodes\":[{\"question_id\":\"Q01\",\"question_intent\":\"\",\"candidate_question\":\"面向患者的候选问法\",\"concept_ids\":[\"...\"],\"answer_type\":\"unknown|...\",\"trigger_hypothesis\":\"缺失/追问线索；没有依据填 unknown\",\"next_step_hypothesis\":\"流程观察；没有依据填 unknown\",\"directness\":\"direct|inferred\",\"evidence\":[{\"demo_id\":\"\",\"segment_id\":\"\",\"quote\":\"\"}],\"review_questions\":[\"需临床确认的问题\"]}],\"limitations\":[\"...\"],\"clinical_review_required\":true,\"automation_enabled\":false}. "},
+            {"role": "user", "content": json.dumps({"batch_id": args.batch_id, "approved_observations": annotations}, ensure_ascii=False)},
+        ], args.timeout, args.max_tokens,
+    )
+    if not isinstance(result, dict) or not isinstance(result.get("nodes"), list):
+        raise PipelineError("SOP 生成响应缺少 nodes 数组")
+    nodes = []
+    for node in result["nodes"]:
+        if not isinstance(node, dict):
+            continue
+        evidence = validate_evidence(node.get("evidence"), evidence_index)
+        if not evidence:
+            continue
+        node["evidence"] = evidence
+        node["status"] = "draft"
+        nodes.append(node)
+    if not nodes:
+        raise PipelineError("候选 SOP 没有任何可核验的逐字证据；未发布文件。")
+    result["nodes"] = nodes
+    result.update({
+        "protocol_id": "wound_intake_core",
+        "version": "0.1-draft",
+        "status": "draft",
+        "batch_id": args.batch_id,
+        "generated_at": now_iso(),
+        "source_demo_ids": [row["demo_id"] for row in rows],
+        "clinical_review_required": True,
+        "automation_enabled": False,
+        "evidence_validation": "all node quotes matched deidentified reviewed transcript segments",
+    })
+    out = root / "sop_candidates" / "sop_candidate_v0.1.json"
+    write_json(out, result)
+    print(f"候选 SOP 已生成：{out}（draft，未启用自动问诊）")
+
+
+def csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def cmd_review_pack(args: argparse.Namespace) -> None:
+    root = batch_root(args.batch_id, args.project_root)
+    candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
+    candidate = read_json(candidate_path)
+    rows = []
+    for node in candidate.get("nodes", []):
+        rows.append({
+            "question_id": node.get("question_id", ""),
+            "question_intent": node.get("question_intent", ""),
+            "candidate_question": node.get("candidate_question", ""),
+            "concept_ids": node.get("concept_ids", []),
+            "trigger_hypothesis": node.get("trigger_hypothesis", ""),
+            "next_step_hypothesis": node.get("next_step_hypothesis", ""),
+            "evidence": node.get("evidence", []),
+            "review_questions": node.get("review_questions", []),
+            "decision": "",
+            "clinician_edit": "",
+            "reason": "",
+            "reviewer": "",
+            "reviewed_at": "",
+        })
+    if not rows:
+        raise PipelineError("候选 SOP 没有可评审节点")
+    out = root / "review" / "sop_review.csv"
+    fd, temp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+    temp = Path(temp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows({k: csv_cell(v) for k, v in row.items()} for row in rows)
+        temp.replace(out)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
+    print(f"已生成临床评审表：{out}；请医护填写 decision（approve/edit/reject）、修改内容与依据。")
+
+
+def common_batch(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--batch-id", required=True)
+    parser.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+
+
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("请输入正整数") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="离线语料治理与伤口问诊 SOP 候选构建（仅本机模型调用，限制语料外发）")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("preflight", help="验证本机 ASR 模型和 LLM JSON 接口，不读取患者语料")
+    p.add_argument("--model-dir", required=True)
+    p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
+    p.add_argument("--compute-type", default="float16")
+    p.add_argument("--llm-base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--timeout", type=positive_int, default=180)
+    p.set_defaults(func=cmd_preflight)
+
+    p = sub.add_parser("init", help="登记并复制一批音频，匿名化文件名、生成校验清单")
+    p.add_argument("--input-dir", required=True)
+    p.add_argument("--batch-id", required=True)
+    p.add_argument("--expected-count", type=positive_int, default=4)
+    p.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("authorize", help="登记单条样本的授权/使用状态")
+    common_batch(p)
+    p.add_argument("--demo-id", required=True)
+    p.add_argument("--status", choices=("approved", "rejected", "pending"), required=True)
+    p.add_argument("--reviewer", required=True)
+    p.add_argument("--note", required=True, help="授权依据或状态原因，不要写入不必要的身份信息")
+    p.set_defaults(func=cmd_authorize)
+
+    p = sub.add_parser("transcribe", help="使用本地 faster-whisper 模型转写")
+    common_batch(p)
+    p.add_argument("--demo-id")
+    p.add_argument("--model-dir", required=True)
+    p.add_argument("--device", choices=("cpu", "cuda", "auto"), default="cuda")
+    p.add_argument("--compute-type", default="float16")
+    p.add_argument("--language", default="zh")
+    p.set_defaults(func=cmd_transcribe)
+
+    p = sub.add_parser("prepare-review", help="从 ASR 结果生成可人工校对的转写副本")
+    common_batch(p)
+    p.add_argument("--demo-id")
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=cmd_prepare_review)
+
+    p = sub.add_parser("approve-transcript", help="人工校对后登记转写审核完成")
+    common_batch(p)
+    p.add_argument("--demo-id", required=True)
+    p.add_argument("--reviewer", required=True)
+    p.set_defaults(func=cmd_approve_transcript)
+
+    p = sub.add_parser("redact", help="本地规则 + 本机 LLM 脱敏，输出待人工复核材料")
+    common_batch(p)
+    p.add_argument("--demo-id")
+    p.add_argument("--llm-base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--segments-per-chunk", type=positive_int, default=30)
+    p.add_argument("--timeout", type=positive_int, default=180)
+    p.set_defaults(func=cmd_redact)
+
+    p = sub.add_parser("approve-redaction", help="在受控服务器检查脱敏前后文本后登记审核")
+    common_batch(p)
+    p.add_argument("--demo-id", required=True)
+    p.add_argument("--reviewer", required=True)
+    p.set_defaults(func=cmd_approve_redaction)
+
+    p = sub.add_parser("extract", help="从已脱敏对话抽取有逐字证据的流程观察")
+    common_batch(p)
+    p.add_argument("--demo-id")
+    p.add_argument("--llm-base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--segments-per-chunk", type=positive_int, default=40)
+    p.add_argument("--max-tokens", type=positive_int, default=5000)
+    p.add_argument("--timeout", type=positive_int, default=240)
+    p.set_defaults(func=cmd_extract)
+
+    p = sub.add_parser("build-sop", help="从结构化观察构建带证据的 draft SOP")
+    common_batch(p)
+    p.add_argument("--llm-base-url", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--max-tokens", type=positive_int, default=6000)
+    p.add_argument("--timeout", type=positive_int, default=300)
+    p.set_defaults(func=cmd_build_sop)
+
+    p = sub.add_parser("review-pack", help="导出资深医护评审 CSV")
+    common_batch(p)
+    p.set_defaults(func=cmd_review_pack)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+    except PipelineError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("已中断。已写入的逐阶段结果会保留，可检查 manifest 后续跑。", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
