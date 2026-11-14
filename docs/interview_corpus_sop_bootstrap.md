@@ -130,8 +130,10 @@ approved_at: null
 ```bash
 # 在项目服务器上获取部署分支；模型权重不提交到 Git。
 cd ~/code/WoundCareAI
-git fetch origin codex/offline-sop-workflow
-git checkout -B codex/offline-sop-workflow origin/codex/offline-sop-workflow
+git fetch origin
+git status --short
+git switch codex/offline-sop-workflow || git switch --track origin/codex/offline-sop-workflow
+git pull --ff-only origin codex/offline-sop-workflow
 
 # 单独创建 ASR 环境。服务器上已有 conda 时使用此方式；不要装进 wound-base。
 conda create -n wound-asr python=3.12 -y
