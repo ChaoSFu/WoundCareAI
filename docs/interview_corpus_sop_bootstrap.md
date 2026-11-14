@@ -135,17 +135,43 @@ git status --short
 git switch codex/offline-sop-workflow || git switch --track origin/codex/offline-sop-workflow
 git pull --ff-only origin codex/offline-sop-workflow
 
-# 单独创建 ASR 环境。服务器上已有 conda 时使用此方式；不要装进 wound-base。
-conda create -n wound-asr python=3.12 -y
-conda activate wound-asr
-python -m pip install --upgrade pip
-python -m pip install -r requirements/interview_pipeline_qwen_asr.txt
+# 固定环境路径；显式使用 conda-forge，避免读取默认 Anaconda channels / ToS。
+# 同时创建 Python 和 pip，避免新环境出现 "No module named pip"。
+ASR_ENV=/data/conda_envs/envs/wound-asr
+if [ ! -x "$ASR_ENV/bin/python" ]; then
+  conda create -p "$ASR_ENV" --override-channels -c conda-forge python=3.12 pip -y
+fi
+ASR_PY="$ASR_ENV/bin/python"
+if ! "$ASR_PY" -m pip --version >/dev/null 2>&1; then
+  conda install -p "$ASR_ENV" --override-channels -c conda-forge pip -y
+fi
+"$ASR_PY" -m pip --version
+"$ASR_PY" -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version; print(sys.version); print(sys.executable)'
+
+# 后台安装；使用绝对解释器路径，不依赖 shell 当前激活的是哪个环境。
+mkdir -p /data/logs
+nohup "$ASR_PY" -m pip install \
+  -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
+  -r requirements/interview_pipeline_qwen_asr.txt \
+  > /data/logs/wound-asr-pip-install.log 2>&1 < /dev/null &
+echo $! > /data/logs/wound-asr-pip-install.pid
+# 查看日志：tail -f /data/logs/wound-asr-pip-install.log
+# 核对进程：ps -p "$(cat /data/logs/wound-asr-pip-install.pid)" -o pid=,args=
+```
+
+等待后台安装结束后再继续。可以运行 `tail -f /data/logs/wound-asr-pip-install.log` 查看日志；出现 `Successfully installed` 后按 `Ctrl+C` 退出日志查看，并核对安装进程的 Python 路径指向 `/data/conda_envs/envs/wound-asr/bin/python`。这里按 `Ctrl+C` 只会退出 `tail`，不会中断安装。
+
+```bash
+# 如果是重新连接服务器后的新 shell，重新设置这两个变量。
+ASR_ENV=/data/conda_envs/envs/wound-asr
+ASR_PY="$ASR_ENV/bin/python"
+"$ASR_PY" -m pip check
 
 # 模型放在现有 /data/models_home 布局下。ModelScope 下载只发生在准备阶段。
 mkdir -p /data/models_home/asr
-modelscope download --model Qwen/Qwen3-ASR-1.7B \
+"$ASR_ENV/bin/modelscope" download --model Qwen/Qwen3-ASR-1.7B \
   --local_dir /data/models_home/asr/Qwen3-ASR-1.7B
-modelscope download --model Qwen/Qwen3-ForcedAligner-0.6B \
+"$ASR_ENV/bin/modelscope" download --model Qwen/Qwen3-ForcedAligner-0.6B \
   --local_dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B
 
 # 确认本地快照完整：两目录均应含 config.json 与权重文件。
@@ -153,7 +179,7 @@ ls -lah /data/models_home/asr/Qwen3-ASR-1.7B
 ls -lah /data/models_home/asr/Qwen3-ForcedAligner-0.6B
 
 # 先做无患者数据预检：向本机 LLM 发合成 JSON，再加载本地 ASR 与 ForcedAligner。
-python scripts/interviews/offline_sop_pipeline.py preflight \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py preflight \
   --asr-backend qwen3-asr \
   --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
   --aligner-dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B \
@@ -161,19 +187,19 @@ python scripts/interviews/offline_sop_pipeline.py preflight \
   --llm-base-url http://127.0.0.1:8001/v1 --model qwen-vl-wound
 
 # input 目录中只放本批四段音频；支持 wav/mp3/m4a/flac/aac/ogg/opus
-python scripts/interviews/offline_sop_pipeline.py init \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py init \
   --input-dir /srv/secure/incoming/demo_audio \
   --batch-id demo_2026_01
 
 # 每个样本需要有授权/使用依据登记。未 approved 的样本不能进入转写。
 for id in demo_001 demo_002 demo_003 demo_004; do
-  python scripts/interviews/offline_sop_pipeline.py authorize \
+  "$ASR_PY" scripts/interviews/offline_sop_pipeline.py authorize \
     --batch-id demo_2026_01 --demo-id "$id" --status approved \
     --reviewer "数据负责人" --note "按机构批准的语料用途登记"
 done
 
 # 转写需要授权已批准的录音。Qwen ASR 使用 vLLM + ForcedAligner；启动后仅从本地模型目录读取权重。
-python scripts/interviews/offline_sop_pipeline.py transcribe \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py transcribe \
   --batch-id demo_2026_01 \
   --asr-backend qwen3-asr \
   --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
@@ -181,32 +207,34 @@ python scripts/interviews/offline_sop_pipeline.py transcribe \
   --device cuda --gpu-memory-utilization 0.7 --language zh
 
 # 准备可校对 JSONL；逐段核对 raw_text、否定词/药名/数量/时间，并填写 speaker_role。
-python scripts/interviews/offline_sop_pipeline.py prepare-review --batch-id demo_2026_01
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py prepare-review --batch-id demo_2026_01
 # 编辑 data/processed/interviews/demo_2026_01/transcripts/*.jsonl 后，对每条样本显式确认：
 for id in demo_001 demo_002 demo_003 demo_004; do
-  python scripts/interviews/offline_sop_pipeline.py approve-transcript \
+  "$ASR_PY" scripts/interviews/offline_sop_pipeline.py approve-transcript \
     --batch-id demo_2026_01 --demo-id "$id" --reviewer "转写校对人"
 done
 
 # 示例使用项目 Qwen 服务默认端口/served name；服务必须只监听本机回环地址。
 LLM=http://127.0.0.1:8001/v1
 MODEL=qwen-vl-wound
-python scripts/interviews/offline_sop_pipeline.py redact \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py redact \
   --batch-id demo_2026_01 --llm-base-url "$LLM" --model "$MODEL"
 # 在受控服务器检查 *_restricted_review.jsonl 的原文/脱敏结果；通过后登记：
 for id in demo_001 demo_002 demo_003 demo_004; do
-  python scripts/interviews/offline_sop_pipeline.py approve-redaction \
+  "$ASR_PY" scripts/interviews/offline_sop_pipeline.py approve-redaction \
     --batch-id demo_2026_01 --demo-id "$id" --reviewer "隐私复核人"
 done
 
-python scripts/interviews/offline_sop_pipeline.py extract \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py extract \
   --batch-id demo_2026_01 --llm-base-url "$LLM" --model "$MODEL"
-python scripts/interviews/offline_sop_pipeline.py build-sop \
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py build-sop \
   --batch-id demo_2026_01 --llm-base-url "$LLM" --model "$MODEL"
-python scripts/interviews/offline_sop_pipeline.py review-pack --batch-id demo_2026_01
+"$ASR_PY" scripts/interviews/offline_sop_pipeline.py review-pack --batch-id demo_2026_01
 ```
 
 若需保留 faster-whisper 作为对照，使用现有独立环境并在 `preflight` / `transcribe` 上指定 `--asr-backend faster-whisper`，`--model-dir` 指向 CTranslate2 模型（包含 `model.bin`）。不要把 HF 格式的 Qwen 模型目录传给 faster-whisper。
+
+如果后台安装期间断开 SSH，重新连接后需重新定义 `ASR_ENV=/data/conda_envs/envs/wound-asr` 和 `ASR_PY="$ASR_ENV/bin/python"` 再运行后续示例。`tail -f` 中按 `Ctrl+C` 只会退出日志查看，不会停止安装；需要停止安装时运行 `kill -INT "$(cat /data/logs/wound-asr-pip-install.pid)"`。
 
 命令每阶段写回清单，可在检查 `corpus_manifest.csv` 后按阶段续跑。`redact` 会先做电话/证件号/邮箱规则替换，再让本地 LLM 找剩余直接标识符；每条改写只接受原文中精确匹配的片段。脱敏输出带一份受控的原文对照复核稿，必须由授权人员在服务器核验后执行 `approve-redaction`。LLM 响应和报错不会把原始对话打印到终端。网络层只接受 `localhost`、`127.0.0.1`、`::1` 的 HTTP 地址，避免把原文或病患文本发给远端 API。
 
