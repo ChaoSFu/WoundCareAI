@@ -178,13 +178,13 @@ mkdir -p /data/models_home/asr
 ls -lah /data/models_home/asr/Qwen3-ASR-1.7B
 ls -lah /data/models_home/asr/Qwen3-ForcedAligner-0.6B
 
-# 先做无患者数据预检：向本机 LLM 发合成 JSON，再加载本地 ASR 与 ForcedAligner。
+# 如果现有 LLM 已占用大部分 GPU，先用原有服务管理方式暂停 LLM。
+# ASR 专用预检不调用 LLM，只加载本地 ASR 与 ForcedAligner；不读取患者音频。
 "$ASR_PY" scripts/interviews/offline_sop_pipeline.py preflight \
   --asr-backend qwen3-asr \
   --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
   --aligner-dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B \
-  --device cuda --gpu-memory-utilization 0.7 \
-  --llm-base-url http://127.0.0.1:8001/v1 --model qwen-vl-wound
+  --device cuda --gpu-memory-utilization 0.7 --skip-llm-check
 
 # input 目录中只放本批四段音频；支持 wav/mp3/m4a/flac/aac/ogg/opus
 "$ASR_PY" scripts/interviews/offline_sop_pipeline.py init \
@@ -205,6 +205,8 @@ done
   --model-dir /data/models_home/asr/Qwen3-ASR-1.7B \
   --aligner-dir /data/models_home/asr/Qwen3-ForcedAligner-0.6B \
   --device cuda --gpu-memory-utilization 0.7 --language zh
+
+# ASR 预检和转写结束后，若前面暂停了现有 LLM 服务，现在重新启动它，再运行后续 LLM 处理。
 
 # 准备可校对 JSONL；逐段核对 raw_text、否定词/药名/数量/时间，并填写 speaker_role。
 "$ASR_PY" scripts/interviews/offline_sop_pipeline.py prepare-review --batch-id demo_2026_01

@@ -544,22 +544,27 @@ def strip_json_fence(text: str) -> str:
 
 
 def cmd_preflight(args: argparse.Namespace) -> None:
-    """Check local ASR and LLM readiness without reading patient data."""
+    """Check local ASR and optionally LLM readiness without reading patient data."""
     if sys.version_info < (3, 10):
         raise PipelineError("需要 Python 3.10 或更新版本")
-    result = local_chat(
-        args.llm_base_url,
-        args.model,
-        [
-            {"role": "system", "content": "Return a JSON object with exactly one boolean field named ok set to true."},
-            {"role": "user", "content": "This is a synthetic readiness check. Return the requested JSON object."},
-        ],
-        args.timeout,
-        128,
-    )
-    if not isinstance(result, dict) or result.get("ok") is not True:
-        raise PipelineError("本机 LLM 未返回预期 JSON；请检查服务模型及 JSON response_format 支持")
-    print("本机 LLM JSON 接口检查通过；只发送了合成探测文本，没有读取患者语料。")
+    if not args.skip_llm_check:
+        if not args.llm_base_url or not args.model:
+            raise PipelineError("默认预检需要 --llm-base-url 和 --model；仅检查 ASR 时请加 --skip-llm-check")
+        result = local_chat(
+            args.llm_base_url,
+            args.model,
+            [
+                {"role": "system", "content": "Return a JSON object with exactly one boolean field named ok set to true."},
+                {"role": "user", "content": "This is a synthetic readiness check. Return the requested JSON object."},
+            ],
+            args.timeout,
+            128,
+        )
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise PipelineError("本机 LLM 未返回预期 JSON；请检查服务模型及 JSON response_format 支持")
+        print("本机 LLM JSON 接口检查通过；只发送了合成探测文本，没有读取患者语料。")
+    else:
+        print("已跳过 LLM 检查；本次仅加载本地 ASR 模型。")
     asr_model, model_path, aligner_path = load_asr_backend(args)
     del asr_model
     print(f"ASR 本地模型加载通过：backend={args.asr_backend}, model={model_path}")
@@ -869,7 +874,7 @@ def gpu_fraction(value: str) -> float:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="离线语料治理与伤口问诊 SOP 候选构建（仅本机模型调用，限制语料外发）")
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("preflight", help="验证本机 ASR 模型和 LLM JSON 接口，不读取患者语料")
+    p = sub.add_parser("preflight", help="验证本机 ASR 模型和可选的 LLM JSON 接口，不读取患者语料")
     p.add_argument("--asr-backend", choices=("faster-whisper", "qwen3-asr"), default="faster-whisper")
     p.add_argument("--model-dir", required=True)
     p.add_argument("--aligner-dir", help="Qwen3-ASR 所需的本地 ForcedAligner 模型目录")
@@ -877,8 +882,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compute-type", default="float16")
     p.add_argument("--gpu-memory-utilization", type=gpu_fraction, default=0.7)
     p.add_argument("--max-new-tokens", type=positive_int, default=4096)
-    p.add_argument("--llm-base-url", required=True)
-    p.add_argument("--model", required=True)
+    p.add_argument("--llm-base-url", help="本机 OpenAI-compatible LLM 接口；与 --model 一起提供时执行合成 JSON 检查")
+    p.add_argument("--model", help="本机 LLM 服务模型名")
+    p.add_argument("--skip-llm-check", action="store_true", help="只加载本地 ASR/ForcedAligner，不访问 LLM 服务")
     p.add_argument("--timeout", type=positive_int, default=180)
     p.set_defaults(func=cmd_preflight)
 
