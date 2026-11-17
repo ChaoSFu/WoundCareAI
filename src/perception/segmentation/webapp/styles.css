@@ -3370,12 +3370,15 @@ code {
 .interview-compare-pane { display: block; min-width: 0; padding: 12px; }
 .interview-compare-pane + .interview-compare-pane { border-left: 1px solid var(--line); background: #fbfdfd; }
 .interview-compare-pane strong { display: block; margin-bottom: 7px; color: var(--ink-soft); font-size: 12px; }
+.interview-compare-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; }
+.interview-compare-toolbar strong { margin: 0; }
+.interview-diff-edit-button { padding: 5px 9px; border-radius: 8px; font-size: 11px; white-space: nowrap; }
 .interview-compare-pane p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .interview-diff-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: -4px 0 10px; color: var(--muted); font-size: 11px; }
 .interview-diff-legend mark, .interview-diff-text mark { padding: 1px 3px; border-radius: 4px; }
 .interview-diff-removed { color: #963b38 !important; background: #ffe3e0 !important; text-decoration: line-through; text-decoration-thickness: 1px; }
 .interview-diff-added { color: #08754b !important; background: #dff4e8 !important; text-decoration: none; }
-.interview-diff-preview { margin-top: 9px; padding: 8px 9px; border: 1px dashed var(--line-strong); border-radius: 9px; background: #fff; }
+.interview-diff-preview { padding: 8px 9px; border: 1px dashed var(--line-strong); border-radius: 9px; background: #fff; }
 .interview-diff-preview small { display: block; margin-bottom: 5px; color: var(--muted); font-size: 10px; }
 .interview-diff-text { min-height: 22px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .interview-sop-card { padding: 15px; border: 1px solid var(--line); border-radius: 13px; background: white; }
