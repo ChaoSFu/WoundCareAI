@@ -575,7 +575,10 @@ function renderSimulation(state) {
     const body = document.createElement('p');
     body.textContent = turn.text || '';
     const meta = document.createElement('small');
-    meta.textContent = turn.question_id ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}` : (turn.kind === 'completion' ? '流程结束' : '系统信息');
+    const responseClass = turn.response_class_label ? ` · 模型识别：${turn.response_class_label}` : '';
+    meta.textContent = turn.question_id
+      ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}${responseClass}`
+      : (turn.kind === 'completion' ? '流程结束' : '系统信息');
     article.append(label, body, meta);
     transcript.append(article);
   });
@@ -595,7 +598,7 @@ function renderSimulation(state) {
     concept.textContent = fact.concept_id || 'unknown';
     const value = document.createElement('p');
     const factValue = fact.value && typeof fact.value === 'object' ? JSON.stringify(fact.value) : (fact.value ?? '未提供');
-    const assertionLabel = {present:'存在',absent:'否认',uncertain:'不确定',declined:'拒绝回答',not_applicable:'不适用'}[fact.assertion_status] || '不确定';
+    const assertionLabel = {present:'存在',absent:'否认',uncertain:'不确定',unknown:'不知道',declined:'拒绝回答',not_applicable:'不适用'}[fact.assertion_status] || '不确定';
     value.textContent = `值：${factValue} · 状态：${assertionLabel}`;
     const quote = document.createElement('blockquote');
     quote.textContent = `证据：“${fact.original_quote || ''}”`;
@@ -606,7 +609,6 @@ function renderSimulation(state) {
   });
   $('simulationComposer').hidden = completed;
   $('submitSimulationTurnBtn').disabled = completed;
-  $('simulationResponseMode').value = 'answer';
 }
 
 async function startSimulation() {
@@ -623,9 +625,8 @@ async function startSimulation() {
 
 async function submitSimulationTurn() {
   if (!currentBatch || !selectedSimulationId || !simulationState || simulationState.status !== 'in_progress') return;
-  const responseMode = $('simulationResponseMode').value;
   const message = $('simulationAnswer').value.trim();
-  if (responseMode === 'answer' && !message) {
+  if (!message) {
     toast('请先输入模拟患者回答。', true);
     $('simulationAnswer').focus();
     return;
@@ -637,7 +638,7 @@ async function submitSimulationTurn() {
     simulationState = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations/${encodeURIComponent(selectedSimulationId)}/turn`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, response_mode: responseMode }),
+      body: JSON.stringify({ message }),
     });
     $('simulationAnswer').value = '';
     renderSimulation(simulationState);

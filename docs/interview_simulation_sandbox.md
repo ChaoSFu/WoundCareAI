@@ -10,14 +10,15 @@
 
 1. 管理员选择已有语料批次，进入“问诊模拟”，点击“开始新模拟”。
 2. 服务端读取当时有效的 SOP 候选及 `clinician_edit`，生成不可变的问题快照和修订哈希；每个问题只采用当时的候选问法与稳定 `concept_id`。
-3. 页面逐题呈现 SOP 问题，管理员在“模拟患者回答”框输入虚构回答，也可标记不知道、暂不回答或不适用。
+3. 页面逐题呈现 SOP 问题，管理员只需在“模拟患者回答”框输入虚构的自然语言回答。
 4. 普通回答发送到配置的本机 OpenAI-compatible LLM。LLM 只解析当前问题的回答，不能选下一个节点、修改流程或给临床建议。澄清问法由模型生成；节点推进由服务端按快照顺序控制。
-5. 服务端只接受当前问题允许的 `concept_id`，并要求证据引文是该轮回答中的逐字子串。事实以“模拟患者自述 / 待医护复核”写入候选区；界面显示值、原话和来源轮次。
-6. 完成后保留会话和事实候选，供管理员检查问题顺序、澄清质量和字段映射。
+5. 本机 LLM 从回答文本自动分类为正常回答、不确定/估计、不知道/无法回忆、暂不回答或不适用。用户不手动选择回答状态。若回答答非所问或意思不清，模型可以澄清，最多两轮。
+6. 服务端只接受当前问题允许的 `concept_id`，并要求证据引文是该轮回答中的逐字子串。事实以“模拟患者输入 / 待医护复核”写入候选区；界面显示值、原话、来源轮次和模型分类。
+7. 完成后保留会话和事实候选，供管理员检查问题顺序、澄清质量和字段映射。
 
 ## SOP 与事实结构兼容
 
-会话记录 `protocol_id`、`protocol_version`、`protocol_revision`（本次有效问题快照的 SHA-256）、`fact_schema_id`、`fact_schema_version` 和抽取器/模型标识。当前模拟事实 schema 为 `woundcare.interview_fact` `1.0.0`。
+会话记录 `protocol_id`、`protocol_version`、`protocol_revision`（本次有效问题快照的 SHA-256）、`fact_schema_id`、`fact_schema_version` 和抽取器/模型标识。新会话使用 `woundcare.interview_fact` `1.1.0`，新增 `assertion_status=unknown`，用于区分明确不知道与有部分信息但不确定。
 
 事实记录采用统一信封，不按问题或 SOP 节点动态建表/建列：
 
@@ -25,7 +26,7 @@
 {
   "fact_id": "随机标识",
   "fact_schema_id": "woundcare.interview_fact",
-  "fact_schema_version": "1.0.0",
+  "fact_schema_version": "1.1.0",
   "concept_id": "wound.onset",
   "value": "约两周",
   "assertion_status": "present",
@@ -38,6 +39,8 @@
 ```
 
 调整措辞、顺序或 SOP 草案不会改变事实信封，也不会影响已经创建的会话。新会话读取当时最新的 SOP 评审内容；旧会话始终使用自己的节点快照。未来若改变概念含义、值类型或单位，应升级事实 schema 并制定显式映射；模拟候选不得静默迁移成新语义。
+
+已有 `1.0.0` 会话继续时仍按其原 schema 写入；若模型把回答判定为“不知道”，旧 schema 中以 `assertion_status=uncertain` 兼容保存，新建的 `1.1.0` 会话则记录 `unknown`。回答轮次另外保留 `response_class`、分类标签和当轮抽取器版本，因此可以查看模型当时如何分类，而不把 SOP 的 `question_id` 变成数据字段。
 
 ## 存储与接口
 

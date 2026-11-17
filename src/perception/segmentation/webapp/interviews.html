@@ -175,23 +175,16 @@
                 <div id="simulationProgress" class="interview-inline-note"></div>
                 <div id="simulationTranscript" class="interview-simulation-transcript" aria-live="polite"></div>
                 <div id="simulationComposer" class="interview-simulation-composer">
-                  <label class="interview-field" for="simulationResponseMode">模拟患者回答状态
-                    <select id="simulationResponseMode">
-                      <option value="answer">正常回答</option>
-                      <option value="unknown">不知道 / 不确定</option>
-                      <option value="declined">暂不回答</option>
-                      <option value="not_applicable">不适用</option>
-                    </select>
-                  </label>
                   <label class="interview-field" for="simulationAnswer">模拟患者回答
                     <textarea id="simulationAnswer" rows="3" maxlength="4000" placeholder="输入虚构测试回答，例如：大概两周前发现的。"></textarea>
                   </label>
+                  <p class="interview-inline-note">回答类别由本地大模型自动识别，并显示在对话记录中；无需手动选择。</p>
                   <div class="interview-review-actions"><button id="submitSimulationTurnBtn" class="primary" type="button">提交回答</button></div>
                 </div>
               </section>
               <aside class="interview-simulation-facts">
                 <h4>结构化事实候选</h4>
-                <p class="interview-inline-note">固定事实 schema v1.0.0；每条保留概念、原话证据和来源轮次。</p>
+                <p class="interview-inline-note">事实结构版本固定在会话中；新会话使用 v1.1.0。每条保留概念、原话证据和来源轮次。</p>
                 <div id="simulationFactList" class="interview-fact-list"></div>
               </aside>
             </div>
@@ -203,6 +196,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-simulation-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-simulation-2"></script>
 </body>
 </html>
