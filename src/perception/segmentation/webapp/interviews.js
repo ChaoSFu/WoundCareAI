@@ -6,6 +6,14 @@ let activeJobId = '';
 let selectedTranscriptDemo = '';
 let selectedRedactionDemo = '';
 let jobPollTimer = null;
+let activeWorkflowStage = 'upload';
+
+const workflowStages = {
+  upload: 'uploadStage',
+  transcription: 'transcriptionStage',
+  redaction: 'redactionStage',
+  sop: 'sopStage',
+};
 
 const roleLabels = {
   patient: '患者',
@@ -66,9 +74,49 @@ function clearReviewPanels() {
   $('redactionComparisonEmpty').textContent = '全部转写确认后，才可生成脱敏候选。';
   $('redactionReviewActions').hidden = true;
   $('redactionReviewMeta').hidden = true;
+  $('sopCandidateList').replaceChildren();
+  $('sopEditorEmpty').hidden = false;
+  $('sopReviewActions').hidden = true;
 }
 
-function renderBatches(batches) {
+function selectWorkflowStage(stage, shouldScroll = true) {
+  if (!workflowStages[stage]) return;
+  if (stage !== 'upload' && !currentBatch) {
+    toast('请先上传音频并建立批次，或选择已有批次。', true);
+    stage = 'upload';
+  }
+  activeWorkflowStage = stage;
+  document.querySelectorAll('.interview-step[data-stage]').forEach((button) => {
+    const selected = button.dataset.stage === stage;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  });
+  Object.entries(workflowStages).forEach(([key, panelId]) => {
+    $(panelId).hidden = key !== stage;
+  });
+  if (stage === 'transcription' && batchState?.transcript_prepared > 0 && !selectedTranscriptDemo) {
+    const firstDemo = batchState.demos.find((demo) => demo.transcript_prepared);
+    if (firstDemo) loadTranscript(firstDemo.demo_id);
+  }
+  if (stage === 'redaction' && batchState?.redaction_ready > 0 && selectedRedactionDemo
+    && $('redactionComparison').childElementCount === 0) loadRedaction();
+  if (stage === 'sop' && batchState?.sop_candidate_ready
+    && $('sopCandidateList').childElementCount === 0) loadSop();
+  if (shouldScroll) {
+    const headerHeight = document.querySelector('.interview-body > header')?.getBoundingClientRect().height || 0;
+    const top = window.scrollY + $('interviewStepper').getBoundingClientRect().top - headerHeight - 12;
+    window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+  }
+}
+
+function nextWorkflowStage(state) {
+  if (state.transcript_approved < state.file_count) return 'transcription';
+  if (state.redaction_approved < state.file_count) return 'redaction';
+  return 'sop';
+}
+
+function renderBatches(batches, prefer = '') {
   const select = $('interviewBatchSelect');
   const previous = currentBatch;
   select.replaceChildren();
@@ -81,20 +129,21 @@ function renderBatches(batches) {
     return;
   }
   batches.forEach((batch) => select.add(new Option(`${batch.batch_id} · ${batch.file_count} 个音频`, batch.batch_id)));
-  currentBatch = batches.some((b) => b.batch_id === previous) ? previous : batches[0].batch_id;
+  currentBatch = batches.some((b) => b.batch_id === prefer)
+    ? prefer
+    : batches.some((b) => b.batch_id === previous) ? previous : batches[0].batch_id;
+  const changedBatch = currentBatch !== previous;
   select.value = currentBatch;
-  loadBatch(currentBatch);
+  if (changedBatch) {
+    clearReviewPanels();
+    $('interviewAuthorizationConfirm').checked = false;
+  }
+  loadBatch(currentBatch, changedBatch);
 }
 
 async function refreshBatches(prefer = '') {
   const { batches } = await api('/api/interviews/batches');
-  if (prefer) currentBatch = prefer;
-  renderBatches(batches);
-  if (prefer && batches.some((b) => b.batch_id === prefer)) {
-    $('interviewBatchSelect').value = prefer;
-    currentBatch = prefer;
-    await loadBatch(prefer);
-  }
+  renderBatches(batches, prefer);
 }
 
 function updateSummary() {
@@ -122,6 +171,9 @@ function updateSummary() {
   $('interviewTranscribeBtn').disabled = isJobRunning()
     || (batchState.asr_pending === 0 && batchState.transcript_prepared === total)
     || !$('interviewAuthorizationConfirm').checked;
+  $('interviewTranscribeBtn').textContent = (batchState.asr_pending === 0 && batchState.transcript_prepared === total)
+    ? '转写已完成'
+    : batchState.asr_pending === 0 ? '补齐转写复核稿' : '开始音频转文字';
   $('interviewAuthorizationConfirm').disabled = isJobRunning()
     || batchState.authorization_approved === total
     || (batchState.asr_pending === 0 && batchState.transcript_prepared === total);
@@ -133,12 +185,17 @@ function updateSummary() {
   $('interviewRedactBtn').disabled = isJobRunning()
     || batchState.transcript_approved !== total
     || batchState.redaction_pending === 0;
+  $('interviewRedactBtn').textContent = batchState.redaction_pending === 0
+    ? '脱敏候选已全部生成'
+    : batchState.redaction_ready > 0 ? `继续生成剩余 ${batchState.redaction_pending} 份` : '生成脱敏候选';
   $('redactionDemoSelect').disabled = batchState.redaction_ready === 0;
   $('loadRedactionBtn').disabled = batchState.redaction_ready === 0;
   $('buildSopBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
     || (batchState.sop_candidate_ready && batchState.sop_review_pack_ready);
-  $('buildSopBtn').textContent = batchState.sop_candidate_ready ? '补齐 SOP 评审表' : '生成 SOP 候选';
+  $('buildSopBtn').textContent = batchState.sop_candidate_ready
+    ? batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表'
+    : '生成 SOP 候选';
   renderDemoLists();
   renderJob();
 }
@@ -156,11 +213,15 @@ function renderJob() {
 function renderDemoLists() {
   if (!batchState) return;
   const transcriptList = $('transcriptDemoList');
-  transcriptList.innerHTML = batchState.demos.map((demo) => `
-    <button class="interview-demo-button ${selectedTranscriptDemo === demo.demo_id ? 'selected' : ''}" type="button" data-transcript-demo="${escapeHtml(demo.demo_id)}">
-      <strong>${escapeHtml(demo.demo_id)}</strong><span>${escapeHtml(statusLabel(demo.transcript_status))}</span>
-    </button>
-  `).join('');
+  transcriptList.innerHTML = batchState.demos.map((demo) => {
+    const label = demo.transcript_prepared ? statusLabel(demo.transcript_status) : '等待转写';
+    const disabled = demo.transcript_prepared ? '' : 'disabled';
+    return `
+      <button class="interview-demo-button ${selectedTranscriptDemo === demo.demo_id ? 'selected' : ''}" type="button" data-transcript-demo="${escapeHtml(demo.demo_id)}" ${disabled}>
+        <strong>${escapeHtml(demo.demo_id)}</strong><span>${escapeHtml(label)}</span>
+      </button>
+    `;
+  }).join('');
   transcriptList.querySelectorAll('[data-transcript-demo]').forEach((button) => {
     button.addEventListener('click', () => loadTranscript(button.dataset.transcriptDemo));
   });
@@ -178,21 +239,25 @@ function renderDemoLists() {
   select.onchange = () => { selectedRedactionDemo = select.value; loadRedaction(); };
 }
 
-async function loadBatch(batchId) {
-  if (!batchId) return renderBatch(null);
+async function loadBatch(batchId, autoSelectStage = false) {
+  if (!batchId) {
+    renderBatch(null);
+    selectWorkflowStage('upload', false);
+    return;
+  }
   try {
     batchState = await api(`/api/interviews/batches/${encodeURIComponent(batchId)}`);
     currentBatch = batchId;
     $('interviewAuthorizationConfirm').checked = batchState.authorization_approved === batchState.file_count;
     renderBatch(batchState);
-    if (batchState.sop_candidate_ready) await loadSop();
-    else {
+    if (autoSelectStage) selectWorkflowStage(nextWorkflowStage(batchState), false);
+    if (!batchState.sop_candidate_ready) {
       $('sopCandidateList').replaceChildren();
       $('sopEditorEmpty').hidden = false;
       $('sopReviewActions').hidden = true;
     }
-    if (batchState.redaction_ready && !selectedRedactionDemo) renderDemoLists();
-    if (batchState.redaction_ready && selectedRedactionDemo) await loadRedaction();
+    if (!autoSelectStage && activeWorkflowStage === 'sop' && batchState.sop_candidate_ready) await loadSop();
+    if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo) await loadRedaction();
     if (batchState.job?.status === 'queued' || batchState.job?.status === 'running') pollJob(batchState.job.job_id);
   } catch (error) { toast(error.message, true); }
 }
@@ -472,6 +537,18 @@ function pollJob(jobId) {
 }
 
 function bindEvents() {
+  document.querySelectorAll('.interview-step[data-stage]').forEach((button) => {
+    button.addEventListener('click', () => selectWorkflowStage(button.dataset.stage));
+    button.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = [...document.querySelectorAll('.interview-step[data-stage]')];
+      const offset = event.key === 'ArrowRight' ? 1 : -1;
+      const next = tabs[(tabs.indexOf(button) + offset + tabs.length) % tabs.length];
+      next.focus();
+      next.click();
+    });
+  });
   $('interviewAudioFiles').addEventListener('change', (event) => {
     const files = [...(event.target.files || [])];
     $('interviewFileNames').textContent = files.length ? `${files.length} 个文件已选择` : '尚未选择文件';
@@ -504,7 +581,7 @@ function bindEvents() {
     currentBatch=event.target.value;
     clearReviewPanels();
     $('interviewAuthorizationConfirm').checked = false;
-    loadBatch(currentBatch);
+    loadBatch(currentBatch, true);
   });
   $('interviewAuthorizationConfirm').addEventListener('change', updateSummary);
   $('interviewTranscribeBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/transcribe`,{
@@ -522,5 +599,13 @@ function bindEvents() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   bindEvents();
+  syncInterviewHeaderHeight();
+  window.addEventListener('resize', syncInterviewHeaderHeight);
+  selectWorkflowStage('upload', false);
   try { await refreshBatches(); } catch(error) { toast(error.message,true); }
 });
+
+function syncInterviewHeaderHeight() {
+  const height = document.querySelector('.interview-body > header')?.getBoundingClientRect().height || 100;
+  document.documentElement.style.setProperty('--interview-header-height', `${Math.ceil(height)}px`);
+}

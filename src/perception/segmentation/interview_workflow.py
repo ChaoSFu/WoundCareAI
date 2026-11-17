@@ -239,6 +239,7 @@ class InterviewWorkflowService:
                     "demo_id": row.get("demo_id", ""),
                     "authorization_status": row.get("authorization_status", "pending"),
                     "asr_status": row.get("asr_status", "pending"),
+                    "transcript_prepared": (self._root(batch_id) / "transcripts" / f"{row.get('demo_id', '')}.jsonl").is_file(),
                     "transcript_status": row.get("transcript_status", "pending"),
                     "transcript_reviewer": row.get("transcript_reviewer", ""),
                     "transcript_reviewed_at": row.get("transcript_reviewed_at", ""),

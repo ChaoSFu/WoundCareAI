@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-tabs-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -38,14 +38,14 @@
       </div>
     </section>
 
-    <section class="interview-stepper" aria-label="处理步骤">
-      <div class="interview-step active"><b>1</b><span>上传音频</span></div>
-      <div class="interview-step"><b>2</b><span>转写与校对</span></div>
-      <div class="interview-step"><b>3</b><span>脱敏对照复核</span></div>
-      <div class="interview-step"><b>4</b><span>SOP 优化</span></div>
+    <section class="interview-stepper" id="interviewStepper" role="tablist" aria-label="切换处理步骤">
+      <button id="stageTabUpload" class="interview-step active" type="button" role="tab" aria-selected="true" aria-controls="uploadStage" data-stage="upload"><b>1</b><span>上传音频</span></button>
+      <button id="stageTabTranscription" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="transcriptionStage" data-stage="transcription"><b>2</b><span>转写与校对</span></button>
+      <button id="stageTabRedaction" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="redactionStage" data-stage="redaction"><b>3</b><span>脱敏对照复核</span></button>
+      <button id="stageTabSop" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="sopStage" data-stage="sop"><b>4</b><span>SOP 优化</span></button>
     </section>
 
-    <section class="card interview-upload-card">
+    <section class="card interview-upload-card interview-stage-view" id="uploadStage" role="tabpanel" aria-labelledby="stageTabUpload">
       <div class="section-head">
         <div>
           <div class="step-kicker">Step 1 · Corpus Intake</div>
@@ -85,7 +85,7 @@
         <div id="interviewBatchSummary" class="interview-summary-grid"></div>
         <div id="interviewJobStatus" class="interview-job-status" aria-live="polite"></div>
 
-        <section class="interview-stage-panel" id="transcriptionStage">
+        <section class="interview-stage-panel interview-stage-view" id="transcriptionStage" role="tabpanel" aria-labelledby="stageTabTranscription" hidden>
           <div class="interview-stage-title">
             <div><span class="interview-stage-number">02</span><div><h3>音频转文字与人工校对</h3><p>本地 ASR 生成带时间戳文本；管理员逐段核对文本和说话人。</p></div></div>
             <span id="transcriptStageBadge" class="status-chip">等待转写</span>
@@ -116,7 +116,7 @@
           </div>
         </section>
 
-        <section class="interview-stage-panel" id="redactionStage">
+        <section class="interview-stage-panel interview-stage-view" id="redactionStage" role="tabpanel" aria-labelledby="stageTabRedaction" hidden>
           <div class="interview-stage-title">
             <div><span class="interview-stage-number">03</span><div><h3>文本脱敏与前后对照</h3><p>规则与本地 LLM 生成候选；管理员逐段对照原文，修正后再确认。</p></div></div>
             <span id="redactionStageBadge" class="status-chip">等待转写复核</span>
@@ -136,7 +136,7 @@
           <p class="interview-inline-note">原文对照包含敏感信息，仅供当前管理员复核，不会进入 SOP 候选。确认后会锁定该样本脱敏结果。</p>
         </section>
 
-        <section class="interview-stage-panel" id="sopStage">
+        <section class="interview-stage-panel interview-stage-view" id="sopStage" role="tabpanel" aria-labelledby="stageTabSop" hidden>
           <div class="interview-stage-title">
             <div><span class="interview-stage-number">04</span><div><h3>SOP 归纳与医护优化</h3><p>从审核通过的脱敏语料抽取问题与证据，生成待审核 SOP 草案。</p></div></div>
             <span id="sopStageBadge" class="status-chip">等待脱敏复核</span>
@@ -158,6 +158,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js"></script>
+  <script type="module" src="/static/interviews.js?v=interview-tabs-1"></script>
 </body>
 </html>

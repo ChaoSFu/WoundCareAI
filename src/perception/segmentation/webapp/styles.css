@@ -3305,8 +3305,11 @@ code {
 .interview-boundary { display: grid; gap: 8px; padding: 16px 18px; border-radius: 16px; background: rgba(15, 159, 110, .08); color: var(--ink-soft); line-height: 1.6; }
 .interview-boundary strong { color: var(--green-dark); }
 
-.interview-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.interview-step { display: flex; gap: 10px; align-items: center; padding: 12px 15px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.78); color: var(--muted); font-weight: 700; }
+.interview-body [hidden] { display: none !important; }
+.interview-stepper { position: sticky; top: calc(var(--interview-header-height, 100px) + 6px); z-index: 15; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 4px; margin: -4px; border-radius: 16px; background: rgba(244,247,248,.94); backdrop-filter: blur(12px); }
+.interview-step { display: flex; gap: 10px; align-items: center; padding: 12px 15px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255,255,255,.9); color: var(--muted); font: inherit; font-weight: 700; text-align: left; cursor: pointer; transition: border-color 120ms ease, background 120ms ease, color 120ms ease, transform 120ms ease; }
+.interview-step:hover { border-color: rgba(44,109,242,.3); color: #225dbb; transform: translateY(-1px); }
+.interview-step:focus-visible { outline: 3px solid rgba(44,109,242,.28); outline-offset: 2px; }
 .interview-step b { display: grid; place-items: center; width: 28px; height: 28px; flex: 0 0 28px; border-radius: 50%; background: #e8eef3; color: var(--ink-soft); }
 .interview-step.active { border-color: rgba(44,109,242,.24); color: #225dbb; background: rgba(44,109,242,.06); }
 .interview-step.active b { color: white; background: var(--blue); }
@@ -3406,4 +3409,5 @@ code {
   .interview-sop-field:nth-child(2) { grid-column: auto; }
   .interview-audio-row { align-items: start; flex-direction: column; }
   .interview-audio-row audio { width: 100%; }
+  .interview-step { gap: 7px; padding: 10px 9px; font-size: 12px; }
 }
