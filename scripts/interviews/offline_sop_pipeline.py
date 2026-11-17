@@ -529,8 +529,16 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
         raise PipelineError(f"本机 LLM 请求失败，HTTP {exc.code}。检查服务、模型名及 OpenAI-compatible 接口。") from exc
     except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise PipelineError(f"无法读取本机 LLM 的结构化响应（{type(exc).__name__}）") from exc
+    if isinstance(content, list):
+        text_parts = []
+        for part in content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                text_parts.append(part["text"])
+        content = "".join(text_parts)
     if not isinstance(content, str):
-        raise PipelineError("本机 LLM 返回的 message.content 不是文本")
+        raise PipelineError(f"本机 LLM 返回了不支持的 message.content 类型：{type(content).__name__}")
     try:
         return json.loads(strip_json_fence(content))
     except json.JSONDecodeError as exc:
