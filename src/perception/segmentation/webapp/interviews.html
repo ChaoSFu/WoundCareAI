@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-simulation-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-redaction-diff-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -127,6 +127,10 @@
             <select id="redactionDemoSelect" aria-label="选择脱敏复核样本" disabled></select>
             <button id="loadRedactionBtn" type="button" disabled>加载对照</button>
           </div>
+          <div class="interview-diff-legend" aria-label="差异标记说明">
+            <span><mark class="interview-diff-removed">原文中被移除</mark></span>
+            <span><mark class="interview-diff-added">脱敏候选中新增 / 替换</mark></span>
+          </div>
           <p id="redactionReviewMeta" class="interview-inline-note" hidden></p>
           <div id="redactionComparisonEmpty" class="interview-empty">全部转写确认后，才可生成脱敏候选。</div>
           <div id="redactionComparison" class="interview-comparison-list"></div>
@@ -196,6 +200,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-simulation-2"></script>
+  <script type="module" src="/static/interviews.js?v=interview-redaction-diff-1"></script>
 </body>
 </html>

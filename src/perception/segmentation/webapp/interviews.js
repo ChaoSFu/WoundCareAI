@@ -389,14 +389,26 @@ async function loadRedaction() {
       const original = document.createElement('div');
       original.className = 'interview-compare-pane';
       const originalLabel = document.createElement('strong'); originalLabel.textContent = '脱敏前（受控查看）';
-      const originalText = document.createElement('p'); originalText.textContent = segment.original_text || '';
-      original.append(originalLabel, originalText);
+      const originalText = String(segment.original_text || '');
+      const originalDiff = document.createElement('div'); originalDiff.className = 'interview-diff-text';
+      original.append(originalLabel, originalDiff);
       const revised = document.createElement('label');
       revised.className = 'interview-compare-pane';
       const revisedLabel = document.createElement('strong'); revisedLabel.textContent = '脱敏后候选（可修订）';
       const textarea = document.createElement('textarea'); textarea.rows = Math.max(2, Math.min(5, Math.ceil(String(segment.deidentified_text || '').length / 70)));
       textarea.value = segment.deidentified_text || ''; textarea.disabled = locked; textarea.dataset.field = 'deidentified_text';
-      revised.append(revisedLabel, textarea);
+      const diffPreview = document.createElement('div'); diffPreview.className = 'interview-diff-preview';
+      const diffLabel = document.createElement('small'); diffLabel.textContent = '颜色预览（随修订内容更新）';
+      const revisedDiff = document.createElement('div'); revisedDiff.className = 'interview-diff-text';
+      diffPreview.append(diffLabel, revisedDiff);
+      const updateDiff = () => {
+        const operations = textDiffOperations(originalText, textarea.value);
+        renderDiffText(originalDiff, operations, 'removed');
+        renderDiffText(revisedDiff, operations, 'added');
+      };
+      textarea.addEventListener('input', updateDiff);
+      updateDiff();
+      revised.append(revisedLabel, textarea, diffPreview);
       cols.append(original, revised); card.append(head, cols); $('redactionComparison').append(card);
     });
     $('redactionReviewActions').hidden = false;
@@ -409,6 +421,76 @@ async function loadRedaction() {
     $('redactionReviewMeta').hidden = true;
     $('redactionReviewActions').hidden = true;
   }
+}
+
+function textDiffOperations(beforeText, afterText) {
+  const before = [...String(beforeText || '')];
+  const after = [...String(afterText || '')];
+  const n = before.length;
+  const m = after.length;
+  const operations = [];
+  const push = (type, value) => {
+    if (!value) return;
+    const last = operations[operations.length - 1];
+    if (last?.type === type) last.text += value;
+    else operations.push({ type, text: value });
+  };
+
+  if (n * m > 80000) {
+    let prefix = 0;
+    while (prefix < n && prefix < m && before[prefix] === after[prefix]) prefix += 1;
+    let suffix = 0;
+    while (suffix < n - prefix && suffix < m - prefix
+      && before[n - suffix - 1] === after[m - suffix - 1]) suffix += 1;
+    push('equal', before.slice(0, prefix).join(''));
+    push('removed', before.slice(prefix, n - suffix).join(''));
+    push('added', after.slice(prefix, m - suffix).join(''));
+    push('equal', before.slice(n - suffix).join(''));
+    return operations;
+  }
+
+  const lcs = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      lcs[i][j] = before[i] === after[j]
+        ? lcs[i + 1][j + 1] + 1
+        : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && before[i] === after[j]) {
+      push('equal', before[i]);
+      i += 1;
+      j += 1;
+    } else if (i < n && (j >= m || lcs[i + 1][j] >= lcs[i][j + 1])) {
+      push('removed', before[i]);
+      i += 1;
+    } else {
+      push('added', after[j]);
+      j += 1;
+    }
+  }
+  return operations;
+}
+
+function renderDiffText(container, operations, side) {
+  container.replaceChildren();
+  const changedType = side === 'removed' ? 'removed' : 'added';
+  operations.forEach((operation) => {
+    if (operation.type === 'removed' && side === 'added') return;
+    if (operation.type === 'added' && side === 'removed') return;
+    if (operation.type === changedType) {
+      const mark = document.createElement('mark');
+      mark.className = `interview-diff-${changedType}`;
+      mark.textContent = operation.text;
+      container.append(mark);
+    } else {
+      container.append(document.createTextNode(operation.text));
+    }
+  });
+  if (!container.childNodes.length) container.textContent = side === 'added' ? '原文内容已移除，无新增文本。' : '无可显示文本。';
 }
 
 function collectRedactionSegments() {
