@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-tabs-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-simulation-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -28,13 +28,13 @@
   <main class="interview-main">
     <section class="card interview-intro">
       <div class="interview-intro-copy">
-        <div class="step-kicker">Audio → Transcript → Redaction → SOP</div>
+        <div class="step-kicker">Audio → Transcript → Redaction → SOP → Simulation</div>
         <h2>把真实诊疗对话整理成可追溯的流程素材</h2>
         <p class="hint">页面使用现有单管理员账号。管理员可上传、发起本地模型任务、校对转写、查看脱敏前后对照，并提交 SOP 修改或审核意见。</p>
       </div>
       <div class="interview-boundary">
-        <strong>当前是离线治理与临床评审</strong>
-        <span>SOP 保持 draft；不向患者自动提问，不自动诊断或生成治疗指令。</span>
+        <strong>问诊模拟仅运行在管理员沙盒</strong>
+        <span>可用测试输入回放 SOP；不连接真实患者，不生成诊断或治疗指令。</span>
       </div>
     </section>
 
@@ -43,6 +43,7 @@
       <button id="stageTabTranscription" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="transcriptionStage" data-stage="transcription"><b>2</b><span>转写与校对</span></button>
       <button id="stageTabRedaction" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="redactionStage" data-stage="redaction"><b>3</b><span>脱敏对照复核</span></button>
       <button id="stageTabSop" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="sopStage" data-stage="sop"><b>4</b><span>SOP 优化</span></button>
+      <button id="stageTabSimulation" class="interview-step" type="button" role="tab" aria-selected="false" aria-controls="simulationStage" data-stage="simulation"><b>5</b><span>问诊模拟</span></button>
     </section>
 
     <section class="card interview-upload-card interview-stage-view" id="uploadStage" role="tabpanel" aria-labelledby="stageTabUpload">
@@ -152,12 +153,56 @@
             <span id="sopReviewProgress" class="interview-inline-note"></span>
           </div>
         </section>
+
+        <section class="interview-stage-panel interview-stage-view" id="simulationStage" role="tabpanel" aria-labelledby="stageTabSimulation" hidden>
+          <div class="interview-stage-title">
+            <div><span class="interview-stage-number">05</span><div><h3>SOP 问诊流程模拟</h3><p>按当前 SOP 快照逐题模拟患者对话；模型只解析当前回答并协助澄清，不执行草案中的分支假设，也不决定临床处置。</p></div></div>
+            <span id="simulationStageBadge" class="status-chip">等待 SOP 候选</span>
+          </div>
+          <div class="interview-simulation-warning">
+            管理员沙盒 · 请使用虚构测试回答，不要输入真实患者身份信息。生成事实均标记为“模拟候选 / 待医护复核”，不得写入患者病历。
+          </div>
+          <div class="interview-stage-toolbar">
+            <button id="startSimulationBtn" class="primary" type="button" disabled>开始新模拟</button>
+            <select id="simulationSessionSelect" aria-label="选择已有模拟会话" disabled><option value="">暂无模拟会话</option></select>
+            <button id="refreshSimulationsBtn" type="button" disabled>刷新会话</button>
+          </div>
+          <div id="simulationEmpty" class="interview-empty">生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。</div>
+          <div id="simulationWorkspace" class="interview-simulation-workspace" hidden>
+            <div class="interview-simulation-meta" id="simulationMeta"></div>
+            <div class="interview-simulation-layout">
+              <section class="interview-simulation-chat" aria-label="模拟问诊对话">
+                <div id="simulationProgress" class="interview-inline-note"></div>
+                <div id="simulationTranscript" class="interview-simulation-transcript" aria-live="polite"></div>
+                <div id="simulationComposer" class="interview-simulation-composer">
+                  <label class="interview-field" for="simulationResponseMode">模拟患者回答状态
+                    <select id="simulationResponseMode">
+                      <option value="answer">正常回答</option>
+                      <option value="unknown">不知道 / 不确定</option>
+                      <option value="declined">暂不回答</option>
+                      <option value="not_applicable">不适用</option>
+                    </select>
+                  </label>
+                  <label class="interview-field" for="simulationAnswer">模拟患者回答
+                    <textarea id="simulationAnswer" rows="3" maxlength="4000" placeholder="输入虚构测试回答，例如：大概两周前发现的。"></textarea>
+                  </label>
+                  <div class="interview-review-actions"><button id="submitSimulationTurnBtn" class="primary" type="button">提交回答</button></div>
+                </div>
+              </section>
+              <aside class="interview-simulation-facts">
+                <h4>结构化事实候选</h4>
+                <p class="interview-inline-note">固定事实 schema v1.0.0；每条保留概念、原话证据和来源轮次。</p>
+                <div id="simulationFactList" class="interview-fact-list"></div>
+              </aside>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
   </main>
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-tabs-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-simulation-1"></script>
 </body>
 </html>

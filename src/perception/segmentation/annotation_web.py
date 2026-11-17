@@ -1594,6 +1594,40 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
 
+    @app.get("/api/interviews/batches/{batch_id}/simulations")
+    def list_interview_simulations(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.list_simulations(batch_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/simulations")
+    def start_interview_simulation(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.start_simulation(batch_id), status_code=201)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.get("/api/interviews/batches/{batch_id}/simulations/{session_id}")
+    def get_interview_simulation(batch_id: str, session_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_simulation(batch_id, session_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/simulations/{session_id}/turn")
+    async def submit_interview_simulation_turn(batch_id: str, session_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            return JSONResponse(app.state.interview_workflow.submit_simulation_turn(
+                batch_id,
+                session_id,
+                payload.get("message", ""),
+                payload.get("response_mode", "answer"),
+            ))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
     @app.get("/refine")
     def refine_redirect() -> RedirectResponse:
         return RedirectResponse(url="/segmentation", status_code=307)

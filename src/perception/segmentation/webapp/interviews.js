@@ -5,6 +5,8 @@ let batchState = null;
 let activeJobId = '';
 let selectedTranscriptDemo = '';
 let selectedRedactionDemo = '';
+let selectedSimulationId = '';
+let simulationState = null;
 let jobPollTimer = null;
 let activeWorkflowStage = 'upload';
 
@@ -13,6 +15,7 @@ const workflowStages = {
   transcription: 'transcriptionStage',
   redaction: 'redactionStage',
   sop: 'sopStage',
+  simulation: 'simulationStage',
 };
 
 const roleLabels = {
@@ -61,6 +64,8 @@ function isJobRunning() {
 function clearReviewPanels() {
   selectedTranscriptDemo = '';
   selectedRedactionDemo = '';
+  selectedSimulationId = '';
+  simulationState = null;
   $('transcriptEditor').hidden = true;
   $('transcriptEditorEmpty').hidden = false;
   $('transcriptEditorEmpty').textContent = '转写任务完成后，选择一个 demo 复核。重要医学词、否定、日期和说话人请结合音频确认。';
@@ -77,6 +82,18 @@ function clearReviewPanels() {
   $('sopCandidateList').replaceChildren();
   $('sopEditorEmpty').hidden = false;
   $('sopReviewActions').hidden = true;
+  $('simulationSessionSelect').replaceChildren(new Option('暂无模拟会话', ''));
+  $('simulationSessionSelect').disabled = true;
+  $('refreshSimulationsBtn').disabled = true;
+  $('simulationWorkspace').hidden = true;
+  $('simulationEmpty').hidden = false;
+  $('simulationEmpty').textContent = '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
+  $('simulationTranscript').replaceChildren();
+  $('simulationFactList').replaceChildren();
+  $('simulationMeta').textContent = '';
+  $('simulationAnswer').value = '';
+  $('simulationStageBadge').textContent = '等待 SOP 候选';
+  $('simulationStageBadge').className = 'status-chip';
 }
 
 function selectWorkflowStage(stage, shouldScroll = true) {
@@ -103,6 +120,11 @@ function selectWorkflowStage(stage, shouldScroll = true) {
     && $('redactionComparison').childElementCount === 0) loadRedaction();
   if (stage === 'sop' && batchState?.sop_candidate_ready
     && $('sopCandidateList').childElementCount === 0) loadSop();
+  if (stage === 'simulation') {
+    $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
+    $('refreshSimulationsBtn').disabled = !currentBatch;
+    if (batchState?.sop_candidate_ready) loadSimulations();
+  }
   if (shouldScroll) {
     const headerHeight = document.querySelector('.interview-body > header')?.getBoundingClientRect().height || 0;
     const top = window.scrollY + $('interviewStepper').getBoundingClientRect().top - headerHeight - 12;
@@ -196,6 +218,9 @@ function updateSummary() {
   $('buildSopBtn').textContent = batchState.sop_candidate_ready
     ? batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表'
     : '生成 SOP 候选';
+  $('startSimulationBtn').disabled = !batchState.sop_candidate_ready;
+  $('simulationStageBadge').textContent = batchState.sop_candidate_ready ? '沙盒 · draft 可模拟' : '等待 SOP 候选';
+  $('simulationStageBadge').className = `status-chip ${batchState.sop_candidate_ready ? 'progress' : ''}`;
   renderDemoLists();
   renderJob();
 }
@@ -258,6 +283,7 @@ async function loadBatch(batchId, autoSelectStage = false) {
     }
     if (!autoSelectStage && activeWorkflowStage === 'sop' && batchState.sop_candidate_ready) await loadSop();
     if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo) await loadRedaction();
+    if (!autoSelectStage && activeWorkflowStage === 'simulation' && batchState.sop_candidate_ready) await loadSimulations();
     if (batchState.job?.status === 'queued' || batchState.job?.status === 'running') pollJob(batchState.job.job_id);
   } catch (error) { toast(error.message, true); }
 }
@@ -491,6 +517,137 @@ async function saveSopReviews() {
   } catch(error) { toast(error.message,true); }
 }
 
+async function loadSimulations(prefer = selectedSimulationId) {
+  if (!currentBatch) return;
+  try {
+    const { sessions = [] } = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations`);
+    const select = $('simulationSessionSelect');
+    select.replaceChildren();
+    if (!sessions.length) {
+      select.add(new Option('暂无模拟会话', ''));
+      select.disabled = true;
+      selectedSimulationId = '';
+      simulationState = null;
+      $('simulationWorkspace').hidden = true;
+      $('simulationEmpty').hidden = false;
+      $('simulationEmpty').textContent = batchState?.sop_candidate_ready
+        ? '尚无模拟会话。点击“开始新模拟”按当前 SOP 快照开始。'
+        : '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
+      return;
+    }
+    sessions.forEach((session) => {
+      const progress = `${session.progress?.completed_nodes || 0}/${session.progress?.total_nodes || 0}`;
+      const date = session.created_at ? new Date(session.created_at).toLocaleString() : '时间未知';
+      select.add(new Option(`${date} · ${session.protocol_version} · ${progress} · ${session.status === 'completed' ? '已完成' : '进行中'}`, session.session_id));
+    });
+    select.disabled = false;
+    selectedSimulationId = sessions.some((item) => item.session_id === prefer) ? prefer : sessions[0].session_id;
+    select.value = selectedSimulationId;
+    $('refreshSimulationsBtn').disabled = false;
+    await loadSimulation(selectedSimulationId);
+  } catch (error) { toast(error.message, true); }
+}
+
+async function loadSimulation(sessionId) {
+  if (!currentBatch || !sessionId) return;
+  try {
+    simulationState = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations/${encodeURIComponent(sessionId)}`);
+    selectedSimulationId = sessionId;
+    renderSimulation(simulationState);
+  } catch (error) { toast(error.message, true); }
+}
+
+function renderSimulation(state) {
+  $('simulationEmpty').hidden = true;
+  $('simulationWorkspace').hidden = false;
+  const completed = state.status !== 'in_progress';
+  $('simulationStageBadge').textContent = completed ? '模拟完成 · 待医护复核' : '模拟进行中';
+  $('simulationStageBadge').className = `status-chip ${completed ? 'ready' : 'progress'}`;
+  $('simulationMeta').textContent = `SOP ${state.protocol_id} · ${state.protocol_version} · 修订 ${String(state.protocol_revision || '').slice(0, 12)} · 事实 schema ${state.fact_schema_id} ${state.fact_schema_version} · 模型 ${state.extractor_model}`;
+  $('simulationProgress').textContent = `流程进度：${state.progress.completed_nodes}/${state.progress.total_nodes} 个 SOP 节点 · ${state.status_note}`;
+  const transcript = $('simulationTranscript');
+  transcript.replaceChildren();
+  (state.turns || []).forEach((turn) => {
+    const article = document.createElement('article');
+    article.className = `interview-chat-message ${turn.role === 'patient' ? 'patient' : 'assistant'}`;
+    const label = document.createElement('strong');
+    label.textContent = turn.role === 'patient' ? '模拟患者' : '问诊系统';
+    const body = document.createElement('p');
+    body.textContent = turn.text || '';
+    const meta = document.createElement('small');
+    meta.textContent = turn.question_id ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}` : (turn.kind === 'completion' ? '流程结束' : '系统信息');
+    article.append(label, body, meta);
+    transcript.append(article);
+  });
+  transcript.scrollTop = transcript.scrollHeight;
+  const factsRoot = $('simulationFactList');
+  factsRoot.replaceChildren();
+  if (!(state.facts || []).length) {
+    const empty = document.createElement('p');
+    empty.className = 'interview-empty';
+    empty.textContent = '回答后生成的候选事实会显示在这里。';
+    factsRoot.append(empty);
+  }
+  (state.facts || []).forEach((fact) => {
+    const card = document.createElement('article');
+    card.className = 'interview-fact-card';
+    const concept = document.createElement('strong');
+    concept.textContent = fact.concept_id || 'unknown';
+    const value = document.createElement('p');
+    const factValue = fact.value && typeof fact.value === 'object' ? JSON.stringify(fact.value) : (fact.value ?? '未提供');
+    const assertionLabel = {present:'存在',absent:'否认',uncertain:'不确定',declined:'拒绝回答',not_applicable:'不适用'}[fact.assertion_status] || '不确定';
+    value.textContent = `值：${factValue} · 状态：${assertionLabel}`;
+    const quote = document.createElement('blockquote');
+    quote.textContent = `证据：“${fact.original_quote || ''}”`;
+    const source = document.createElement('small');
+    source.textContent = `来源轮次 ${String(fact.source_turn_id || '').slice(0, 8)} · 模拟候选 · 待复核`;
+    card.append(concept, value, quote, source);
+    factsRoot.append(card);
+  });
+  $('simulationComposer').hidden = completed;
+  $('submitSimulationTurnBtn').disabled = completed;
+  $('simulationResponseMode').value = 'answer';
+}
+
+async function startSimulation() {
+  if (!currentBatch) return;
+  $('startSimulationBtn').disabled = true;
+  try {
+    const session = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations`, { method: 'POST' });
+    selectedSimulationId = session.session_id;
+    await loadSimulations(session.session_id);
+    toast('模拟会话已建立，已固定当前 SOP 和事实 schema 版本。');
+  } catch (error) { toast(error.message, true); }
+  finally { $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready; }
+}
+
+async function submitSimulationTurn() {
+  if (!currentBatch || !selectedSimulationId || !simulationState || simulationState.status !== 'in_progress') return;
+  const responseMode = $('simulationResponseMode').value;
+  const message = $('simulationAnswer').value.trim();
+  if (responseMode === 'answer' && !message) {
+    toast('请先输入模拟患者回答。', true);
+    $('simulationAnswer').focus();
+    return;
+  }
+  const button = $('submitSimulationTurnBtn');
+  button.disabled = true;
+  button.textContent = '模型整理中…';
+  try {
+    simulationState = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations/${encodeURIComponent(selectedSimulationId)}/turn`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, response_mode: responseMode }),
+    });
+    $('simulationAnswer').value = '';
+    renderSimulation(simulationState);
+  } catch (error) { toast(error.message, true); }
+  finally {
+    button.textContent = '提交回答';
+    button.disabled = simulationState?.status !== 'in_progress';
+  }
+}
+
 function formatTime(ms) {
   if (!Number.isFinite(Number(ms))) return '--:--';
   const seconds = Math.floor(Number(ms) / 1000);
@@ -595,6 +752,13 @@ function bindEvents() {
   $('approveRedactionBtn').addEventListener('click',()=>saveRedaction(true));
   $('buildSopBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`,{method:'POST'}));
   $('saveSopReviewsBtn').addEventListener('click',saveSopReviews);
+  $('startSimulationBtn').addEventListener('click',startSimulation);
+  $('refreshSimulationsBtn').addEventListener('click',()=>loadSimulations(selectedSimulationId));
+  $('simulationSessionSelect').addEventListener('change',(event)=>{
+    if (event.target.value !== selectedSimulationId) $('simulationAnswer').value = '';
+    loadSimulation(event.target.value);
+  });
+  $('submitSimulationTurnBtn').addEventListener('click',submitSimulationTurn);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
