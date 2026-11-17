@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>问诊语料与 SOP 工作台</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="interview-body">
+  <header>
+    <div class="header-copy">
+      <div class="eyebrow">Offline Interview Corpus</div>
+      <h1>问诊语料与 SOP 工作台</h1>
+      <div class="hint">从医患音频到可复核的问诊 SOP 候选。每一步保留来源、处理状态和管理员审核记录。</div>
+    </div>
+    <nav class="top-nav" aria-label="主导航">
+      <a class="nav-pill" href="/">项目总览</a>
+      <a class="nav-pill" href="/data">数据管理</a>
+      <a class="nav-pill" href="/segmentation">分割标注流水线</a>
+      <a class="nav-pill" href="/quantification">伤口定量分析</a>
+      <a class="nav-pill" href="/analysis">AI 伤口分析</a>
+      <a class="nav-pill active" href="/interviews">问诊语料 SOP</a>
+      <button class="nav-pill nav-logout" type="button" data-logout>退出</button>
+    </nav>
+  </header>
+
+  <main class="interview-main">
+    <section class="card interview-intro">
+      <div class="interview-intro-copy">
+        <div class="step-kicker">Audio → Transcript → Redaction → SOP</div>
+        <h2>把真实诊疗对话整理成可追溯的流程素材</h2>
+        <p class="hint">页面使用现有单管理员账号。管理员可上传、发起本地模型任务、校对转写、查看脱敏前后对照，并提交 SOP 修改或审核意见。</p>
+      </div>
+      <div class="interview-boundary">
+        <strong>当前是离线治理与临床评审</strong>
+        <span>SOP 保持 draft；不向患者自动提问，不自动诊断或生成治疗指令。</span>
+      </div>
+    </section>
+
+    <section class="interview-stepper" aria-label="处理步骤">
+      <div class="interview-step active"><b>1</b><span>上传音频</span></div>
+      <div class="interview-step"><b>2</b><span>转写与校对</span></div>
+      <div class="interview-step"><b>3</b><span>脱敏对照复核</span></div>
+      <div class="interview-step"><b>4</b><span>SOP 优化</span></div>
+    </section>
+
+    <section class="card interview-upload-card">
+      <div class="section-head">
+        <div>
+          <div class="step-kicker">Step 1 · Corpus Intake</div>
+          <h2>上传一批问诊音频</h2>
+          <p class="hint">支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。服务器会将文件改为 demo 编号保存，不沿用原文件名。</p>
+        </div>
+        <span class="interview-limit-chip">单文件 ≤ 750 MB · 每批 ≤ 2 GB</span>
+      </div>
+      <div class="interview-upload-grid">
+        <label class="interview-field">批次编号（可留空自动生成）
+          <input id="interviewBatchInput" type="text" maxlength="64" placeholder="例如 demo_2026_12_batch01" autocomplete="off" />
+        </label>
+        <label class="interview-file-picker" for="interviewAudioFiles">
+          <input id="interviewAudioFiles" type="file" accept=".wav,.mp3,.m4a,.flac,.aac,.ogg,.opus,audio/*" multiple />
+          <strong>选择音频文件</strong>
+          <span id="interviewFileNames">尚未选择文件</span>
+        </label>
+        <button id="interviewUploadBtn" class="primary" type="button">上传音频并建立批次</button>
+      </div>
+      <div id="interviewUploadStatus" class="status" aria-live="polite"></div>
+      <p class="interview-privacy-note">请只上传已获准用于本地处理的录音。音频和文本写入项目 data 目录，不会提交到 Git。只有当前管理员会话可以访问本工作台和复核内容。</p>
+    </section>
+
+    <section class="card interview-batch-card">
+      <div class="section-head">
+        <div>
+          <div class="step-kicker">Workflow Batch</div>
+          <h2>处理批次</h2>
+        </div>
+        <div class="interview-batch-controls">
+          <select id="interviewBatchSelect" aria-label="选择处理批次"></select>
+          <button id="interviewRefreshBtn" type="button">刷新</button>
+        </div>
+      </div>
+      <div id="interviewBatchEmpty" class="interview-empty">上传音频后，这里会显示批次状态和审核进度。</div>
+      <div id="interviewBatchContent" hidden>
+        <div id="interviewBatchSummary" class="interview-summary-grid"></div>
+        <div id="interviewJobStatus" class="interview-job-status" aria-live="polite"></div>
+
+        <section class="interview-stage-panel" id="transcriptionStage">
+          <div class="interview-stage-title">
+            <div><span class="interview-stage-number">02</span><div><h3>音频转文字与人工校对</h3><p>本地 ASR 生成带时间戳文本；管理员逐段核对文本和说话人。</p></div></div>
+            <span id="transcriptStageBadge" class="status-chip">等待转写</span>
+          </div>
+          <div class="interview-consent-row">
+            <label><input id="interviewAuthorizationConfirm" type="checkbox" /> 我已确认本批录音获准用于本地模型处理，并已按项目流程完成授权登记。</label>
+            <button id="interviewTranscribeBtn" class="primary" type="button" disabled>开始音频转文字</button>
+          </div>
+          <p id="interviewAuthorizationRecord" class="interview-inline-note" hidden></p>
+          <p class="interview-inline-note">服务器只有一张 A100 时，请在转写阶段先停止占用显存的 35B vLLM 服务；转写完成后再启动 vLLM，继续脱敏和 SOP 归纳。</p>
+          <div class="interview-review-layout">
+            <aside class="interview-demo-list">
+              <h4>样本与转写状态</h4>
+              <div id="transcriptDemoList"></div>
+            </aside>
+            <div class="interview-review-workspace">
+              <div id="transcriptEditorEmpty" class="interview-empty">转写任务完成后，选择一个 demo 复核。重要医学词、否定、日期和说话人请结合音频确认。</div>
+              <div id="transcriptEditor" hidden>
+                <div class="interview-audio-row"><strong id="transcriptDemoTitle"></strong><audio id="interviewAudioPlayer" controls preload="none"></audio></div>
+                <div id="transcriptSegments" class="interview-segment-list"></div>
+                <div class="interview-review-actions">
+                  <button id="saveTranscriptBtn" type="button">保存校对稿</button>
+                  <button id="approveTranscriptBtn" class="primary" type="button">保存并确认此样本</button>
+                </div>
+                <p class="interview-inline-note">确认后该样本转写会锁定并记录当前管理员与时间；如需重新校对，请建立新批次以保留审核历史。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="interview-stage-panel" id="redactionStage">
+          <div class="interview-stage-title">
+            <div><span class="interview-stage-number">03</span><div><h3>文本脱敏与前后对照</h3><p>规则与本地 LLM 生成候选；管理员逐段对照原文，修正后再确认。</p></div></div>
+            <span id="redactionStageBadge" class="status-chip">等待转写复核</span>
+          </div>
+          <div class="interview-stage-toolbar">
+            <button id="interviewRedactBtn" class="primary" type="button" disabled>生成脱敏候选</button>
+            <select id="redactionDemoSelect" aria-label="选择脱敏复核样本" disabled></select>
+            <button id="loadRedactionBtn" type="button" disabled>加载对照</button>
+          </div>
+          <p id="redactionReviewMeta" class="interview-inline-note" hidden></p>
+          <div id="redactionComparisonEmpty" class="interview-empty">全部转写确认后，才可生成脱敏候选。</div>
+          <div id="redactionComparison" class="interview-comparison-list"></div>
+          <div id="redactionReviewActions" class="interview-review-actions" hidden>
+            <button id="saveRedactionBtn" type="button">保存修订稿</button>
+            <button id="approveRedactionBtn" class="primary" type="button">保存并确认此样本脱敏</button>
+          </div>
+          <p class="interview-inline-note">原文对照包含敏感信息，仅供当前管理员复核，不会进入 SOP 候选。确认后会锁定该样本脱敏结果。</p>
+        </section>
+
+        <section class="interview-stage-panel" id="sopStage">
+          <div class="interview-stage-title">
+            <div><span class="interview-stage-number">04</span><div><h3>SOP 归纳与医护优化</h3><p>从审核通过的脱敏语料抽取问题与证据，生成待审核 SOP 草案。</p></div></div>
+            <span id="sopStageBadge" class="status-chip">等待脱敏复核</span>
+          </div>
+          <div class="interview-stage-toolbar">
+            <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
+            <span id="sopDraftNotice" class="interview-inline-note">生成结果始终为 draft，不会启用自动问诊。</span>
+          </div>
+          <div id="sopEditorEmpty" class="interview-empty">全部样本脱敏复核完成后，可以生成候选 SOP。</div>
+          <div id="sopCandidateList" class="interview-sop-list"></div>
+          <div id="sopReviewActions" class="interview-review-actions" hidden>
+            <button id="saveSopReviewsBtn" class="primary" type="button">保存 SOP 修改与审核意见</button>
+            <span id="sopReviewProgress" class="interview-inline-note"></span>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/static/auth.js"></script>
+  <script type="module" src="/static/interviews.js"></script>
+</body>
+</html>

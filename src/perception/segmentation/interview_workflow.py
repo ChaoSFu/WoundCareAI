@@ -1,0 +1,684 @@
+"""Single-admin web workflow for offline interview audio and SOP review.
+
+Patient audio and transcript artifacts remain below the project's ignored
+``data/`` directory. Model execution is delegated to the existing offline SOP
+CLI so the web application does not load ASR weights into its own process.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from scripts.interviews.offline_sop_pipeline import (
+    batch_root,
+    read_json,
+    read_jsonl,
+    save_manifest,
+    secure_mkdir,
+    write_jsonl,
+)
+
+
+DEMO_RE = re.compile(r"^demo_\d{3}$")
+BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ALLOWED_ROLES = {"unknown", "patient", "clinician", "caregiver", "other"}
+MAX_AUDIO_FILES = 50
+MAX_AUDIO_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SINGLE_AUDIO_BYTES = 750 * 1024 * 1024
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _atomic_private_write(path: Path, content: str) -> None:
+    secure_mkdir(path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        Path(temporary).replace(path)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _read_manifest(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        raise ValueError("批次清单不存在。")
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _get_row(rows: list[dict[str, str]], demo_id: str) -> dict[str, str]:
+    row = next((item for item in rows if item.get("demo_id") == demo_id), None)
+    if row is None:
+        raise ValueError("样本不存在。")
+    return row
+
+
+class InterviewWorkflowService:
+    """Filesystem-backed interview workflow controlled by the existing admin."""
+
+    def __init__(
+        self,
+        project_root: Path,
+        llm_config: dict[str, object] | None = None,
+        asr_python: str | None = None,
+        asr_backend: str | None = None,
+        asr_model_dir: str | None = None,
+        aligner_model_dir: str | None = None,
+        reviewer: str = "admin",
+    ) -> None:
+        self.project_root = project_root.resolve()
+        self.pipeline = self.project_root / "scripts" / "interviews" / "offline_sop_pipeline.py"
+        self.llm_config = llm_config or {}
+        self.asr_python = asr_python or os.environ.get("WOUNDCARE_ASR_PYTHON") or sys.executable
+        self.asr_backend = asr_backend or os.environ.get("WOUNDCARE_ASR_BACKEND", "qwen3-asr")
+        self.asr_model_dir = asr_model_dir or os.environ.get(
+            "WOUNDCARE_ASR_MODEL_DIR", "/data/models_home/asr/Qwen3-ASR-1.7B"
+        )
+        self.aligner_model_dir = aligner_model_dir or os.environ.get(
+            "WOUNDCARE_ASR_ALIGNER_DIR", "/data/models_home/asr/Qwen3-ForcedAligner-0.6B"
+        )
+        self.asr_device = os.environ.get("WOUNDCARE_ASR_DEVICE", "cuda")
+        self.asr_gpu_memory_utilization = os.environ.get("WOUNDCARE_ASR_GPU_MEMORY_UTILIZATION", "0.7")
+        self.reviewer = reviewer
+        self._lock = threading.RLock()
+        self._active_batch: str | None = None
+        self._threads: dict[str, threading.Thread] = {}
+
+    def _root(self, batch_id: str) -> Path:
+        if not BATCH_RE.fullmatch(batch_id):
+            raise ValueError("批次编号格式无效。")
+        path = batch_root(batch_id, self.project_root).resolve()
+        if self.project_root not in path.parents:
+            raise ValueError("批次路径无效。")
+        return path
+
+    def _manifest(self, batch_id: str) -> tuple[Path, list[dict[str, str]]]:
+        root = self._root(batch_id)
+        path = root / "corpus_manifest.csv"
+        return path, _read_manifest(path)
+
+    def _state_path(self, batch_id: str) -> Path:
+        return self._root(batch_id) / "review" / "web_workflow_state.json"
+
+    def _load_job(self, batch_id: str) -> dict[str, Any] | None:
+        path = self._state_path(batch_id)
+        if not path.exists():
+            return None
+        try:
+            state = read_json(path)
+        except Exception:
+            return None
+        with self._lock:
+            live = any(thread.is_alive() for thread in self._threads.values())
+            is_local_job = state.get("job_id") in self._threads
+        if state.get("status") in {"queued", "running"} and (not live or not is_local_job):
+            state.update({"status": "interrupted", "message": "Web 服务重启前任务未完成；请检查清单状态后重新运行。", "finished_at": _now()})
+            self._save_job(batch_id, state)
+        return state
+
+    def _save_job(self, batch_id: str, state: dict[str, Any]) -> None:
+        _atomic_private_write(self._state_path(batch_id), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+    def _audit(self, batch_id: str, action: str, demo_id: str = "", details: dict[str, Any] | None = None) -> None:
+        root = self._root(batch_id)
+        path = root / "review" / "web_workflow_audit.jsonl"
+        event = {
+            "event_id": uuid.uuid4().hex,
+            "timestamp": _now(),
+            "reviewer": self.reviewer,
+            "action": action,
+            "demo_id": demo_id or None,
+            "details": details or {},
+        }
+        secure_mkdir(path.parent)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    def _run_sync(self, args: list[str], *, python: str | None = None) -> str:
+        command = [python or sys.executable, str(self.pipeline), *args]
+        result = subprocess.run(
+            command,
+            cwd=self.project_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        )
+        if result.returncode:
+            message = (result.stderr or result.stdout or "阶段处理失败。").strip().splitlines()
+            raise RuntimeError(message[-1][:500] if message else "阶段处理失败。")
+        return result.stdout.strip()
+
+    def create_batch(self, batch_id: str, input_dir: Path, count: int) -> dict[str, Any]:
+        self._root(batch_id)
+        if count < 1 or count > MAX_AUDIO_FILES:
+            raise ValueError(f"每批音频数量需为 1 至 {MAX_AUDIO_FILES} 个。")
+        if not input_dir.is_dir():
+            raise ValueError("上传暂存目录不存在。")
+        output = self._run_sync([
+            "init", "--input-dir", str(input_dir), "--batch-id", batch_id,
+            "--expected-count", str(count), "--project-root", str(self.project_root),
+        ])
+        self._audit(batch_id, "audio_batch_uploaded", details={"file_count": count})
+        return {"batch_id": batch_id, "file_count": count, "message": output}
+
+    def generate_batch_id(self) -> str:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        return f"web_{stamp}_{uuid.uuid4().hex[:6]}"
+
+    def list_batches(self) -> list[dict[str, Any]]:
+        base = self.project_root / "data" / "processed" / "interviews"
+        if not base.is_dir():
+            return []
+        result = []
+        for child in sorted((p for p in base.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True):
+            if not BATCH_RE.fullmatch(child.name) or not (child / "corpus_manifest.csv").exists():
+                continue
+            try:
+                rows = _read_manifest(child / "corpus_manifest.csv")
+            except Exception:
+                continue
+            result.append(self._summary(child.name, rows))
+        return result
+
+    def _summary(self, batch_id: str, rows: list[dict[str, str]]) -> dict[str, Any]:
+        job = self._load_job(batch_id)
+        def counts(field: str, value: str) -> int:
+            return sum(1 for row in rows if row.get(field) == value)
+        candidate_path = self._root(batch_id) / "sop_candidates" / "sop_candidate_v0.1.json"
+        review_pack_path = self._root(batch_id) / "review" / "sop_review.csv"
+        return {
+            "batch_id": batch_id,
+            "file_count": len(rows),
+            "authorization_approved": counts("authorization_status", "approved"),
+            "authorization_reviewer": next((row.get("authorization_reviewer", "") for row in rows if row.get("authorization_status") == "approved"), ""),
+            "authorization_reviewed_at": next((row.get("authorization_reviewed_at", "") for row in rows if row.get("authorization_status") == "approved"), ""),
+            "transcribed": counts("asr_status", "complete"),
+            "asr_pending": sum(1 for row in rows if row.get("asr_status") != "complete"),
+            "transcript_prepared": sum(
+                1 for row in rows
+                if (self._root(batch_id) / "transcripts" / f"{row.get('demo_id', '')}.jsonl").is_file()
+            ),
+            "transcript_approved": counts("transcript_status", "approved"),
+            "redaction_ready": counts("redaction_status", "review_pending") + counts("redaction_status", "approved"),
+            "redaction_pending": sum(1 for row in rows if row.get("redaction_status", "pending") == "pending"),
+            "redaction_approved": counts("redaction_status", "approved"),
+            "annotations_complete": counts("annotation_status", "complete"),
+            "sop_candidate_ready": candidate_path.is_file(),
+            "sop_review_pack_ready": review_pack_path.is_file(),
+            "job": job,
+            "demos": [
+                {
+                    "demo_id": row.get("demo_id", ""),
+                    "authorization_status": row.get("authorization_status", "pending"),
+                    "asr_status": row.get("asr_status", "pending"),
+                    "transcript_status": row.get("transcript_status", "pending"),
+                    "transcript_reviewer": row.get("transcript_reviewer", ""),
+                    "transcript_reviewed_at": row.get("transcript_reviewed_at", ""),
+                    "redaction_status": row.get("redaction_status", "pending"),
+                    "redaction_reviewer": row.get("redaction_reviewer", ""),
+                    "redaction_reviewed_at": row.get("redaction_reviewed_at", ""),
+                    "annotation_status": row.get("annotation_status", "pending"),
+                }
+                for row in rows
+            ],
+        }
+
+    def get_batch(self, batch_id: str) -> dict[str, Any]:
+        _, rows = self._manifest(batch_id)
+        return self._summary(batch_id, rows)
+
+    def _ensure_idle(self) -> None:
+        with self._lock:
+            if self._active_batch:
+                raise ValueError("当前已有语料任务运行中，请等待完成后再操作。")
+
+    def _ensure_all(self, batch_id: str, field: str, expected: str, label: str) -> tuple[Path, list[dict[str, str]]]:
+        path, rows = self._manifest(batch_id)
+        pending = [row.get("demo_id", "") for row in rows if row.get(field) != expected]
+        if pending:
+            raise ValueError(f"请先完成全部样本的{label}：{', '.join(pending)}")
+        return path, rows
+
+    def _start_job(self, batch_id: str, stage: str, steps: list[tuple[str, list[str], str | None]]) -> dict[str, Any]:
+        self._ensure_idle()
+        job_id = uuid.uuid4().hex
+        job = {
+            "job_id": job_id,
+            "batch_id": batch_id,
+            "stage": stage,
+            "status": "queued",
+            "message": "任务已排队。",
+            "step": 0,
+            "step_count": len(steps),
+            "created_at": _now(),
+            "started_at": None,
+            "finished_at": None,
+        }
+        with self._lock:
+            if self._active_batch:
+                raise ValueError("当前已有语料任务运行中，请等待完成后再操作。")
+            self._active_batch = batch_id
+            self._save_job(batch_id, job)
+            thread = threading.Thread(target=self._run_job, args=(batch_id, job, steps), daemon=True)
+            self._threads[job_id] = thread
+            thread.start()
+        return job
+
+    def _run_job(self, batch_id: str, job: dict[str, Any], steps: list[tuple[str, list[str], str | None]]) -> None:
+        job.update({"status": "running", "started_at": _now(), "message": "正在运行。"})
+        self._save_job(batch_id, job)
+        log_dir = self._root(batch_id) / "review" / "web_jobs"
+        secure_mkdir(log_dir)
+        log_path = log_dir / f"{job['job_id']}.log"
+        try:
+            with log_path.open("w", encoding="utf-8") as log:
+                os.chmod(log_path, 0o600)
+                for index, (label, args, python) in enumerate(steps, 1):
+                    job.update({"step": index - 1, "message": label})
+                    self._save_job(batch_id, job)
+                    command = [python or sys.executable, "-u", str(self.pipeline), *args]
+                    process = subprocess.Popen(
+                        command,
+                        cwd=self.project_root,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+                    )
+                    last_line = ""
+                    assert process.stdout is not None
+                    for line in process.stdout:
+                        last_line = line.strip()
+                        log.write(line)
+                        log.flush()
+                        if last_line:
+                            job.update({"message": last_line[:240], "step": index - 1})
+                            self._save_job(batch_id, job)
+                    return_code = process.wait()
+                    if return_code:
+                        raise RuntimeError(last_line[-500:] or f"{label}失败，退出码 {return_code}。")
+                    job.update({"step": index, "message": f"{label}完成。"})
+                    self._save_job(batch_id, job)
+            job.update({"status": "complete", "message": "处理完成。", "finished_at": _now()})
+        except Exception as exc:
+            job.update({"status": "failed", "message": str(exc)[:500], "finished_at": _now()})
+        finally:
+            self._save_job(batch_id, job)
+            with self._lock:
+                if self._active_batch == batch_id:
+                    self._active_batch = None
+
+    def start_transcription(self, batch_id: str, authorization_confirmed: bool) -> dict[str, Any]:
+        if not authorization_confirmed:
+            raise ValueError("请先确认这批录音已获准用于本地处理。")
+        self._ensure_idle()
+        manifest_path, rows = self._manifest(batch_id)
+        if not rows:
+            raise ValueError("批次中没有音频样本。")
+        if any(row.get("transcript_status") == "approved" for row in rows):
+            raise ValueError("该批次已有转写确认记录，不能重新转写；请检查任务状态或新建批次。")
+        if any(row.get("asr_status", "pending") not in {"pending", "complete"} for row in rows):
+            raise ValueError("批次中存在异常转写状态，请先检查清单。")
+        root = self._root(batch_id)
+        steps: list[tuple[str, list[str], str | None]] = []
+        base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
+        missing_asr = any(
+            row.get("asr_status") != "complete"
+            or not (root / "asr" / f"{row['demo_id']}.jsonl").is_file()
+            for row in rows
+        )
+        if missing_asr:
+            transcribe = [
+                "transcribe", *base,
+                "--asr-backend", self.asr_backend,
+                "--model-dir", self.asr_model_dir,
+                "--device", self.asr_device,
+                "--gpu-memory-utilization", self.asr_gpu_memory_utilization,
+            ]
+            if self.asr_backend == "qwen3-asr":
+                transcribe.extend(["--aligner-dir", self.aligner_model_dir])
+            steps.append(("批量音频转写", transcribe, self.asr_python))
+        for row in rows:
+            demo_id = row["demo_id"]
+            transcript_path = root / "transcripts" / f"{demo_id}.jsonl"
+            if not transcript_path.is_file():
+                steps.append((f"准备转写复核稿 {demo_id}", ["prepare-review", *base, "--demo-id", demo_id], self.asr_python))
+        if not steps:
+            raise ValueError("本批转写稿已生成，请在下方逐条校对并确认。")
+        changed = False
+        for row in rows:
+            if row.get("authorization_status") != "approved":
+                row["authorization_status"] = "approved"
+                row["authorization_reviewer"] = self.reviewer
+                row["authorization_reviewed_at"] = _now()
+                row["authorization_note"] = "管理员在问诊语料工作台确认该批录音可用于离线本地处理。"
+                changed = True
+        if changed:
+            save_manifest(manifest_path, rows)
+            self._audit(batch_id, "batch_authorization_confirmed", details={"file_count": len(rows)})
+        return self._start_job(batch_id, "transcription", steps)
+
+    def start_redaction(self, batch_id: str) -> dict[str, Any]:
+        _, rows = self._ensure_all(batch_id, "transcript_status", "approved", "转写复核")
+        if not rows:
+            raise ValueError("批次中没有可处理的样本。")
+        invalid = [row.get("demo_id", "") for row in rows if row.get("redaction_status", "pending") not in {"pending", "review_pending", "approved"}]
+        if invalid:
+            raise ValueError(f"批次中存在异常脱敏状态：{', '.join(invalid)}")
+        pending_rows = [row for row in rows if row.get("redaction_status", "pending") == "pending"]
+        if not pending_rows:
+            raise ValueError("全部脱敏候选已生成，请在下方逐条对照并确认。")
+        base_url = str(self.llm_config.get("base_url") or os.environ.get("WOUNDCARE_LLM_BASE_URL") or "")
+        model = str(self.llm_config.get("model_name") or os.environ.get("WOUNDCARE_LLM_MODEL") or "")
+        if not base_url or not model:
+            raise ValueError("未配置本地 LLM 地址或模型名，请检查 WOUNDCARE_LLM_BASE_URL 与 WOUNDCARE_LLM_MODEL。")
+        base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
+        steps = [
+            (
+                f"生成脱敏候选 {row['demo_id']}",
+                ["redact", *base, "--demo-id", row["demo_id"], "--llm-base-url", base_url, "--model", model],
+                self.asr_python,
+            )
+            for row in pending_rows
+        ]
+        return self._start_job(batch_id, "redaction", steps)
+
+    def start_sop_build(self, batch_id: str) -> dict[str, Any]:
+        _, rows = self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
+        root = self._root(batch_id)
+        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
+        review_path = root / "review" / "sop_review.csv"
+        if candidate_path.exists() and review_path.exists():
+            raise ValueError("该批次已有 SOP 候选，系统不会覆盖候选和评审意见。请先导出归档，或使用新批次创建新版本。")
+        if candidate_path.exists():
+            return self._start_job(batch_id, "sop", [("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python)])
+        base_url = str(self.llm_config.get("base_url") or os.environ.get("WOUNDCARE_LLM_BASE_URL") or "")
+        model = str(self.llm_config.get("model_name") or os.environ.get("WOUNDCARE_LLM_MODEL") or "")
+        if not base_url or not model:
+            raise ValueError("未配置本地 LLM 地址或模型名，请检查 WOUNDCARE_LLM_BASE_URL 与 WOUNDCARE_LLM_MODEL。")
+        base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
+        return self._start_job(batch_id, "sop", [
+            ("结构化抽取", ["extract", *base, "--llm-base-url", base_url, "--model", model], self.asr_python),
+            ("生成 SOP 候选", ["build-sop", *base, "--llm-base-url", base_url, "--model", model], self.asr_python),
+            ("生成临床评审表", ["review-pack", *base], self.asr_python),
+        ])
+
+    def get_transcript(self, batch_id: str, demo_id: str) -> dict[str, Any]:
+        if not DEMO_RE.fullmatch(demo_id):
+            raise ValueError("样本编号格式无效。")
+        _, rows = self._manifest(batch_id)
+        row = _get_row(rows, demo_id)
+        path = self._root(batch_id) / "transcripts" / f"{demo_id}.jsonl"
+        if not path.is_file():
+            raise ValueError("该样本的转写复核稿尚未准备好，请确认转写任务已完成。")
+        segments = read_jsonl(path)
+        audio_path = (self.project_root / row["audio_path"]).resolve()
+        if self.project_root not in audio_path.parents:
+            raise ValueError("音频路径无效。")
+        return {
+            "demo_id": demo_id,
+            "transcript_status": row.get("transcript_status", "pending"),
+            "transcript_reviewer": row.get("transcript_reviewer", ""),
+            "transcript_reviewed_at": row.get("transcript_reviewed_at", ""),
+            "segments": segments,
+            "audio_url": f"/api/interviews/batches/{batch_id}/audio/{demo_id}",
+        }
+
+    def audio_path(self, batch_id: str, demo_id: str) -> Path:
+        if not DEMO_RE.fullmatch(demo_id):
+            raise ValueError("样本编号格式无效。")
+        _, rows = self._manifest(batch_id)
+        row = _get_row(rows, demo_id)
+        path = (self.project_root / row["audio_path"]).resolve()
+        if self.project_root not in path.parents or not path.is_file():
+            raise ValueError("音频文件不存在。")
+        return path
+
+    def save_transcript(self, batch_id: str, demo_id: str, segments: object, approve: bool) -> dict[str, Any]:
+        self._ensure_idle()
+        if not DEMO_RE.fullmatch(demo_id) or not isinstance(segments, list):
+            raise ValueError("转写复核内容格式无效。")
+        manifest_path, rows = self._manifest(batch_id)
+        row = _get_row(rows, demo_id)
+        if row.get("transcript_status") == "approved":
+            raise ValueError("该转写已确认；如需重新修改，请先创建新的语料批次以保留审核历史。")
+        root = self._root(batch_id)
+        original = read_jsonl(root / "asr" / f"{demo_id}.jsonl")
+        if len(segments) != len(original):
+            raise ValueError("片段数量发生变化，请保留所有原始片段。")
+        expected = {item.get("segment_id"): item for item in original}
+        normalized = []
+        seen: set[str] = set()
+        for item in segments:
+            if not isinstance(item, dict):
+                raise ValueError("转写片段格式无效。")
+            segment_id = str(item.get("segment_id") or "")
+            if segment_id not in expected or segment_id in seen:
+                raise ValueError("发现未知或重复片段编号。")
+            seen.add(segment_id)
+            source = expected[segment_id]
+            raw_text = str(item.get("raw_text") or "").strip()
+            role = str(item.get("speaker_role") or "unknown")
+            if len(raw_text) > 20_000 or role not in ALLOWED_ROLES:
+                raise ValueError("转写文本过长或说话人类型无效。")
+            saved = dict(source)
+            saved["raw_text"] = raw_text
+            saved["speaker_role"] = role
+            saved["review_status"] = "reviewed" if approve else "pending"
+            saved["speaker_review_status"] = "reviewed" if approve else "pending"
+            normalized.append(saved)
+        if seen != set(expected):
+            raise ValueError("转写片段编号不完整。")
+        if approve and not any(item["raw_text"] for item in normalized):
+            raise ValueError("校对稿为空，不能确认。")
+        normalized.sort(key=lambda item: int(item["segment_id"].rsplit("s", 1)[-1]))
+        write_jsonl(root / "transcripts" / f"{demo_id}.jsonl", normalized)
+        if approve:
+            row["transcript_status"] = "approved"
+            row["transcript_reviewer"] = self.reviewer
+            row["transcript_reviewed_at"] = _now()
+        save_manifest(manifest_path, rows)
+        self._audit(batch_id, "transcript_approved" if approve else "transcript_saved", demo_id, {"segment_count": len(normalized)})
+        return {"demo_id": demo_id, "transcript_status": row.get("transcript_status"), "segment_count": len(normalized)}
+
+    def get_redaction_comparison(self, batch_id: str, demo_id: str) -> dict[str, Any]:
+        if not DEMO_RE.fullmatch(demo_id):
+            raise ValueError("样本编号格式无效。")
+        _, rows = self._manifest(batch_id)
+        row = _get_row(rows, demo_id)
+        root = self._root(batch_id)
+        redacted_path = root / "redaction" / f"{demo_id}.jsonl"
+        restricted_path = root / "redaction" / f"{demo_id}_restricted_review.jsonl"
+        if not redacted_path.is_file() or not restricted_path.is_file():
+            raise ValueError("该样本尚无脱敏候选。")
+        redacted = read_jsonl(redacted_path)
+        restricted = read_jsonl(restricted_path)
+        if [x.get("segment_id") for x in redacted] != [x.get("segment_id") for x in restricted]:
+            raise ValueError("脱敏前后片段编号不一致，已阻止复核。")
+        return {
+            "demo_id": demo_id,
+            "redaction_status": row.get("redaction_status", "pending"),
+            "redaction_reviewer": row.get("redaction_reviewer", ""),
+            "redaction_reviewed_at": row.get("redaction_reviewed_at", ""),
+            "segments": [
+                {
+                    "segment_id": public.get("segment_id"),
+                    "start_ms": public.get("start_ms"),
+                    "end_ms": public.get("end_ms"),
+                    "speaker_role": public.get("speaker_role", "unknown"),
+                    "original_text": restricted_item.get("restricted_raw_text", ""),
+                    "deidentified_text": public.get("deidentified_text", ""),
+                }
+                for public, restricted_item in zip(redacted, restricted)
+            ],
+        }
+
+    def save_redaction_review(self, batch_id: str, demo_id: str, segments: object, approve: bool) -> dict[str, Any]:
+        self._ensure_idle()
+        if not DEMO_RE.fullmatch(demo_id) or not isinstance(segments, list):
+            raise ValueError("脱敏复核内容格式无效。")
+        manifest_path, rows = self._manifest(batch_id)
+        row = _get_row(rows, demo_id)
+        if row.get("transcript_status") != "approved":
+            raise ValueError("请先完成转写复核。")
+        if row.get("redaction_status") == "approved":
+            raise ValueError("该脱敏稿已确认；如需重新处理，请创建新的批次以保留审核历史。")
+        root = self._root(batch_id)
+        redacted_path = root / "redaction" / f"{demo_id}.jsonl"
+        restricted_path = root / "redaction" / f"{demo_id}_restricted_review.jsonl"
+        redacted, restricted = read_jsonl(redacted_path), read_jsonl(restricted_path)
+        if len(segments) != len(redacted) or [x.get("segment_id") for x in redacted] != [x.get("segment_id") for x in restricted]:
+            raise ValueError("片段数量或编号不一致。")
+        for public, audit, item in zip(redacted, restricted, segments):
+            if not isinstance(item, dict) or item.get("segment_id") != public.get("segment_id"):
+                raise ValueError("脱敏片段顺序或编号发生变化。")
+            text = str(item.get("deidentified_text") or "")
+            if len(text) > 20_000:
+                raise ValueError("脱敏文本过长。")
+            public["deidentified_text"] = text
+            public["review_status"] = "reviewed" if approve else "pending"
+            audit["deidentified_text"] = text
+            audit["review_status"] = "reviewed" if approve else "pending"
+        write_jsonl(redacted_path, redacted)
+        write_jsonl(restricted_path, restricted)
+        if approve:
+            row["redaction_status"] = "approved"
+            row["redaction_reviewer"] = self.reviewer
+            row["redaction_reviewed_at"] = _now()
+        else:
+            row["redaction_status"] = "review_pending"
+        save_manifest(manifest_path, rows)
+        self._audit(batch_id, "redaction_approved" if approve else "redaction_saved", demo_id, {"segment_count": len(redacted)})
+        return {"demo_id": demo_id, "redaction_status": row.get("redaction_status"), "segment_count": len(redacted)}
+
+    def get_sop(self, batch_id: str) -> dict[str, Any]:
+        root = self._root(batch_id)
+        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
+        review_path = root / "review" / "sop_review.csv"
+        if not candidate_path.is_file():
+            raise ValueError("当前批次尚未生成 SOP 候选。")
+        candidate = read_json(candidate_path)
+        review_by_id: dict[str, dict[str, str]] = {}
+        if review_path.is_file():
+            with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                review_by_id = {row.get("question_id", ""): row for row in csv.DictReader(handle)}
+        for node in candidate.get("nodes", []):
+            review = review_by_id.get(node.get("question_id", ""), {})
+            edit_text = review.get("clinician_edit", "")
+            if review.get("decision") in {"edit", "approve"} and edit_text:
+                try:
+                    node.update(json.loads(edit_text))
+                except json.JSONDecodeError:
+                    node["clinician_edit"] = edit_text
+            node["review"] = {
+                "decision": review.get("decision", ""),
+                "reason": review.get("reason", ""),
+                "reviewer": review.get("reviewer", ""),
+                "reviewed_at": review.get("reviewed_at", ""),
+            }
+        return {
+            "candidate": candidate,
+            "reviewed_count": sum(bool(v.get("decision")) for v in review_by_id.values()),
+            "review_pack_ready": review_path.is_file(),
+        }
+
+    def save_sop_reviews(self, batch_id: str, nodes: object) -> dict[str, Any]:
+        self._ensure_idle()
+        if not isinstance(nodes, list):
+            raise ValueError("SOP 评审内容格式无效。")
+        root = self._root(batch_id)
+        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
+        review_path = root / "review" / "sop_review.csv"
+        if not candidate_path.is_file() or not review_path.is_file():
+            raise ValueError("SOP 候选或评审表不存在。")
+        candidate = read_json(candidate_path)
+        candidate_by_id = {node.get("question_id"): node for node in candidate.get("nodes", [])}
+        with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        payload_by_id = {str(item.get("question_id") or ""): item for item in nodes if isinstance(item, dict)}
+        if set(payload_by_id) != set(candidate_by_id):
+            raise ValueError("评审节点与 SOP 候选不一致。")
+        valid_decisions = {"", "approve", "edit", "reject"}
+        fields = ("question_intent", "candidate_question", "concept_ids", "trigger_hypothesis", "next_step_hypothesis")
+        for row in rows:
+            question_id = row.get("question_id", "")
+            item = payload_by_id[question_id]
+            decision = str(item.get("decision") or "").strip().lower()
+            reason = str(item.get("reason") or "").strip()
+            if decision not in valid_decisions:
+                raise ValueError(f"{question_id} 的评审决策无效。")
+            if decision in {"edit", "reject"} and not reason:
+                raise ValueError(f"{question_id} 选择修改或驳回时需要填写依据。")
+            edited = {
+                key: item.get(key, candidate_by_id[question_id].get(key))
+                for key in fields
+            }
+            if not isinstance(edited["concept_ids"], list):
+                edited["concept_ids"] = [part.strip() for part in str(edited["concept_ids"] or "").split(",") if part.strip()]
+            current_values = dict(candidate_by_id[question_id])
+            try:
+                previous_edit = json.loads(row.get("clinician_edit") or "{}")
+                if isinstance(previous_edit, dict):
+                    current_values.update(previous_edit)
+            except json.JSONDecodeError:
+                pass
+            changed = any(edited[key] != current_values.get(key) for key in fields)
+            if changed and decision != "edit":
+                raise ValueError(f"{question_id} 修改了候选内容，请将决策设为“修改”并填写依据。")
+            row["decision"] = decision
+            if decision == "edit":
+                row["clinician_edit"] = json.dumps(edited, ensure_ascii=False)
+            elif not row.get("clinician_edit"):
+                row["clinician_edit"] = ""
+            row["reason"] = reason
+            row["reviewer"] = self.reviewer if decision else ""
+            row["reviewed_at"] = _now() if decision else ""
+        fd, temporary = tempfile.mkstemp(prefix=f".{review_path.name}.", dir=review_path.parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+                handle.flush()
+                os.fsync(handle.fileno())
+            Path(temporary).replace(review_path)
+        except Exception:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        reviewed_count = sum(bool(row.get("decision")) for row in rows)
+        self._audit(batch_id, "sop_reviews_saved", details={"reviewed_count": reviewed_count, "node_count": len(rows)})
+        return {"reviewed_count": reviewed_count, "node_count": len(rows)}

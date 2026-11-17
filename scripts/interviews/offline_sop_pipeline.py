@@ -34,10 +34,10 @@ SUPPORTED_AUDIO = {".wav", ".mp3", ".m4a", ".flac", ".aac", ".ogg", ".opus"}
 MANIFEST_FIELDS = [
     "demo_id", "audio_path", "sha256", "format", "duration_seconds",
     "encounter_stage", "wound_type_hint", "speaker_roles",
-    "authorization_status", "authorization_reviewer", "authorization_note",
+    "authorization_status", "authorization_reviewer", "authorization_reviewed_at", "authorization_note",
     "asr_status", "asr_backend", "asr_model", "aligner_model", "language",
-    "transcript_status", "transcript_reviewer",
-    "redaction_status", "redaction_reviewer", "annotation_status",
+    "transcript_status", "transcript_reviewer", "transcript_reviewed_at",
+    "redaction_status", "redaction_reviewer", "redaction_reviewed_at", "annotation_status",
 ]
 DIRECT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("CHINA_ID", re.compile(r"(?<![0-9Xx])[1-9][0-9]{5}(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9Xx])")),
@@ -334,13 +334,16 @@ def cmd_init(args: argparse.Namespace) -> None:
                 "speaker_roles": "unknown",
                 "authorization_status": "pending",
                 "authorization_reviewer": "",
+                "authorization_reviewed_at": "",
                 "authorization_note": "",
                 "asr_status": "pending",
                 "language": "",
                 "transcript_status": "pending",
                 "transcript_reviewer": "",
+                "transcript_reviewed_at": "",
                 "redaction_status": "pending",
                 "redaction_reviewer": "",
+                "redaction_reviewed_at": "",
                 "annotation_status": "pending",
             })
         secure_mkdir(root)
@@ -364,6 +367,7 @@ def cmd_authorize(args: argparse.Namespace) -> None:
     row = row_for(rows, args.demo_id)
     row["authorization_status"] = args.status
     row["authorization_reviewer"] = args.reviewer
+    row["authorization_reviewed_at"] = now_iso()
     row["authorization_note"] = args.note
     save_manifest(path, rows)
     print(f"{args.demo_id} 授权状态已登记为 {args.status}")
@@ -478,7 +482,7 @@ def cmd_approve_transcript(args: argparse.Namespace) -> None:
         segment["review_status"] = "reviewed"
         segment["speaker_review_status"] = "reviewed"
     write_jsonl(path, segments)
-    mark_stage(rows, args.demo_id, "transcript_status", "approved", transcript_reviewer=args.reviewer)
+    mark_stage(rows, args.demo_id, "transcript_status", "approved", transcript_reviewer=args.reviewer, transcript_reviewed_at=now_iso())
     save_manifest(manifest_path, rows)
     print(f"{args.demo_id} 转写校对已确认，审核人={args.reviewer}")
 
@@ -692,7 +696,7 @@ def cmd_approve_redaction(args: argparse.Namespace) -> None:
         item["review_status"] = "reviewed"
     write_jsonl(redacted_path, sanitized)
     write_jsonl(audit_path, audit)
-    mark_stage(rows, args.demo_id, "redaction_status", "approved", redaction_reviewer=args.reviewer)
+    mark_stage(rows, args.demo_id, "redaction_status", "approved", redaction_reviewer=args.reviewer, redaction_reviewed_at=now_iso())
     save_manifest(manifest_path, rows)
     print(f"{args.demo_id} 脱敏复核已确认，审核人={args.reviewer}")
 

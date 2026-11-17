@@ -1,0 +1,95 @@
+# 问诊语料与 SOP Web 工作台
+
+本文说明如何在现有 WoundCareAI Web 页面中处理医患问诊音频，并完成脱敏与 SOP 草案审核。入口为 `/interviews`，使用现有 Web 登录，不新增账号体系。
+
+## 工作流
+
+1. **上传音频**：支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。文件名会改成 `demo_001` 等内部编号，原始文件名不进入批次清单。
+2. **本地转写**：管理员明确确认录音授权后，调用服务器上的 Qwen3-ASR 与 ForcedAligner。每段转写可编辑，并可标注患者、医护、照护者等说话人。
+3. **脱敏复核**：规则和本地 LLM 生成候选。管理员在同一页面并排查看受控原文和脱敏结果，可修订后确认。全部样本确认后才能继续。
+4. **SOP 归纳与审核**：对确认后的脱敏语料做结构化抽取，生成带原文证据引用的 SOP 草案。管理员可修改节点、批准、驳回，并填写依据。
+
+候选版本仍为 `draft`，本工作台不会发布或启用患者自动问诊，也不会产出诊断或治疗指令。被确认的转写、脱敏内容会锁定；如需重做已确认内容，请创建新批次以保留旧审核记录。未完成的转写/脱敏任务可以续跑缺失样本，不会覆盖已经保存的审核稿。
+
+## 审核与留痕
+
+- 所有页面和 API 复用当前单管理员登录；审核人记录为当前配置的 Web 用户名。
+- 转写按钮要求管理员逐批勾选授权确认；系统记录授权状态、审核人和时间。该勾选是工作流记录，不替代机构伦理、患者知情同意或数据使用授权文件。
+- 转写和脱敏按样本逐一确认；SOP 按节点登记 `approve`、`edit` 或 `reject`。修改或驳回必须填写理由。
+- 批次清单记录阶段状态、审核人和时间；额外的操作事件写入 `review/web_workflow_audit.jsonl`。
+- 服务端拒绝已确认的转写或脱敏结果被修改；已经生成的 SOP 候选不会被同一批次的再次构建覆盖。
+
+## 服务器配置
+
+服务器需要已有以下本地资源：
+
+- ASR Python：`/data/conda_envs/envs/wound-asr/bin/python`
+- Qwen3-ASR：`/data/models_home/asr/Qwen3-ASR-1.7B`
+- ForcedAligner：`/data/models_home/asr/Qwen3-ForcedAligner-0.6B`
+- 用于脱敏和 SOP 归纳的本地 OpenAI-compatible LLM API，默认 `http://127.0.0.1:8001/v1`，模型名 `qwen-vl-wound`
+
+更新代码后，安装/刷新 systemd 环境配置：
+
+```bash
+cd /data/code/WoundCareAI
+sudo scripts/manage_woundcare_services.sh install
+```
+
+该脚本会把问诊工作台配置加入 `/etc/woundcareai/woundcareai.env`。默认值与当前服务器目录匹配；若模型或 Conda 环境路径不同，应在安装前用环境变量覆盖对应的 `WOUNDCARE_ASR_*` 配置。然后重启 Web 服务加载配置：
+
+```bash
+sudo systemctl restart woundcare-web.service
+sudo systemctl status woundcare-web.service --no-pager
+```
+
+默认配置包括：
+
+```text
+WOUNDCARE_INTERVIEW_PROJECT_ROOT=/data/code/WoundCareAI
+WOUNDCARE_INTERVIEW_UPLOAD_TMP=/data/tmp/woundcare-interviews
+WOUNDCARE_ASR_PYTHON=/data/conda_envs/envs/wound-asr/bin/python
+WOUNDCARE_ASR_BACKEND=qwen3-asr
+WOUNDCARE_ASR_MODEL_DIR=/data/models_home/asr/Qwen3-ASR-1.7B
+WOUNDCARE_ASR_ALIGNER_DIR=/data/models_home/asr/Qwen3-ForcedAligner-0.6B
+WOUNDCARE_ASR_DEVICE=cuda
+WOUNDCARE_ASR_GPU_MEMORY_UTILIZATION=0.7
+WOUNDCARE_LLM_BASE_URL=http://127.0.0.1:8001/v1
+WOUNDCARE_LLM_MODEL=qwen-vl-wound
+```
+
+本地浏览器通过 SSH 隧道访问既有 Web 端口时，使用当前项目的登录流程，然后打开 `http://127.0.0.1:7861/interviews`。
+
+## 单张 A100 的模型切换
+
+当前 A100 还可能运行占用约 72 GiB 显存的 Qwen3.6-35B vLLM。转写前先释放这部分显存：
+
+```bash
+sudo systemctl stop woundcare-qwen.service
+nvidia-smi
+```
+
+确认显存已释放后，在页面启动转写。转写任务完成后，再启动 LLM 服务用于脱敏和 SOP 归纳：
+
+```bash
+sudo systemctl start woundcare-qwen.service
+curl -fsS http://127.0.0.1:8001/v1/models
+```
+
+如果 Qwen 服务不由 systemd 管理，请用现有的 vLLM 启停方式操作；不要在显存不足时并行启动两个模型。
+
+## 数据和日志位置
+
+相对 `/data/code/WoundCareAI`：
+
+- 原始音频：`data/raw/interview_audio/<batch_id>/`
+- ASR 原始结果：`data/processed/interviews/<batch_id>/asr/`
+- 可校对转写：`data/processed/interviews/<batch_id>/transcripts/`
+- 脱敏候选和受控对照：`data/processed/interviews/<batch_id>/redaction/`
+- SOP 候选：`data/processed/interviews/<batch_id>/sop_candidates/`
+- 医护评审表：`data/processed/interviews/<batch_id>/review/sop_review.csv`
+- Web 审核事件：`data/processed/interviews/<batch_id>/review/web_workflow_audit.jsonl`
+- Web 后台任务状态与日志：`data/processed/interviews/<batch_id>/review/web_workflow_state.json`、`review/web_jobs/`
+
+上传暂存目录默认是 `/data/tmp/woundcare-interviews`。应用会将目录权限设为仅服务用户可访问，并以仅所有者可读写的权限保存音频、文本和日志。`data/` 下的数据已由 Git 忽略，不会随代码提交。
+
+发生任务失败时，页面显示最近错误信息。管理员可在服务器检查相应批次的 `review/web_jobs/` 日志；对未完成的转写或脱敏阶段，返回页面再次启动即可补做缺失部分。如果 SOP 候选已生成但评审表生成中断，页面会提供“补齐 SOP 评审表”操作。已确认内容和现有 SOP 评审表不会被覆盖。

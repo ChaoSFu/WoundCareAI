@@ -24,6 +24,7 @@ This document provides a high-level overview of the AI-enabled wound assessment 
 - Evidence-guided adaptive interview design: `/Users/chao/code/codex/WoundCareAI/docs/evidence_guided_adaptive_interview.md`
 - A phase product spec (offline corpus governance and SOP construction): `/Users/chao/code/codex/WoundCareAI/docs/product/offline_corpus_sop_product_spec.md`
 - Interview corpus and SOP bootstrap: `/Users/chao/code/codex/WoundCareAI/docs/interview_corpus_sop_bootstrap.md`
+- Interview Web workflow and server setup: `/Users/chao/code/codex/WoundCareAI/docs/interview_web_workflow.md`
 
 ## Evidence-Guided Adaptive Interview
 

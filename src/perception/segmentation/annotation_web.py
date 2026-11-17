@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -21,7 +22,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
@@ -31,6 +32,12 @@ from .polygons import save_polygon_json
 from .prompts import PromptBundle
 from src.llm.report_generator import build_wound_analysis_request_preview, generate_wound_analysis
 from src.storage.clinical_db import ClinicalDatabase
+from .interview_workflow import (
+    MAX_AUDIO_BYTES,
+    MAX_AUDIO_FILES,
+    MAX_SINGLE_AUDIO_BYTES,
+    InterviewWorkflowService,
+)
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
@@ -1343,6 +1350,14 @@ def _raise_bad_request(exc: Exception) -> None:
 def create_app(state: AnnotationServerState) -> FastAPI:
     app = FastAPI(title="Wound Prompt Annotator", version="2.0.0")
     app.state.annotation_state = state
+    interview_project_root = Path(
+        os.environ.get("WOUNDCARE_INTERVIEW_PROJECT_ROOT") or Path(__file__).resolve().parents[3]
+    ).expanduser().resolve()
+    app.state.interview_workflow = InterviewWorkflowService(
+        project_root=interview_project_root,
+        llm_config=state.llm_config,
+        reviewer=AUTH_USERNAME,
+    )
     app.mount("/static", StaticFiles(directory=WEBAPP_DIR), name="static")
 
     @app.middleware("http")
@@ -1351,6 +1366,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         if _is_public_path(path) or _is_authenticated(request):
             response = await call_next(request)
             response.headers.setdefault("Content-Security-Policy", OFFLINE_CONTENT_SECURITY_POLICY)
+            if path.startswith("/api/interviews/"):
+                response.headers.setdefault("Cache-Control", "no-store, max-age=0")
+                response.headers.setdefault("Pragma", "no-cache")
+                response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
             return response
         if _wants_json(request):
             response = JSONResponse({"detail": "Authentication required."}, status_code=401)
@@ -1415,6 +1434,165 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     @app.get("/analysis")
     def analysis_page() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "analysis.html")
+
+    @app.get("/interviews")
+    def interviews_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "interviews.html")
+
+    @app.get("/api/interviews/batches")
+    def list_interview_batches() -> JSONResponse:
+        return JSONResponse({"batches": app.state.interview_workflow.list_batches()})
+
+    @app.post("/api/interviews/upload")
+    async def upload_interview_audio(
+        files: list[UploadFile] = File(...),
+        batch_id: str = Form(""),
+    ) -> JSONResponse:
+        service: InterviewWorkflowService = app.state.interview_workflow
+        if not files or len(files) > MAX_AUDIO_FILES:
+            raise HTTPException(status_code=400, detail=f"每批需上传 1 至 {MAX_AUDIO_FILES} 个音频文件。")
+        selected_batch = batch_id.strip() or service.generate_batch_id()
+        configured_temp_root = os.environ.get("WOUNDCARE_INTERVIEW_UPLOAD_TMP")
+        temp_root = Path(configured_temp_root or tempfile.gettempdir())
+        try:
+            temp_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if configured_temp_root:
+                os.chmod(temp_root, 0o700)
+            staging = Path(tempfile.mkdtemp(prefix="woundcare-interview-upload-", dir=temp_root))
+            os.chmod(staging, 0o700)
+            total = 0
+            try:
+                for index, upload in enumerate(files, 1):
+                    suffix = Path(upload.filename or "").suffix.lower()
+                    if suffix not in {f".{value}" for value in ("wav", "mp3", "m4a", "flac", "aac", "ogg", "opus")}:
+                        raise HTTPException(status_code=400, detail="音频格式仅支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。")
+                    destination = staging / f"upload_{index:03d}{suffix}"
+                    size = 0
+                    with destination.open("wb") as handle:
+                        os.chmod(destination, 0o600)
+                        while True:
+                            chunk = await upload.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            total += len(chunk)
+                            if size > MAX_SINGLE_AUDIO_BYTES or total > MAX_AUDIO_BYTES:
+                                raise HTTPException(status_code=413, detail="音频文件超过当前上传容量限制。")
+                            handle.write(chunk)
+                    if size == 0:
+                        raise HTTPException(status_code=400, detail="不能上传空音频文件。")
+                result = service.create_batch(selected_batch, staging, len(files))
+                return JSONResponse(result, status_code=201)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_bad_request(exc)
+        finally:
+            for upload in files:
+                await upload.close()
+
+    @app.get("/api/interviews/batches/{batch_id}")
+    def get_interview_batch(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_batch(batch_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/transcribe")
+    async def transcribe_interview_batch(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            job = app.state.interview_workflow.start_transcription(
+                batch_id, bool(payload.get("authorization_confirmed"))
+            )
+            return JSONResponse({"job": job}, status_code=202)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.get("/api/interviews/jobs/{job_id}")
+    def get_interview_job(job_id: str) -> JSONResponse:
+        if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+            raise HTTPException(status_code=404, detail="任务不存在。")
+        for batch in app.state.interview_workflow.list_batches():
+            job = batch.get("job")
+            if job and job.get("job_id") == job_id:
+                return JSONResponse({"job": job})
+        raise HTTPException(status_code=404, detail="任务不存在。")
+
+    @app.get("/api/interviews/batches/{batch_id}/transcripts/{demo_id}")
+    def get_interview_transcript(batch_id: str, demo_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_transcript(batch_id, demo_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.get("/api/interviews/batches/{batch_id}/audio/{demo_id}")
+    def get_interview_audio(batch_id: str, demo_id: str) -> FileResponse:
+        try:
+            path = app.state.interview_workflow.audio_path(batch_id, demo_id)
+            return FileResponse(path, headers={"Cache-Control": "no-store, max-age=0", "X-Robots-Tag": "noindex, nofollow"})
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/transcripts/{demo_id}")
+    async def save_interview_transcript(batch_id: str, demo_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = app.state.interview_workflow.save_transcript(
+                batch_id, demo_id, payload.get("segments"), bool(payload.get("approve"))
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/redact")
+    def redact_interview_batch(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse({"job": app.state.interview_workflow.start_redaction(batch_id)}, status_code=202)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.get("/api/interviews/batches/{batch_id}/redaction/{demo_id}")
+    def get_interview_redaction(batch_id: str, demo_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_redaction_comparison(batch_id, demo_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/redaction/{demo_id}")
+    async def save_interview_redaction(batch_id: str, demo_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = app.state.interview_workflow.save_redaction_review(
+                batch_id, demo_id, payload.get("segments"), bool(payload.get("approve"))
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/build-sop")
+    def build_interview_sop(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse({"job": app.state.interview_workflow.start_sop_build(batch_id)}, status_code=202)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.get("/api/interviews/batches/{batch_id}/sop")
+    def get_interview_sop(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_sop(batch_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/sop/reviews")
+    async def save_interview_sop_reviews(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            return JSONResponse(app.state.interview_workflow.save_sop_reviews(batch_id, payload.get("nodes")))
+        except Exception as exc:
+            _raise_bad_request(exc)
 
     @app.get("/refine")
     def refine_redirect() -> RedirectResponse:
