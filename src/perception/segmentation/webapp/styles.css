@@ -3314,8 +3314,8 @@ code {
 .interview-step.active { border-color: rgba(44,109,242,.24); color: #225dbb; background: rgba(44,109,242,.06); }
 .interview-step.active b { color: white; background: var(--blue); }
 
-.interview-upload-card .section-head,
-.interview-batch-card > .section-head { align-items: start; }
+.interview-upload-card .section-head { align-items: start; }
+.interview-batch-card > .section-head { align-items: center; }
 .interview-limit-chip { flex: 0 0 auto; padding: 8px 11px; border-radius: 999px; color: var(--muted); background: #f2f5f7; font-size: 12px; }
 .interview-upload-grid { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(280px, 1fr) auto; gap: 14px; align-items: end; }
 .interview-field, .interview-file-picker { display: grid; gap: 8px; color: var(--ink-soft); font-weight: 700; }
@@ -3327,8 +3327,9 @@ code {
 .interview-upload-grid > button { min-height: 42px; white-space: nowrap; }
 .interview-privacy-note, .interview-inline-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 
-.interview-batch-controls { display: flex; gap: 8px; min-width: min(480px, 55vw); }
-.interview-batch-controls select { min-width: 0; }
+.interview-batch-controls { display: flex; align-items: center; gap: 8px; flex: 0 1 480px; min-width: min(360px, 42vw); }
+.interview-batch-controls select { flex: 1 1 0; min-width: 0; width: auto; }
+.interview-batch-controls button { flex: 0 0 68px; min-width: 68px; min-height: 42px; padding-inline: 12px; white-space: nowrap; }
 .interview-empty { padding: 18px; border: 1px dashed var(--line-strong); border-radius: 12px; color: var(--muted); background: rgba(247,249,250,.7); line-height: 1.6; }
 .interview-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin: 4px 0 14px; }
 .interview-summary-item { display: grid; gap: 5px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 13px; background: rgba(248,250,251,.9); }
@@ -3427,14 +3428,14 @@ code {
   .interview-summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .interview-stepper { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .interview-simulation-layout { grid-template-columns: 1fr; }
+  .interview-batch-card > .section-head { flex-direction: column; align-items: stretch; }
+  .interview-batch-controls { flex: 0 1 auto; min-width: 0; width: 100%; }
 }
 
 @media (max-width: 560px) {
   .interview-main .card { padding: 15px; }
   .interview-stage-panel { padding: 13px; }
   .interview-stage-title { flex-direction: column; }
-  .interview-batch-controls { min-width: 0; width: 100%; }
-  .interview-batch-card > .section-head { flex-direction: column; }
   .interview-comparison-columns { grid-template-columns: 1fr; }
   .interview-compare-pane + .interview-compare-pane { border-left: 0; border-top: 1px solid var(--line); }
   .interview-sop-fields { grid-template-columns: 1fr; }
