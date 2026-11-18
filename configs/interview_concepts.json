@@ -1,0 +1,24 @@
+{
+  "catalog_id": "woundcare.interview_concepts",
+  "version": "0.1.0",
+  "status": "development",
+  "note": "用于语料归一的初始概念目录。概念定义与适用范围仍需医护评审；不包含诊断、风险阈值或处置规则。",
+  "concepts": [
+    {"concept_id":"visit.purpose","label":"本次就诊目的","definition":"患者报告本次希望解决的事情。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.location","label":"伤口部位","definition":"本次讨论伤口的身体部位及侧别；不自动推定其他伤口。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.onset","label":"伤口出现时间","definition":"伤口首次出现或发现的时间，可保留近似时间原话。","value_type":"string","units":[],"allowed_states":["present","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.cause","label":"患者报告的伤口成因","definition":"患者或照护者报告的可能成因，不作为临床病因诊断。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.change","label":"伤口近期变化","definition":"患者或医护明确描述的变化，保留观察时间及来源。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.pain","label":"疼痛或不适","definition":"本次伤口相关疼痛或不适的自述；未知程度不转为无痛。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.exudate","label":"渗液描述","definition":"原话中报告或观察到的伤口渗液情况，保留信息来源。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"wound.odor","label":"气味描述","definition":"患者报告或医护观察到的伤口相关气味。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"history.diabetes","label":"糖尿病史自述","definition":"受访者明确报告有无糖尿病史；不据此推断伤口诊断。","value_type":"boolean","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"history.hypertension","label":"高血压史自述","definition":"受访者明确报告有无高血压史。","value_type":"boolean","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"history.allergies","label":"过敏史自述","definition":"明确报告的过敏经历及对象；不清楚保留为未知。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"medication.current","label":"目前用药","definition":"当前使用药物的原话描述及其信息来源。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"care.current_treatment","label":"目前伤口处理","definition":"明确描述已经进行或正在进行的伤口处理；不将其自动解释为推荐方案。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"care.dressing_change","label":"换药经历与安排","definition":"原话中已发生或明确安排的换药频率、时间及执行情况。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"care.support","label":"居家照护支持","definition":"受访者报告可获得的照护人员、资源和执行困难。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]},
+    {"concept_id":"patient.goal","label":"患者期望","definition":"患者希望改善的情况或本次最关心的问题。","value_type":"string","units":[],"allowed_states":["present","absent","uncertain","unknown","declined","not_applicable"]}
+  ]
+}

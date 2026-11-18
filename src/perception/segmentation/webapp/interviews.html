@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-redaction-diff-2" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-simulation-review-3" />
 </head>
 <body class="interview-body">
   <header>
@@ -146,21 +146,42 @@
             <div><span class="interview-stage-number">04</span><div><h3>SOP 归纳与医护优化</h3><p>从审核通过的脱敏语料抽取问题与证据，生成待审核 SOP 草案。</p></div></div>
             <span id="sopStageBadge" class="status-chip">等待脱敏复核</span>
           </div>
-          <div class="interview-stage-toolbar">
-            <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
-            <span id="sopDraftNotice" class="interview-inline-note">生成结果始终为 draft，不会启用自动问诊。</span>
+          <div class="interview-sop-substeps" role="group" aria-label="SOP 处理子步骤">
+            <button id="sopObservationsTab" type="button" class="active" aria-pressed="true">1 · 抽取观察复核</button>
+            <button id="sopNodesTab" type="button" aria-pressed="false">2 · SOP 节点评审</button>
           </div>
-          <div id="sopEditorEmpty" class="interview-empty">全部样本脱敏复核完成后，可以生成候选 SOP。</div>
-          <div id="sopCandidateList" class="interview-sop-list"></div>
-          <div id="sopReviewActions" class="interview-review-actions" hidden>
-            <button id="saveSopReviewsBtn" class="primary" type="button">保存 SOP 修改与审核意见</button>
-            <span id="sopReviewProgress" class="interview-inline-note"></span>
+          <div id="sopObservationsWorkspace">
+            <div class="interview-stage-toolbar">
+              <button id="extractObservationsBtn" class="primary" type="button" disabled>抽取结构化观察</button>
+              <span id="observationSummary" class="interview-inline-note">先抽取观察并复核，再生成 SOP。</span>
+            </div>
+            <div id="observationsEmpty" class="interview-empty">全部样本脱敏确认后，可抽取带原句证据的观察。</div>
+            <div id="observationReviewLayout" class="interview-observation-layout" hidden>
+              <aside class="interview-observation-list">
+                <label for="observationFilter">观察筛选</label>
+                <select id="observationFilter"><option value="pending">待复核</option><option value="all">全部观察</option><option value="accepted">已接受 / 修订</option><option value="reject">已排除</option></select>
+                <div id="observationList"></div>
+              </aside>
+              <div id="observationDetail" class="interview-observation-detail"></div>
+            </div>
+          </div>
+          <div id="sopNodesWorkspace" hidden>
+            <div class="interview-stage-toolbar">
+              <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
+              <span id="sopDraftNotice" class="interview-inline-note">生成结果始终为 draft，不会启用自动问诊。</span>
+            </div>
+            <div id="sopEditorEmpty" class="interview-empty">先完成观察复核，再生成候选 SOP。</div>
+            <div id="sopCandidateList" class="interview-sop-list"></div>
+            <div id="sopReviewActions" class="interview-review-actions" hidden>
+              <button id="saveSopReviewsBtn" class="primary" type="button">保存 SOP 修改与审核意见</button>
+              <span id="sopReviewProgress" class="interview-inline-note"></span>
+            </div>
           </div>
         </section>
 
         <section class="interview-stage-panel interview-stage-view" id="simulationStage" role="tabpanel" aria-labelledby="stageTabSimulation" hidden>
           <div class="interview-stage-title">
-            <div><span class="interview-stage-number">05</span><div><h3>SOP 问诊流程模拟</h3><p>按当前 SOP 快照逐题模拟患者对话；模型只解析当前回答并协助澄清，不执行草案中的分支假设，也不决定临床处置。</p></div></div>
+            <div><span class="interview-stage-number">05</span><div><h3>SOP 问诊流程模拟</h3><p>按当前 SOP 快照逐题采集信息，结合此前回答追问未补齐的字段。</p></div></div>
             <span id="simulationStageBadge" class="status-chip">等待 SOP 候选</span>
           </div>
           <div class="interview-simulation-warning">
@@ -173,23 +194,45 @@
           </div>
           <div id="simulationEmpty" class="interview-empty">生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。</div>
           <div id="simulationWorkspace" class="interview-simulation-workspace" hidden>
-            <div class="interview-simulation-meta" id="simulationMeta"></div>
+            <div class="interview-simulation-progress" id="simulationProgress" aria-live="polite"></div>
+            <details class="interview-simulation-details">
+              <summary>查看协议与处理版本</summary>
+              <div class="interview-simulation-meta" id="simulationMeta"></div>
+            </details>
             <div class="interview-simulation-layout">
               <section class="interview-simulation-chat" aria-label="模拟问诊对话">
-                <div id="simulationProgress" class="interview-inline-note"></div>
                 <div id="simulationTranscript" class="interview-simulation-transcript" aria-live="polite"></div>
                 <div id="simulationComposer" class="interview-simulation-composer">
+                  <div id="simulationPendingNotice" class="interview-simulation-pending" role="status" hidden></div>
                   <label class="interview-field" for="simulationAnswer">模拟患者回答
                     <textarea id="simulationAnswer" rows="3" maxlength="4000" placeholder="输入虚构测试回答，例如：大概两周前发现的。"></textarea>
                   </label>
                   <p class="interview-inline-note">回答类别由本地大模型自动识别，并显示在对话记录中；无需手动选择。</p>
-                  <div class="interview-review-actions"><button id="submitSimulationTurnBtn" class="primary" type="button">提交回答</button></div>
+                  <div class="interview-review-actions">
+                    <button id="retrySimulationTurnBtn" type="button" hidden>重试原回答</button>
+                    <button id="submitSimulationTurnBtn" class="primary" type="button">提交回答</button>
+                  </div>
                 </div>
               </section>
               <aside class="interview-simulation-facts">
-                <h4>结构化事实候选</h4>
-                <p class="interview-inline-note">事实结构版本固定在会话中；新会话使用 v1.1.0。每条保留概念、原话证据和来源轮次。</p>
+                <h4>采集信息与事实复核</h4>
+                <p class="interview-inline-note">分别查看每个字段的采集状态。复核仅确认模拟记录，原始回答与修订历史都会保留。</p>
+                <div id="simulationConceptStates" class="interview-concept-states"></div>
+                <div class="interview-fact-toolbar">
+                  <label for="simulationFactFilter">事实筛选</label>
+                  <select id="simulationFactFilter">
+                    <option value="active">当前事实</option>
+                    <option value="pending_clinician_review">待复核</option>
+                    <option value="approved">已接受</option>
+                    <option value="history">已驳回 / 已替代</option>
+                    <option value="all">全部事实</option>
+                  </select>
+                </div>
                 <div id="simulationFactList" class="interview-fact-list"></div>
+                <details class="interview-simulation-details">
+                  <summary id="simulationReviewHistoryTitle">事实复核历史</summary>
+                  <div id="simulationReviewHistory" class="interview-review-history"></div>
+                </details>
               </aside>
             </div>
           </div>
@@ -200,6 +243,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-redaction-diff-2"></script>
+  <script type="module" src="/static/interviews.js?v=interview-simulation-review-3"></script>
 </body>
 </html>

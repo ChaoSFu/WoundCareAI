@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 import uvicorn
 
 from .manifest import IMAGE_SUFFIXES, SegmentationManifestRecord, load_manifest, save_manifest
@@ -38,6 +39,7 @@ from .interview_workflow import (
     MAX_SINGLE_AUDIO_BYTES,
     InterviewWorkflowService,
 )
+from .interview_simulation_state import SimulationConflict
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
@@ -1340,6 +1342,8 @@ class AnnotationServerState:
 
 
 def _raise_bad_request(exc: Exception) -> None:
+    if isinstance(exc, SimulationConflict):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, ValueError):
         LOGGER.warning("Annotation web request rejected: %s", exc)
     else:
@@ -1579,6 +1583,33 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
 
+    @app.get("/api/interviews/batches/{batch_id}/observations")
+    def get_interview_observations(batch_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(app.state.interview_workflow.get_observations(batch_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/observations")
+    async def save_interview_observations(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = await run_in_threadpool(
+                app.state.interview_workflow.save_observation_reviews,
+                batch_id, payload.get("items"), payload.get("expected_revision"), payload.get("source_revision"),
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/extract-observations")
+    def extract_interview_observations(batch_id: str) -> JSONResponse:
+        try:
+            job = app.state.interview_workflow.start_observation_extract(batch_id)
+            return JSONResponse({"job": job}, status_code=202)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
     @app.get("/api/interviews/batches/{batch_id}/sop")
     def get_interview_sop(batch_id: str) -> JSONResponse:
         try:
@@ -1619,12 +1650,29 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def submit_interview_simulation_turn(batch_id: str, session_id: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            return JSONResponse(app.state.interview_workflow.submit_simulation_turn(
+            result = await run_in_threadpool(app.state.interview_workflow.submit_simulation_turn,
                 batch_id,
                 session_id,
                 payload.get("message", ""),
                 payload.get("response_mode", "answer"),
-            ))
+                payload.get("request_id"),
+                payload.get("expected_revision"),
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/simulations/{session_id}/facts/{fact_id}/review")
+    async def review_interview_simulation_fact(batch_id: str, session_id: str, fact_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = await run_in_threadpool(
+                app.state.interview_workflow.review_simulation_fact,
+                batch_id, session_id, fact_id, payload.get("decision"), payload.get("value"),
+                payload.get("assertion_status"), payload.get("reason", ""),
+                payload.get("expected_revision"), payload.get("request_id"),
+            )
+            return JSONResponse(result)
         except Exception as exc:
             _raise_bad_request(exc)
 

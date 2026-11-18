@@ -99,6 +99,25 @@ def write_json(path: Path, value: Any) -> None:
     secure_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def write_json_once(path: Path, value: Any) -> None:
+    """Publish an immutable artifact without replacing a concurrent writer."""
+    secure_mkdir(path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.publish.", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError as exc:
+            raise PipelineError(f"文件已存在，不覆盖：{path}") from exc
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def write_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
     secure_write(path, "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in values))
 
@@ -730,13 +749,27 @@ def deidentified_transcript_index(root: Path, rows: list[dict[str, str]]) -> tup
 
 
 def cmd_extract(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_observations import load_concept_catalog, stable_observation_id
+
     root = batch_root(args.batch_id, args.project_root)
     manifest_path, rows = manifest_for(root)
     selected = [row_for(rows, args.demo_id)] if args.demo_id else rows
+    catalog = load_concept_catalog(args.project_root)
     for row in selected:
         require_status(row, "authorization_status", "approved", "授权登记")
         require_status(row, "transcript_status", "approved", "人工转写校对")
         require_status(row, "redaction_status", "approved", "人工脱敏复核")
+        annotation_path = root / "annotations" / f"{row['demo_id']}.json"
+        if annotation_path.is_file():
+            existing = read_json(annotation_path)
+            if not isinstance(existing, dict) or not isinstance(existing.get("items"), list):
+                raise PipelineError(f"{row['demo_id']} 已有抽取文件格式异常，请检查，不会覆盖。")
+            row["annotation_status"] = "complete"
+            save_manifest(manifest_path, rows)
+            print(f"{row['demo_id']} 已有结构化观察，保留原结果与审核记录；如需重新抽取请建立新批次。")
+            continue
         segments = read_jsonl(root / "redaction" / f"{row['demo_id']}.jsonl")
         useful = [{"segment_id": s["segment_id"], "speaker_role": s.get("speaker_role", "unknown"), "text": s["deidentified_text"]} for s in segments if s.get("deidentified_text", "").strip()]
         chunks = [useful[i:i + args.segments_per_chunk] for i in range(0, len(useful), args.segments_per_chunk)]
@@ -745,8 +778,8 @@ def cmd_extract(args: argparse.Namespace) -> None:
             result = local_chat(
                 args.llm_base_url, args.model,
                 [
-                    {"role": "system", "content": "你负责把已脱敏的医患问诊对话整理成可追溯的流程观察。不要诊断疾病，不要提出治疗方案，不要把推断写成事实，不要新增原文没有的阈值或临床规则。请保留不确定/否定。输出 JSON：{\"items\":[{\"kind\":\"question|answer|clinician_observation|decision|handoff|missing_information\",\"concept_id\":\"稳定的英文点分字段名或 unknown\",\"observation\":\"简洁概括\",\"question_intent\":\"若有\",\"answer_type\":\"若可判断\",\"directness\":\"direct|inferred\",\"evidence\":[{\"demo_id\":\"给定 demo id\",\"segment_id\":\"给定片段 id\",\"quote\":\"片段中的连续原文子串\"}]}]}。每个条目必须带逐字证据；证据只能来自输入片段。"},
-                    {"role": "user", "content": json.dumps({"demo_id": row["demo_id"], "segments": chunk}, ensure_ascii=False)},
+                    {"role": "system", "content": "你负责把已脱敏的医患问诊对话整理成可追溯的流程观察。不要诊断疾病，不要提出治疗方案，不要把推断写成事实，不要新增原文没有的阈值或临床规则。请保留不确定/否定。优先映射给定概念目录；没有合适概念时保留候选概念供人工映射。输出 JSON：{\"items\":[{\"kind\":\"question|answer|clinician_observation|decision|handoff|missing_information\",\"concept_id\":\"稳定的英文点分字段名或 unknown\",\"observation\":\"简洁概括\",\"question_intent\":\"若有\",\"answer_type\":\"若可判断\",\"directness\":\"direct|inferred\",\"source_type\":\"patient_report|caregiver_report|clinician_observation|clinician_statement|unknown\",\"assertion_status\":\"present|absent|uncertain|unknown|declined|not_applicable\",\"effective_time\":null,\"value\":null,\"unit\":null,\"evidence\":[{\"demo_id\":\"给定 demo id\",\"segment_id\":\"给定片段 id\",\"quote\":\"片段中的连续原文子串\"}]}]}。每个条目必须带逐字证据；证据只能来自输入片段。来源或时间不明时保留 unknown/null；assertion_status未明确标注时输出null，只有明确不知道才填unknown；value若无明确原文支持保留null，不把问题改为肯定事实。"},
+                    {"role": "user", "content": json.dumps({"demo_id": row["demo_id"], "segments": chunk, "concept_catalog": catalog["concepts"]}, ensure_ascii=False)},
                 ], args.timeout, args.max_tokens,
             )
             if not isinstance(result, dict) or not isinstance(result.get("items", []), list):
@@ -757,45 +790,87 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 evidence = validate_evidence(item.get("evidence"), {(row["demo_id"], s["segment_id"]): s["deidentified_text"] for s in segments})
                 if not evidence:
                     continue
-                item = {k: item.get(k) for k in ("kind", "concept_id", "observation", "question_intent", "answer_type", "directness")}
+                item = {k: item.get(k) for k in ("kind", "concept_id", "observation", "question_intent", "answer_type", "directness", "source_type", "assertion_status", "effective_time", "value", "unit")}
+                item["source_type"] = item.get("source_type") or "unknown"
+                item["assertion_status"] = item.get("assertion_status") or None
                 item.update({"demo_id": row["demo_id"], "evidence": evidence})
+                item["observation_id"] = stable_observation_id(row["demo_id"], len(items), item)
                 items.append(item)
-        write_json(root / "annotations" / f"{row['demo_id']}.json", {"demo_id": row["demo_id"], "items": items, "generated_at": now_iso(), "status": "candidate"})
+        write_json(annotation_path, {"demo_id": row["demo_id"], "items": items, "generated_at": now_iso(), "status": "candidate", "concept_catalog_revision": catalog["revision"], "extractor_model": args.model})
         row["annotation_status"] = "complete"
+        save_manifest(manifest_path, rows)
         print(f"信息抽取完成：{row['demo_id']}，保留 {len(items)} 条有逐字证据的候选观察")
     save_manifest(manifest_path, rows)
 
 
 def cmd_build_sop(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_observations import accepted_observations
+
     root = batch_root(args.batch_id, args.project_root)
+    out = root / "sop_candidates" / "sop_candidate_v0.1.json"
+    if out.exists():
+        raise PipelineError("已有 SOP 候选，不覆盖候选与审核来源；请使用新批次创建新版本。")
     manifest_path, rows = manifest_for(root)
     if any(row.get("annotation_status") != "complete" for row in rows):
         missing = ", ".join(row["demo_id"] for row in rows if row.get("annotation_status") != "complete")
         raise PipelineError(f"尚未完成信息抽取：{missing}")
-    annotations = [read_json(root / "annotations" / f"{row['demo_id']}.json") for row in rows]
+    try:
+        reviewed = accepted_observations(args.project_root, args.batch_id)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+    annotations = reviewed["items"]
+    accepted_concepts = {item["concept_id"] for item in annotations}
+    accepted_refs = [ref for item in annotations for ref in item["evidence"]]
     evidence_index, segments_by_demo = deidentified_transcript_index(root, rows)
     result = local_chat(
         args.llm_base_url, args.model,
         [
-            {"role": "system", "content": "你是伤口问诊流程整理助手，只能从输入的审核后观察中提出 SOP 候选，不可创造医疗事实、诊断/治疗建议、安全阈值或风险分级规则。任何流程节点均为 draft，不可执行。不要把四例样本概括成普遍临床共识；标明证据样本数与观察局限。每个候选问题/节点必须有逐字证据引用。输出 JSON：{\"protocol_id\":\"wound_intake_core\",\"version\":\"0.1-draft\",\"status\":\"draft\",\"nodes\":[{\"question_id\":\"Q01\",\"question_intent\":\"\",\"candidate_question\":\"面向患者的候选问法\",\"concept_ids\":[\"...\"],\"answer_type\":\"unknown|...\",\"trigger_hypothesis\":\"缺失/追问线索；没有依据填 unknown\",\"next_step_hypothesis\":\"流程观察；没有依据填 unknown\",\"directness\":\"direct|inferred\",\"evidence\":[{\"demo_id\":\"\",\"segment_id\":\"\",\"quote\":\"\"}],\"review_questions\":[\"需临床确认的问题\"]}],\"limitations\":[\"...\"],\"clinical_review_required\":true,\"automation_enabled\":false}. "},
-            {"role": "user", "content": json.dumps({"batch_id": args.batch_id, "approved_observations": annotations}, ensure_ascii=False)},
+            {"role": "system", "content": "你是伤口问诊流程整理助手，只能从输入的人工审核后纳入观察中提出 SOP 候选，不可创造医疗事实、诊断/治疗建议、安全阈值或风险分级规则。concept_ids只能使用输入已纳入观察的概念。任何流程节点均为 draft，不可执行。不要把少量样本概括成普遍临床共识；标明证据样本数与观察局限。每个候选问题/节点必须有逐字证据引用，引用只能来自已纳入观察的evidence。输出 JSON：{\"protocol_id\":\"wound_intake_core\",\"version\":\"0.1-draft\",\"status\":\"draft\",\"nodes\":[{\"question_id\":\"Q01\",\"question_intent\":\"\",\"candidate_question\":\"面向患者的候选问法\",\"concept_ids\":[\"...\"],\"answer_type\":\"unknown|...\",\"trigger_hypothesis\":\"缺失/追问线索；没有依据填 unknown\",\"next_step_hypothesis\":\"流程观察；没有依据填 unknown\",\"directness\":\"direct|inferred\",\"evidence\":[{\"demo_id\":\"\",\"segment_id\":\"\",\"quote\":\"\"}],\"review_questions\":[\"需临床确认的问题\"]}],\"limitations\":[\"...\"],\"clinical_review_required\":true,\"automation_enabled\":false}. "},
+            {"role": "user", "content": json.dumps({"batch_id": args.batch_id, "reviewed_accepted_observations": annotations, "concept_catalog": reviewed["concepts"]}, ensure_ascii=False)},
         ], args.timeout, args.max_tokens,
     )
     if not isinstance(result, dict) or not isinstance(result.get("nodes"), list):
         raise PipelineError("SOP 生成响应缺少 nodes 数组")
     nodes = []
+    seen_question_ids: set[str] = set()
     for node in result["nodes"]:
         if not isinstance(node, dict):
             continue
         evidence = validate_evidence(node.get("evidence"), evidence_index)
+        evidence = [ref for ref in evidence if any(
+            ref["demo_id"] == accepted["demo_id"] and ref["segment_id"] == accepted["segment_id"]
+            and ref["quote"] in accepted["quote"] for accepted in accepted_refs
+        )]
         if not evidence:
             continue
+        concepts = node.get("concept_ids")
+        question_id = node.get("question_id")
+        if not isinstance(concepts, list) or not concepts or any(not isinstance(value, str) or value not in accepted_concepts for value in concepts):
+            continue
+        if not isinstance(question_id, str) or not question_id.strip() or question_id in seen_question_ids:
+            continue
+        source_items = [item for item in annotations if any(
+            ref["demo_id"] == accepted["demo_id"] and ref["segment_id"] == accepted["segment_id"]
+            and ref["quote"] in accepted["quote"] for ref in evidence for accepted in item["evidence"]
+        )]
+        if any(concept_id not in {item["concept_id"] for item in source_items} for concept_id in concepts):
+            continue
+        seen_question_ids.add(question_id)
         node["evidence"] = evidence
+        node["source_observation_ids"] = [item["observation_id"] for item in source_items]
         node["status"] = "draft"
         nodes.append(node)
     if not nodes:
         raise PipelineError("候选 SOP 没有任何可核验的逐字证据；未发布文件。")
     result["nodes"] = nodes
+    try:
+        latest = accepted_observations(args.project_root, args.batch_id)
+    except ValueError as exc:
+        raise PipelineError("SOP 生成期间观察审核已变化，请重新生成。") from exc
+    if latest["revision"] != reviewed["revision"] or latest["source_revision"] != reviewed["source_revision"]:
+        raise PipelineError("SOP 生成期间观察审核或来源已变化，请重新生成。")
     result.update({
         "protocol_id": "wound_intake_core",
         "version": "0.1-draft",
@@ -806,9 +881,11 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
         "clinical_review_required": True,
         "automation_enabled": False,
         "evidence_validation": "all node quotes matched deidentified reviewed transcript segments",
+        "observation_review_revision": reviewed["revision"],
+        "observation_source_revision": reviewed["source_revision"],
+        "concept_catalog_revision": reviewed["catalog_revision"],
     })
-    out = root / "sop_candidates" / "sop_candidate_v0.1.json"
-    write_json(out, result)
+    write_json_once(out, result)
     print(f"候选 SOP 已生成：{out}（draft，未启用自动问诊）")
 
 
@@ -818,6 +895,45 @@ def csv_cell(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return str(value)
+
+
+def cmd_observation_review_export(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_observations import get_observations
+
+    try:
+        state = get_observations(args.project_root, args.batch_id)
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+    if not state["extraction_complete"]:
+        raise PipelineError("请先完成全部样本的结构化抽取。")
+    destination = Path(args.output).expanduser().resolve() if args.output else batch_root(args.batch_id, args.project_root) / "review" / "observation_review_export.json"
+    if destination.exists():
+        raise PipelineError("观察评审导出文件已存在，不覆盖；请指定新的 --output。")
+    state["items"] = [{**item, "decision": item["review"]["decision"], "reason": item["review"].get("reason", "")} for item in state["items"]]
+    write_json_once(destination, state)
+    print(f"观察评审材料已导出：{destination}；请逐条填写 decision=approve/edit/reject，修订/排除时填写 reason，再导入。")
+
+
+def cmd_observation_review_import(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_observations import get_observations, save_observation_reviews
+
+    payload = read_json(Path(args.input).expanduser().resolve())
+    if not isinstance(payload, dict) or payload.get("batch_id") != args.batch_id or not isinstance(payload.get("items"), list):
+        raise PipelineError("导入材料必须是对应批次的观察评审 JSON。")
+    try:
+        current = get_observations(args.project_root, args.batch_id)
+        if payload.get("source_revision") != current["source_revision"] or payload.get("revision") != current["revision"]:
+            raise ValueError("观察材料或审核版本已变化，请重新导出后复核。")
+        selected = [item for item in payload["items"] if isinstance(item, dict) and item.get("decision") != "pending"]
+        state = save_observation_reviews(args.project_root, args.batch_id, selected, args.reviewer,
+                                         expected_revision=payload["revision"], expected_source_revision=payload["source_revision"])
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+    print(f"观察评审已保存：纳入 {state['summary']['accepted']}，排除 {state['summary']['rejected']}，待审 {state['summary']['pending']}。")
 
 
 def cmd_review_pack(args: argparse.Namespace) -> None:
@@ -844,6 +960,8 @@ def cmd_review_pack(args: argparse.Namespace) -> None:
     if not rows:
         raise PipelineError("候选 SOP 没有可评审节点")
     out = root / "review" / "sop_review.csv"
+    if out.exists():
+        raise PipelineError("SOP 评审表已存在，不覆盖已有评审记录。")
     fd, temp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
     temp = Path(temp_name)
     try:
@@ -852,7 +970,11 @@ def cmd_review_pack(args: argparse.Namespace) -> None:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0].keys()))
             writer.writeheader()
             writer.writerows({k: csv_cell(v) for k, v in row.items()} for row in rows)
-        temp.replace(out)
+        try:
+            os.link(temp, out)
+        except FileExistsError as exc:
+            raise PipelineError("SOP 评审表已存在，不覆盖已有评审记录。") from exc
+        temp.unlink()
     except Exception:
         temp.unlink(missing_ok=True)
         raise
@@ -965,6 +1087,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-tokens", type=positive_int, default=5000)
     p.add_argument("--timeout", type=positive_int, default=240)
     p.set_defaults(func=cmd_extract)
+
+    p = sub.add_parser("observation-review-export", help="导出结构化观察评审 JSON，逐条接受/修订/排除")
+    common_batch(p)
+    p.add_argument("--output", help="导出文件路径；默认位于本批 review/observation_review_export.json")
+    p.set_defaults(func=cmd_observation_review_export)
+
+    p = sub.add_parser("observation-review-import", help="导入人工填写的结构化观察评审 JSON")
+    common_batch(p)
+    p.add_argument("--input", required=True)
+    p.add_argument("--reviewer", required=True)
+    p.set_defaults(func=cmd_observation_review_import)
 
     p = sub.add_parser("build-sop", help="从结构化观察构建带证据的 draft SOP")
     common_batch(p)

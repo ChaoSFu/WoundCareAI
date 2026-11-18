@@ -1,13 +1,14 @@
 # 问诊语料与 SOP Web 工作台
 
-本文说明如何在现有 WoundCareAI Web 页面中处理医患问诊音频，并完成脱敏与 SOP 草案审核。入口为 `/interviews`，使用现有 Web 登录，不新增账号体系。页面顶部四个步骤按钮可切换工作区；每次只显示当前步骤，打开已有批次时会定位到下一待处理阶段。
+本文说明如何在现有 WoundCareAI Web 页面中处理医患问诊音频，并完成脱敏与 SOP 草案审核。入口为 `/interviews`，使用现有 Web 登录，不新增账号体系。页面顶部五个步骤按钮可切换工作区；每次只显示当前步骤，打开已有批次时会定位到下一待处理阶段。
 
 ## 工作流
 
 1. **上传音频**：支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。文件名会改成 `demo_001` 等内部编号，原始文件名不进入批次清单。
 2. **本地转写**：管理员明确确认录音授权后，调用服务器上的 Qwen3-ASR 与 ForcedAligner。每段转写可编辑，并可标注患者、医护、照护者等说话人。
 3. **脱敏复核**：规则和本地 LLM 生成候选。管理员在同一页面并排查看受控原文和脱敏结果，可修订后确认。全部样本确认后才能继续。
-4. **SOP 归纳与审核**：对确认后的脱敏语料做结构化抽取，生成带原文证据引用的 SOP 草案。管理员可修改节点、批准、驳回，并填写依据。
+4. **SOP 归纳与审核**：在本步骤内依次完成“结构化抽取 → 观察复核 → SOP 构建与评审”。抽取结果仍是候选；管理员逐条接受、修订或排除，将纳入条目映射到已登记概念。全部观察有处理结果且至少一条纳入后，才可生成新的 SOP 草案。管理员再修改、批准或驳回 SOP 节点并填写依据。
+5. **问诊模拟**：按固定 SOP 快照输入虚构回答，检查澄清、字段缺项和候选事实；支持逐事实复核，具体行为与兼容策略见 [模拟问诊手册](interview_simulation_sandbox.md)。
 
 候选版本仍为 `draft`，本工作台不会发布或启用患者自动问诊，也不会产出诊断或治疗指令。被确认的转写、脱敏内容会锁定；如需重做已确认内容，请创建新批次以保留旧审核记录。未完成的转写/脱敏任务可以续跑缺失样本，不会覆盖已经保存的审核稿。
 
@@ -18,6 +19,48 @@
 - 转写和脱敏按样本逐一确认；SOP 按节点登记 `approve`、`edit` 或 `reject`。修改或驳回必须填写理由。
 - 批次清单记录阶段状态、审核人和时间；额外的操作事件写入 `review/web_workflow_audit.jsonl`。
 - 服务端拒绝已确认的转写或脱敏结果被修改；已经生成的 SOP 候选不会被同一批次的再次构建覆盖。
+- 结构化观察的模型文件位于 `annotations/`，人工复核旁存为 `review/observation_reviews.json`，包括修订、理由和历史。读取旧观察时生成稳定编号，不改写旧文件。未标注的否定/未知元数据保留 `null`，不能自动变成明确“不知道”。
+- 观察复核绑定原始观察、脱敏证据、前置审核状态及概念目录 hash；来源或定义变化后旧决定失效，需重新复核。版本校验防止旧页面覆盖新审核。
+- 已有 SOP 草案及旧模拟会话保持原内容。新增观察门禁适用于之后的新构建，不会自动给旧观察补批准，也不会重新生成已有 SOP。
+
+## 初始概念目录
+
+目录为 `configs/interview_concepts.json`，提供稳定 ID、中文名、定义、值类型、单位和允许状态。初始目录属于开发定义，仍需医护确认适用范围，不包含临床阈值或处置规则。
+
+模型生成的未注册概念保留为候选，可在观察复核时映射到目录中的概念，或填写原因后排除；不会自动创建正式概念。若需要新增定义，由项目维护人修改目录并审核。目录变化会使相关批次既有观察审核失效。
+
+## CLI 观察复核
+
+页面复核与 CLI 使用同一个旁存文件和门禁。已完成转写/脱敏复核的批次可按以下命令处理；固定解释器路径避免误用 Conda base。
+
+```bash
+cd /data/code/WoundCareAI
+ASR_PY=/data/conda_envs/envs/wound-asr/bin/python
+PIPELINE=/data/code/WoundCareAI/scripts/interviews/offline_sop_pipeline.py
+BATCH_ID=已完成脱敏复核且尚未生成SOP的批次ID
+
+"$ASR_PY" "$PIPELINE" extract \
+  --batch-id "$BATCH_ID" \
+  --llm-base-url http://127.0.0.1:8001/v1 --model qwen-vl-wound
+
+"$ASR_PY" "$PIPELINE" observation-review-export --batch-id "$BATCH_ID"
+```
+
+已有 `annotations/<demo_id>.json` 会复用，不覆盖。导出文件默认位于 `data/processed/interviews/<batch_id>/review/observation_review_export.json`，其中每条 `decision` 初始为 `pending`。人工填写 `approve`、`edit` 或 `reject`；修订/排除必须填写 `reason`。修改内容时选择 `edit`，保持来源证据不变，未知概念应映射后再纳入。未审条目可保持 pending，导入只保存已有明确决定的条目。
+
+```bash
+"$ASR_PY" "$PIPELINE" observation-review-import \
+  --batch-id "$BATCH_ID" --reviewer "实际审核人" \
+  --input "/data/code/WoundCareAI/data/processed/interviews/$BATCH_ID/review/observation_review_export.json"
+
+"$ASR_PY" "$PIPELINE" build-sop \
+  --batch-id "$BATCH_ID" \
+  --llm-base-url http://127.0.0.1:8001/v1 --model qwen-vl-wound
+
+"$ASR_PY" "$PIPELINE" review-pack --batch-id "$BATCH_ID"
+```
+
+导入时核对来源与审核版本；旧导出文件不能覆盖新审核。再次导出需通过 `--output` 指定新的受控文件路径。已有 SOP 与评审 CSV 同样禁止覆盖。用户曾提供的十例批次已经有 SOP 草案，因此该批次可查看/回溯观察审核，但上述构建命令不会覆盖现有草案；需要重新构建时使用新的语料批次。
 
 ## 服务器配置
 
@@ -86,6 +129,8 @@ curl -fsS http://127.0.0.1:8001/v1/models
 - 可校对转写：`data/processed/interviews/<batch_id>/transcripts/`
 - 脱敏候选和受控对照：`data/processed/interviews/<batch_id>/redaction/`
 - SOP 候选：`data/processed/interviews/<batch_id>/sop_candidates/`
+- 结构化观察：`data/processed/interviews/<batch_id>/annotations/`
+- 观察复核：`data/processed/interviews/<batch_id>/review/observation_reviews.json`
 - 医护评审表：`data/processed/interviews/<batch_id>/review/sop_review.csv`
 - Web 审核事件：`data/processed/interviews/<batch_id>/review/web_workflow_audit.jsonl`
 - Web 后台任务状态与日志：`data/processed/interviews/<batch_id>/review/web_workflow_state.json`、`review/web_jobs/`

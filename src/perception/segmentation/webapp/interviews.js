@@ -9,6 +9,21 @@ let selectedSimulationId = '';
 let simulationState = null;
 let jobPollTimer = null;
 let activeWorkflowStage = 'upload';
+let simulationListLoad = 0;
+let simulationSessionLoad = 0;
+const simulationMutations = new Set();
+const simulationRequests = new Map();
+let startingSimulationBatch = '';
+let observationsState = null;
+let activeSopSubstage = '';
+let selectedObservationId = '';
+let observationsLoad = 0;
+let observationSaving = false;
+let batchLoad = 0;
+
+const assertionLabels = { present: '存在 / 已提供', absent: '明确否认', uncertain: '不确定 / 估计', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用' };
+const conceptStateLabels = { known: '已知', answered: '已知', uncertain: '不确定', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用', missing: '待补充', conflicting: '有冲突' };
+const factReviewLabels = { pending_clinician_review: '待复核', approved: '已接受', rejected: '已驳回', superseded: '已被修订替代' };
 
 const workflowStages = {
   upload: 'uploadStage',
@@ -62,6 +77,17 @@ function isJobRunning() {
 }
 
 function clearReviewPanels() {
+  simulationListLoad += 1;
+  simulationSessionLoad += 1;
+  observationsLoad += 1;
+  observationsState = null;
+  activeSopSubstage = '';
+  selectedObservationId = '';
+  $('observationList').replaceChildren();
+  $('observationDetail').replaceChildren();
+  $('observationReviewLayout').hidden = true;
+  $('observationsEmpty').hidden = false;
+  $('observationSummary').textContent = '先抽取观察并复核，再生成 SOP。';
   selectedTranscriptDemo = '';
   selectedRedactionDemo = '';
   selectedSimulationId = '';
@@ -90,6 +116,10 @@ function clearReviewPanels() {
   $('simulationEmpty').textContent = '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
   $('simulationTranscript').replaceChildren();
   $('simulationFactList').replaceChildren();
+  $('simulationConceptStates').replaceChildren();
+  $('simulationReviewHistory').replaceChildren();
+  $('simulationFactFilter').value = 'active';
+  $('simulationPendingNotice').hidden = true;
   $('simulationMeta').textContent = '';
   $('simulationAnswer').value = '';
   $('simulationStageBadge').textContent = '等待 SOP 候选';
@@ -118,8 +148,7 @@ function selectWorkflowStage(stage, shouldScroll = true) {
   }
   if (stage === 'redaction' && batchState?.redaction_ready > 0 && selectedRedactionDemo
     && $('redactionComparison').childElementCount === 0) loadRedaction();
-  if (stage === 'sop' && batchState?.sop_candidate_ready
-    && $('sopCandidateList').childElementCount === 0) loadSop();
+  if (stage === 'sop') loadSopWorkspace();
   if (stage === 'simulation') {
     $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
     $('refreshSimulationsBtn').disabled = !currentBatch;
@@ -187,8 +216,14 @@ function updateSummary() {
   redactionBadge.textContent = batchState.redaction_approved === total ? '全部已确认' : `${batchState.redaction_approved}/${total} 已确认`;
   redactionBadge.className = `status-chip ${batchState.redaction_approved === total ? 'ready' : 'progress'}`;
   const sopBadge = $('sopStageBadge');
-  sopBadge.textContent = batchState.sop_candidate_ready ? 'draft · 待临床审核' : '等待脱敏复核';
+  sopBadge.textContent = batchState.sop_candidate_ready ? 'draft · 待临床审核'
+    : batchState.redaction_approved !== total ? '等待脱敏复核'
+      : observationsState?.ready_for_sop ? '观察已复核 · 可生成 SOP' : '等待观察抽取与复核';
   sopBadge.className = `status-chip ${batchState.sop_candidate_ready ? 'progress' : ''}`;
+  if (!batchState.sop_candidate_ready) {
+    $('sopEditorEmpty').textContent = observationsState?.ready_for_sop
+      ? '观察复核已完成，可以生成 SOP 候选。' : '先完成观察复核，再生成候选 SOP。';
+  }
 
   $('interviewTranscribeBtn').disabled = isJobRunning()
     || (batchState.asr_pending === 0 && batchState.transcript_prepared === total)
@@ -214,7 +249,13 @@ function updateSummary() {
   $('loadRedactionBtn').disabled = batchState.redaction_ready === 0;
   $('buildSopBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
+    || (!batchState.sop_candidate_ready && !observationsState?.ready_for_sop)
     || (batchState.sop_candidate_ready && batchState.sop_review_pack_ready);
+  $('extractObservationsBtn').disabled = isJobRunning()
+    || batchState.redaction_approved !== total
+    || Boolean(observationsState?.extraction_complete);
+  $('extractObservationsBtn').textContent = observationsState?.extraction_complete
+    ? '结构化观察已抽取' : observationsState?.items?.length ? '继续抽取剩余观察' : '抽取结构化观察';
   $('buildSopBtn').textContent = batchState.sop_candidate_ready
     ? batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表'
     : '生成 SOP 候选';
@@ -229,7 +270,7 @@ function renderJob() {
   const el = $('interviewJobStatus');
   const job = batchState?.job;
   if (!job) { el.textContent = ''; el.className = 'interview-job-status'; return; }
-  const titles = { transcription: '音频转写', redaction: '脱敏候选生成', sop: '结构化抽取与 SOP 归纳' };
+  const titles = { transcription: '音频转写', redaction: '脱敏候选生成', observations: '结构化观察抽取', sop: 'SOP 归纳' };
   const suffix = job.status === 'running' || job.status === 'queued' ? `（步骤 ${job.step}/${job.step_count}）` : '';
   el.textContent = `${titles[job.stage] || '任务'}：${statusLabel(job.status)}${suffix} · ${job.message || ''}`;
   el.className = `interview-job-status ${job.status}`;
@@ -265,14 +306,16 @@ function renderDemoLists() {
 }
 
 async function loadBatch(batchId, autoSelectStage = false) {
+  const token = ++batchLoad;
   if (!batchId) {
     renderBatch(null);
     selectWorkflowStage('upload', false);
     return;
   }
   try {
-    batchState = await api(`/api/interviews/batches/${encodeURIComponent(batchId)}`);
-    currentBatch = batchId;
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batchId)}`);
+    if (token !== batchLoad || batchId !== currentBatch) return;
+    batchState = data;
     $('interviewAuthorizationConfirm').checked = batchState.authorization_approved === batchState.file_count;
     renderBatch(batchState);
     if (autoSelectStage) selectWorkflowStage(nextWorkflowStage(batchState), false);
@@ -281,7 +324,7 @@ async function loadBatch(batchId, autoSelectStage = false) {
       $('sopEditorEmpty').hidden = false;
       $('sopReviewActions').hidden = true;
     }
-    if (!autoSelectStage && activeWorkflowStage === 'sop' && batchState.sop_candidate_ready) await loadSop();
+    if (!autoSelectStage && activeWorkflowStage === 'sop') await loadSopWorkspace();
     if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo) await loadRedaction();
     if (!autoSelectStage && activeWorkflowStage === 'simulation' && batchState.sop_candidate_ready) await loadSimulations();
     if (batchState.job?.status === 'queued' || batchState.job?.status === 'running') pollJob(batchState.job.job_id);
@@ -530,10 +573,201 @@ async function saveRedaction(approve) {
   } catch (error) { toast(error.message, true); }
 }
 
+function selectSopSubstage(stage) {
+  activeSopSubstage = stage;
+  $('sopObservationsWorkspace').hidden = stage !== 'observations';
+  $('sopNodesWorkspace').hidden = stage !== 'nodes';
+  [['sopObservationsTab', 'observations'], ['sopNodesTab', 'nodes']].forEach(([id, key]) => {
+    $(id).classList.toggle('active', key === stage);
+    $(id).setAttribute('aria-pressed', String(key === stage));
+  });
+}
+
+async function loadSopWorkspace() {
+  if (!currentBatch) return;
+  selectSopSubstage(activeSopSubstage || (batchState?.sop_candidate_ready ? 'nodes' : 'observations'));
+  const tasks = [loadObservations()];
+  if (batchState?.sop_candidate_ready) tasks.push(loadSop());
+  await Promise.all(tasks);
+}
+
+async function loadObservations() {
+  const batch = currentBatch;
+  if (!batch) return;
+  const token = ++observationsLoad;
+  try {
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/observations`);
+    if (batch !== currentBatch || token !== observationsLoad) return;
+    observationsState = data;
+    renderObservations();
+    updateSummary();
+  } catch (error) {
+    if (batch !== currentBatch || token !== observationsLoad) return;
+    observationsState = null;
+    $('observationReviewLayout').hidden = true;
+    $('observationsEmpty').hidden = false;
+    $('observationsEmpty').textContent = error.message;
+    updateSummary();
+  }
+}
+
+function renderObservations() {
+  const data = observationsState;
+  if (!data) return;
+  const items = data.items || [];
+  const summary = data.summary || {};
+  $('observationSummary').textContent = `${summary.total ?? items.length} 条观察 · ${summary.pending || 0} 条待复核 · ${summary.accepted || 0} 条已接受 · ${summary.rejected || 0} 条已排除${summary.unregistered ? ` · ${summary.unregistered} 条概念待归并` : ''}`;
+  $('observationReviewLayout').hidden = !items.length;
+  $('observationsEmpty').hidden = Boolean(items.length);
+  $('observationsEmpty').textContent = batchState?.redaction_approved === batchState?.file_count
+    ? '点击“抽取结构化观察”，生成带证据的观察候选。'
+    : '全部样本脱敏确认后，可抽取带原句证据的观察。';
+  const root = $('observationList'); root.replaceChildren();
+  const filter = $('observationFilter').value;
+  const visible = items.filter((item) => {
+    const decision = item.review?.decision || 'pending';
+    return filter === 'all' || (filter === 'accepted' ? ['approve', 'edit'].includes(decision) : decision === filter);
+  });
+  if (!visible.some((item) => item.observation_id === selectedObservationId)) selectedObservationId = visible[0]?.observation_id || '';
+  visible.forEach((item) => {
+    const button = document.createElement('button'); button.type = 'button';
+    button.className = `interview-observation-button ${item.observation_id === selectedObservationId ? 'selected' : ''}`;
+    const title = document.createElement('strong'); title.textContent = item.observation || item.question_intent || item.concept_id || '未命名观察';
+    const meta = document.createElement('small');
+    meta.textContent = `${item.demo_id} · ${{ pending: '待复核', approve: '已接受', edit: '已修订', reject: '已排除' }[item.review?.decision || 'pending']}`;
+    button.append(title, meta);
+    button.disabled = observationSaving;
+    button.addEventListener('click', () => { selectedObservationId = item.observation_id; renderObservations(); });
+    root.append(button);
+  });
+  const item = visible.find((entry) => entry.observation_id === selectedObservationId);
+  $('observationDetail').replaceChildren();
+  if (item) $('observationDetail').append(renderObservationEditor(item));
+  else $('observationDetail').textContent = '当前筛选下没有观察。可切换查看已复核记录。';
+  if (data.ready_for_sop && !batchState?.sop_candidate_ready) {
+    const next = document.createElement('button'); next.type = 'button'; next.className = 'primary'; next.textContent = '前往生成 SOP';
+    next.addEventListener('click', () => selectSopSubstage('nodes'));
+    $('observationDetail').append(next);
+  }
+}
+
+function observationSelect(label, choices, value) {
+  const wrap = document.createElement('label'); wrap.className = 'interview-sop-field'; wrap.textContent = label;
+  const select = document.createElement('select');
+  choices.forEach(([key, name]) => select.add(new Option(name, key)));
+  const selectedValue = value ?? '';
+  if (![...select.options].some((option) => option.value === selectedValue)) select.add(new Option(selectedValue || '未确定', selectedValue));
+  select.value = selectedValue; wrap.append(select);
+  return { element: wrap, input: select };
+}
+
+function renderObservationEditor(item) {
+  const form = document.createElement('form'); form.className = 'interview-observation-form';
+  const title = document.createElement('h4'); title.textContent = `${item.demo_id} · ${item.kind || '观察'}${item.directness === 'inferred' ? ' · 含模型推断' : ''}`;
+  const concepts = observationsState.concepts || [];
+  const concept = observationSelect('归并到标准概念', concepts.map((entry) => [entry.concept_id, `${entry.label || entry.concept_id} · ${entry.concept_id}`]), item.concept_id);
+  const definition = document.createElement('p'); definition.className = 'interview-inline-note';
+  const valueField = document.createElement('div'); valueField.className = 'interview-sop-field';
+  const unitField = document.createElement('div'); unitField.className = 'interview-sop-field';
+  let valueEditor;
+  let unit;
+  const updateDefinition = () => {
+    const entry = concepts.find((value) => value.concept_id === concept.input.value);
+    definition.textContent = entry ? entry.definition || '' : '当前概念尚未注册，请归并到目录中的概念，或排除此观察。';
+    const original = item.value ?? null;
+    const compatible = !entry || original === null || typeof original === entry.value_type;
+    valueEditor = factValueEditor(compatible ? original : null, entry?.value_type);
+    valueField.replaceChildren('记录值（可留空）', valueEditor.element);
+    unit = observationSelect('单位', [['', '无单位'], ...(entry?.units || []).map((name) => [name, name])], item.unit || '');
+    unitField.replaceChildren(unit.element);
+  };
+  concept.input.addEventListener('change', updateDefinition); updateDefinition();
+  const observation = field('观察内容', item.observation || '', 'observation', true);
+  const source = observationSelect('信息来源', [
+    ['patient_report', '患者自述'], ['caregiver_report', '照护者代述'],
+    ['clinician_observation', '医护观察'], ['clinician_statement', '医护陈述'], ['unknown', '来源待确认'],
+  ], item.source_type || 'unknown');
+  const assertion = observationSelect('事实状态', [['', '未标注 / 保留原话'], ...Object.entries(assertionLabels)], item.assertion_status ?? '');
+  const effectiveTime = field('相关时间（保留原话）', item.effective_time || '', 'effective_time');
+  const reason = field('复核理由（修订或排除时必填）', item.review?.reason || '', 'reason', true);
+  const meta = document.createElement('p'); meta.className = 'interview-inline-note';
+  meta.textContent = `审核记录：${formatReviewMeta(item.review?.reviewer, item.review?.reviewed_at)}`;
+  if (!item.evidence_valid || !item.source_approved) {
+    meta.textContent += ' · 来源证据需核对，当前只能排除。';
+  }
+  const evidence = document.createElement('div'); evidence.className = 'interview-observation-evidence';
+  const evidenceTitle = document.createElement('strong'); evidenceTitle.textContent = '来源证据'; evidence.append(evidenceTitle);
+  (item.evidence || []).forEach((entry) => {
+    const quote = document.createElement('blockquote'); quote.textContent = `${entry.demo_id} · ${entry.segment_id}\n“${entry.quote}”`; evidence.append(quote);
+  });
+  const actions = document.createElement('div'); actions.className = 'interview-review-actions';
+  [['approve', '接受观察'], ['edit', '保存修订'], ['reject', '排除此观察']].forEach(([decision, label]) => {
+    const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+    if (decision === 'approve') button.className = 'primary';
+    button.addEventListener('click', () => {
+      const reasonText = reason.querySelector('textarea').value.trim();
+      if (decision === 'reject') { saveObservationReview(item, decision, { reason: reasonText }); return; }
+      try {
+        saveObservationReview(item, decision, {
+          concept_id: concept.input.value,
+          observation: observation.querySelector('textarea').value.trim(),
+          source_type: source.input.value,
+          assertion_status: assertion.input.value || null,
+          effective_time: effectiveTime.querySelector('input').value.trim() || null,
+          value: ['unknown', 'declined', 'not_applicable'].includes(assertion.input.value) ? null : valueEditor.getValue(),
+          unit: unit.input.value || null,
+          reason: reasonText,
+        });
+      } catch (error) { toast(error.message, true); }
+    });
+    actions.append(button);
+  });
+  form.addEventListener('submit', (event) => event.preventDefault());
+  form.append(title, concept.element, definition, observation, source.element, assertion.element,
+    valueField, unitField, effectiveTime, reason, evidence, meta, actions);
+  if (observationSaving) form.querySelectorAll('button,input,textarea,select').forEach((el) => { el.disabled = true; });
+  return form;
+}
+
+async function saveObservationReview(item, decision, fields) {
+  if (!currentBatch || !observationsState || observationSaving) return;
+  const batch = currentBatch;
+  if (['edit', 'reject'].includes(decision) && !fields.reason) { toast('请填写修订或排除的理由。', true); return; }
+  const changed = Object.entries(fields).some(([key, value]) => {
+    if (key === 'reason') return false;
+    const nullable = ['value', 'effective_time', 'unit', 'assertion_status'].includes(key);
+    const original = nullable && item[key] === '' ? null : (item[key] ?? (nullable ? null : ''));
+    return JSON.stringify(value) !== JSON.stringify(original);
+  });
+  if (decision === 'approve' && changed) { toast('内容发生修改，请选择“保存修订”并填写理由。', true); return; }
+  observationSaving = true;
+  $('observationDetail').querySelectorAll('button,input,textarea,select').forEach((el) => { el.disabled = true; });
+  $('observationList').querySelectorAll('button').forEach((el) => { el.disabled = true; });
+  try {
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/observations`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_revision: observationsState.revision, source_revision: observationsState.source_revision,
+        items: [{ observation_id: item.observation_id, decision, ...(decision === 'edit' ? fields : { reason: fields.reason }) }] }),
+    });
+    if (batch !== currentBatch) return;
+    observationsLoad += 1; observationsState = data;
+    renderObservations(); updateSummary(); toast('观察复核已保存');
+  } catch (error) { if (batch === currentBatch) toast(error.message, true); }
+  finally {
+    observationSaving = false;
+    if (batch === currentBatch) {
+      $('observationDetail').querySelectorAll('button,input,textarea,select').forEach((el) => { el.disabled = false; });
+      $('observationList').querySelectorAll('button').forEach((el) => { el.disabled = false; });
+    }
+  }
+}
+
 async function loadSop() {
   if (!currentBatch || !batchState?.sop_candidate_ready) return;
+  const batch = currentBatch;
   try {
-    const { candidate, reviewed_count, review_pack_ready } = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/sop`);
+    const { candidate, reviewed_count, review_pack_ready } = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop`);
+    if (batch !== currentBatch) return;
     $('sopEditorEmpty').hidden = true;
     $('sopReviewActions').hidden = !review_pack_ready;
     $('sopReviewProgress').textContent = review_pack_ready
@@ -615,10 +849,26 @@ async function saveSopReviews() {
   } catch(error) { toast(error.message,true); }
 }
 
+function simulationKey(batch = currentBatch, session = selectedSimulationId) {
+  return `${batch}/${session}`;
+}
+
+function simulationIsCurrent(batch, session) {
+  return batch === currentBatch && session === selectedSimulationId;
+}
+
+function requestId() {
+  return globalThis.crypto?.randomUUID?.().replaceAll('-', '')
+    || `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+}
+
 async function loadSimulations(prefer = selectedSimulationId) {
   if (!currentBatch) return;
+  const batch = currentBatch;
+  const token = ++simulationListLoad;
   try {
-    const { sessions = [] } = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations`);
+    const { sessions = [] } = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations`);
+    if (currentBatch !== batch || token !== simulationListLoad) return;
     const select = $('simulationSessionSelect');
     select.replaceChildren();
     if (!sessions.length) {
@@ -643,107 +893,356 @@ async function loadSimulations(prefer = selectedSimulationId) {
     select.value = selectedSimulationId;
     $('refreshSimulationsBtn').disabled = false;
     await loadSimulation(selectedSimulationId);
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (currentBatch === batch && token === simulationListLoad) toast(error.message, true);
+  }
 }
 
 async function loadSimulation(sessionId) {
   if (!currentBatch || !sessionId) return;
+  const batch = currentBatch;
+  if (simulationState?.session_id !== sessionId) {
+    simulationState = null;
+    $('simulationWorkspace').hidden = true;
+    $('simulationEmpty').hidden = false;
+    $('simulationEmpty').textContent = '正在加载模拟会话…';
+  }
+  selectedSimulationId = sessionId;
+  const token = ++simulationSessionLoad;
   try {
-    simulationState = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations/${encodeURIComponent(sessionId)}`);
-    selectedSimulationId = sessionId;
-    renderSimulation(simulationState);
-  } catch (error) { toast(error.message, true); }
+    const state = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations/${encodeURIComponent(sessionId)}`);
+    if (!simulationIsCurrent(batch, sessionId) || token !== simulationSessionLoad) return;
+    const local = simulationRequests.get(simulationKey(batch, sessionId));
+    if (local && !state.pending_request && Number(state.session_revision || 0) > Number(local.expected_revision || 0)) {
+      simulationRequests.delete(simulationKey(batch, sessionId));
+    }
+    simulationState = state;
+    renderSimulation(state);
+  } catch (error) {
+    if (simulationIsCurrent(batch, sessionId) && token === simulationSessionLoad) toast(error.message, true);
+  }
+}
+
+function renderSimulationControls(state) {
+  const busy = simulationMutations.has(simulationKey());
+  const pending = state.pending_request || simulationRequests.get(simulationKey());
+  const completed = state.status !== 'in_progress';
+  $('simulationComposer').hidden = completed && !pending;
+  const notice = $('simulationPendingNotice');
+  notice.hidden = !pending;
+  if (pending) {
+    notice.replaceChildren();
+    const text = document.createElement('strong');
+    text.textContent = busy ? '正在整理已保存的回答…' : '这条回答尚未处理完成，可以重试原回答。';
+    notice.append(text);
+    if (pending.error) {
+      const error = document.createElement('p');
+      error.textContent = pending.error;
+      notice.append(error);
+    }
+    $('simulationAnswer').value = pending.message || '';
+  }
+  $('simulationAnswer').readOnly = busy || Boolean(pending);
+  $('submitSimulationTurnBtn').hidden = Boolean(pending);
+  $('submitSimulationTurnBtn').disabled = busy || completed;
+  $('submitSimulationTurnBtn').textContent = busy ? '模型整理中…' : '提交回答';
+  $('retrySimulationTurnBtn').hidden = !pending;
+  $('retrySimulationTurnBtn').disabled = busy || completed;
+  $('retrySimulationTurnBtn').textContent = busy ? '模型整理中…' : '重试原回答';
+  $('startSimulationBtn').disabled = Boolean(startingSimulationBatch) || !batchState?.sop_candidate_ready;
+  $('refreshSimulationsBtn').disabled = busy || !currentBatch;
+  $('simulationFactList').querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = busy || el.dataset.locked === 'true'; });
 }
 
 function renderSimulation(state) {
   $('simulationEmpty').hidden = true;
   $('simulationWorkspace').hidden = false;
   const completed = state.status !== 'in_progress';
-  $('simulationStageBadge').textContent = completed ? '模拟完成 · 待医护复核' : '模拟进行中';
-  $('simulationStageBadge').className = `status-chip ${completed ? 'ready' : 'progress'}`;
-  $('simulationMeta').textContent = `SOP ${state.protocol_id} · ${state.protocol_version} · 修订 ${String(state.protocol_revision || '').slice(0, 12)} · 事实 schema ${state.fact_schema_id} ${state.fact_schema_version} · 模型 ${state.extractor_model}`;
-  $('simulationProgress').textContent = `流程进度：${state.progress.completed_nodes}/${state.progress.total_nodes} 个 SOP 节点 · ${state.status_note}`;
+  const pendingFacts = (state.facts || []).filter((fact) => !fact.review_status || fact.review_status === 'pending_clinician_review').length;
+  $('simulationStageBadge').textContent = completed ? `模拟完成 · ${pendingFacts} 条待复核` : '模拟进行中';
+  $('simulationStageBadge').className = `status-chip ${completed && !pendingFacts ? 'ready' : 'progress'}`;
+  $('simulationMeta').textContent = `SOP ${state.protocol_id} · ${state.protocol_version} · 修订 ${String(state.protocol_revision || '').slice(0, 12)} · 事实结构 ${state.fact_schema_id} ${state.fact_schema_version} · 模型 ${state.extractor_model}`;
+  const progress = state.progress || {};
+  const totalConcepts = progress.total_concepts ?? (state.concept_states || []).length;
+  $('simulationProgress').innerHTML = [
+    ['问题已处理', `${progress.completed_nodes || 0} / ${progress.total_nodes || 0}`],
+    ['字段已处理', totalConcepts ? `${progress.processed_concepts || 0} / ${totalConcepts}` : '暂无映射字段'],
+    ['已有明确值', String(progress.known_concepts || 0)],
+    ['待补 / 有冲突', `${progress.missing_concepts || 0} / ${progress.conflicting_concepts || 0}`],
+  ].map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('');
   const transcript = $('simulationTranscript');
   transcript.replaceChildren();
   (state.turns || []).forEach((turn) => {
     const article = document.createElement('article');
     article.className = `interview-chat-message ${turn.role === 'patient' ? 'patient' : 'assistant'}`;
+    article.id = `simulation-turn-${turn.turn_id}`;
     const label = document.createElement('strong');
     label.textContent = turn.role === 'patient' ? '模拟患者' : '问诊系统';
-    const body = document.createElement('p');
-    body.textContent = turn.text || '';
+    const body = document.createElement('p'); body.textContent = turn.text || '';
     const meta = document.createElement('small');
     const responseClass = turn.response_class_label ? ` · 模型识别：${turn.response_class_label}` : '';
+    const processing = turn.processing_status === 'failed' ? ' · 处理失败，原回答已保留' : '';
     meta.textContent = turn.question_id
-      ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}${responseClass}`
+      ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}${responseClass}${processing}`
       : (turn.kind === 'completion' ? '流程结束' : '系统信息');
     article.append(label, body, meta);
     transcript.append(article);
   });
   transcript.scrollTop = transcript.scrollHeight;
-  const factsRoot = $('simulationFactList');
-  factsRoot.replaceChildren();
-  if (!(state.facts || []).length) {
-    const empty = document.createElement('p');
-    empty.className = 'interview-empty';
-    empty.textContent = '回答后生成的候选事实会显示在这里。';
-    factsRoot.append(empty);
+  renderConceptStates(state);
+  renderSimulationFacts(state);
+  renderFactReviewHistory(state);
+  renderSimulationControls(state);
+}
+
+function renderConceptStates(state) {
+  const root = $('simulationConceptStates'); root.replaceChildren();
+  if (!(state.concept_states || []).length) {
+    const empty = document.createElement('p'); empty.className = 'interview-inline-note';
+    empty.textContent = '此会话尚无字段状态，可在下方查看已有事实。'; root.append(empty); return;
   }
-  (state.facts || []).forEach((fact) => {
-    const card = document.createElement('article');
-    card.className = 'interview-fact-card';
-    const concept = document.createElement('strong');
-    concept.textContent = fact.concept_id || 'unknown';
-    const value = document.createElement('p');
-    const factValue = fact.value && typeof fact.value === 'object' ? JSON.stringify(fact.value) : (fact.value ?? '未提供');
-    const assertionLabel = {present:'存在',absent:'否认',uncertain:'不确定',unknown:'不知道',declined:'拒绝回答',not_applicable:'不适用'}[fact.assertion_status] || '不确定';
-    value.textContent = `值：${factValue} · 状态：${assertionLabel}`;
-    const quote = document.createElement('blockquote');
-    quote.textContent = `证据：“${fact.original_quote || ''}”`;
-    const source = document.createElement('small');
-    source.textContent = `来源轮次 ${String(fact.source_turn_id || '').slice(0, 8)} · 模拟候选 · 待复核`;
-    card.append(concept, value, quote, source);
-    factsRoot.append(card);
+  const summary = document.createElement('details');
+  summary.open = true;
+  const title = document.createElement('summary'); title.textContent = `字段采集状态（${state.concept_states.length}）`;
+  const list = document.createElement('div'); list.className = 'interview-concept-list';
+  const incomplete = new Set((state.node_outcomes || []).filter((item) => item.reason === 'clarification_limit').flatMap((item) => item.missing_concept_ids || []));
+  state.concept_states.forEach((item) => {
+    const row = document.createElement('div'); row.className = `interview-concept-row state-${item.state || 'missing'}`;
+    const label = document.createElement('span'); label.textContent = item.label || item.concept_id;
+    label.title = item.concept_id;
+    const status = document.createElement('b'); status.textContent = conceptStateLabels[item.state] || item.state || '待补充';
+    if (item.state === 'missing' && incomplete.has(item.concept_id)) {
+      status.textContent = '待补 · 澄清已达上限';
+      row.title = '两轮澄清后仍未采集到此字段，需要医护复核或在后续版本完善问法。';
+    }
+    row.append(label, status); list.append(row);
   });
-  $('simulationComposer').hidden = completed;
-  $('submitSimulationTurnBtn').disabled = completed;
+  summary.append(title, list); root.append(summary);
+}
+
+function renderSimulationFacts(state) {
+  const root = $('simulationFactList'); root.replaceChildren();
+  const filter = $('simulationFactFilter').value;
+  const facts = (state.facts || []).filter((fact) => {
+    const status = fact.review_status || 'pending_clinician_review';
+    if (filter === 'active') return !['rejected', 'superseded'].includes(status);
+    if (filter === 'history') return ['rejected', 'superseded'].includes(status);
+    return filter === 'all' || status === filter;
+  });
+  if (!facts.length) {
+    const empty = document.createElement('p'); empty.className = 'interview-empty';
+    empty.textContent = (state.facts || []).length ? '当前筛选下没有事实。' : '回答后生成的事实会显示在这里。';
+    root.append(empty);
+  }
+  facts.forEach((fact) => root.append(renderSimulationFact(fact, state)));
+}
+
+function displayFactValue(value) {
+  if (value === null || value === undefined) return '未提供';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+function renderSimulationFact(fact, state) {
+  const card = document.createElement('article');
+  const reviewStatus = fact.review_status || 'pending_clinician_review';
+  card.className = `interview-fact-card review-${reviewStatus}`;
+  const head = document.createElement('div'); head.className = 'interview-fact-head';
+  const concept = document.createElement('strong'); concept.textContent = fact.concept_label || fact.concept_id || '未命名字段';
+  const badge = document.createElement('span'); badge.textContent = factReviewLabels[reviewStatus] || reviewStatus;
+  head.append(concept, badge);
+  const value = document.createElement('p'); value.textContent = `记录：${displayFactValue(fact.value)} · ${assertionLabels[fact.collection_status || fact.assertion_status] || '不确定'}`;
+  const quote = document.createElement('blockquote');
+  const evidence = fact.evidence?.length ? fact.evidence : [{ source_turn_id: fact.source_turn_id, quote: fact.original_quote }];
+  evidence.forEach((item) => {
+    const text = document.createElement('p'); text.textContent = `“${item.quote || ''}”`;
+    quote.append(text);
+    if (item.source_turn_id) {
+      const source = document.createElement('button'); source.type = 'button'; source.className = 'interview-evidence-link';
+      source.textContent = `定位回答 ${String(item.source_turn_id).slice(0, 8)}`;
+      source.addEventListener('click', () => {
+        const turn = document.getElementById(`simulation-turn-${item.source_turn_id}`);
+        turn?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        turn?.classList.add('evidence-highlight');
+        window.setTimeout(() => turn?.classList.remove('evidence-highlight'), 1800);
+      });
+      quote.append(source);
+    }
+  });
+  const source = document.createElement('small');
+  source.textContent = fact.reviewer ? `模拟记录 · ${formatReviewMeta(fact.reviewer, fact.reviewed_at)}` : '模拟记录 · 待医护复核';
+  card.append(head, value, quote, source);
+  if (!['superseded', 'rejected'].includes(reviewStatus)) {
+    const actions = document.createElement('div'); actions.className = 'interview-fact-actions';
+    const approve = document.createElement('button'); approve.type = 'button'; approve.textContent = '接受';
+    approve.disabled = reviewStatus === 'approved';
+    approve.dataset.locked = String(reviewStatus === 'approved');
+    approve.addEventListener('click', () => reviewSimulationFact(fact, 'approve', {}));
+    const revise = document.createElement('button'); revise.type = 'button'; revise.textContent = '修订 / 驳回';
+    const form = renderFactReviewForm(fact, state);
+    revise.addEventListener('click', () => {
+      form.hidden = !form.hidden;
+      revise.textContent = form.hidden ? '修订 / 驳回' : '收起修订';
+    });
+    actions.append(approve, revise); card.append(actions, form);
+  }
+  return card;
+}
+
+function factValueEditor(value, valueType = null) {
+  const wrap = document.createElement('div'); wrap.className = 'interview-fact-value-fields';
+  if (value !== null && typeof value === 'object') {
+    const editors = Object.entries(value).map(([key, child]) => {
+      const label = document.createElement('div'); label.className = 'interview-fact-value-group';
+      const names = { value: '数值', unit: '单位', text: '内容', normalized_value: '规范值', raw_value: '原始值', start: '起始', end: '结束' };
+      const text = document.createElement('span'); text.textContent = Array.isArray(value) ? `第 ${Number(key) + 1} 项` : (names[key] || key);
+      const editor = factValueEditor(child); label.append(text, editor.element); wrap.append(label);
+      return [key, editor];
+    });
+    return { element: wrap, getValue: () => Array.isArray(value) ? editors.map(([, editor]) => editor.getValue()) : Object.fromEntries(editors.map(([key, editor]) => [key, editor.getValue()])) };
+  }
+  let input;
+  const booleanValue = typeof value === 'boolean' || (value === null && valueType === 'boolean');
+  const numericValue = typeof value === 'number' || (value === null && valueType === 'number');
+  if (booleanValue) {
+    input = document.createElement('select');
+    if (value === null) input.add(new Option('未提供', ''));
+    input.add(new Option('是', 'true')); input.add(new Option('否', 'false')); input.value = value === null ? '' : String(value);
+  } else {
+    input = document.createElement('input'); input.type = numericValue ? 'number' : 'text';
+    if (input.type === 'number') input.step = 'any';
+    input.value = value ?? ''; input.maxLength = 2000;
+  }
+  input.setAttribute('aria-label', '事实记录值'); wrap.append(input);
+  return { element: wrap, getValue: () => {
+    if (booleanValue) return input.value === '' ? null : input.value === 'true';
+    if (numericValue) {
+      if (!input.value.trim()) return null;
+      if (!Number.isFinite(Number(input.value))) throw new Error('请填写有效数值。');
+      return Number(input.value);
+    }
+    return value === null && !input.value.trim() ? null : input.value;
+  } };
+}
+
+function renderFactReviewForm(fact, state) {
+  const form = document.createElement('form'); form.className = 'interview-fact-review-form'; form.hidden = true;
+  const valueLabel = document.createElement('div'); valueLabel.className = 'interview-fact-value-group'; valueLabel.textContent = '修订后的记录值';
+  const definition = (state.concept_states || []).find((entry) => entry.concept_id === fact.concept_id);
+  const editor = factValueEditor(fact.value ?? null, definition?.value_type); valueLabel.append(editor.element);
+  const assertionLabel = document.createElement('label'); assertionLabel.textContent = '字段状态';
+  const assertion = document.createElement('select');
+  const allowedStates = definition?.allowed_states || Object.keys(assertionLabels);
+  Object.entries(assertionLabels).forEach(([key, label]) => {
+    if (allowedStates.includes(key)) assertion.add(new Option(label, key));
+  });
+  assertion.value = fact.collection_status || fact.assertion_status || 'uncertain'; assertionLabel.append(assertion);
+  const reasonLabel = document.createElement('label'); reasonLabel.textContent = '修订 / 驳回原因';
+  const reason = document.createElement('textarea'); reason.rows = 2; reason.maxLength = 2000;
+  reason.placeholder = '例如：否定识别错误、遗漏时间、字段映射不正确。'; reasonLabel.append(reason);
+  const actions = document.createElement('div'); actions.className = 'interview-fact-actions';
+  const edit = document.createElement('button'); edit.type = 'submit'; edit.className = 'primary'; edit.textContent = '保存修订';
+  const reject = document.createElement('button'); reject.type = 'button'; reject.textContent = '驳回此事实';
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!reason.value.trim()) { toast('请填写修订原因。', true); reason.focus(); return; }
+    try { reviewSimulationFact(fact, 'edit', {
+      value: ['unknown', 'declined', 'not_applicable'].includes(assertion.value) ? null : editor.getValue(),
+      assertion_status: assertion.value, reason: reason.value.trim(),
+    }); }
+    catch (error) { toast(error.message, true); }
+  });
+  reject.addEventListener('click', () => {
+    if (!reason.value.trim()) { toast('请填写驳回原因。', true); reason.focus(); return; }
+    reviewSimulationFact(fact, 'reject', { reason: reason.value.trim() });
+  });
+  actions.append(edit, reject); form.append(valueLabel, assertionLabel, reasonLabel, actions);
+  return form;
+}
+
+function renderFactReviewHistory(state) {
+  const root = $('simulationReviewHistory'); root.replaceChildren();
+  const history = state.fact_reviews || [];
+  $('simulationReviewHistoryTitle').textContent = `事实复核历史（${history.length}）`;
+  if (!history.length) { root.textContent = '尚无复核记录。'; return; }
+  [...history].reverse().forEach((event) => {
+    const item = document.createElement('div'); item.className = 'interview-review-history-item';
+    const title = document.createElement('strong');
+    title.textContent = `${event.concept_id || String(event.fact_id || '').slice(0, 8)} · ${{ approve: '接受', edit: '修订', reject: '驳回' }[event.decision] || event.decision}`;
+    const meta = document.createElement('small'); meta.textContent = formatReviewMeta(event.reviewer, event.timestamp || event.reviewed_at);
+    const reason = document.createElement('p'); reason.textContent = event.reason || '确认模拟记录';
+    item.append(title, meta, reason); root.append(item);
+  });
+}
+
+async function reviewSimulationFact(fact, decision, details) {
+  if (!currentBatch || !selectedSimulationId || !simulationState) return;
+  const batch = currentBatch; const session = selectedSimulationId; const key = simulationKey(batch, session);
+  if (simulationMutations.has(key)) return;
+  const expectedRevision = simulationState.session_revision || 0;
+  simulationMutations.add(key); renderSimulationControls(simulationState);
+  try {
+    const state = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations/${encodeURIComponent(session)}/facts/${encodeURIComponent(fact.fact_id)}/review`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, ...details, expected_revision: expectedRevision, request_id: requestId() }),
+    });
+    if (!simulationIsCurrent(batch, session)) return;
+    simulationSessionLoad += 1; simulationState = state; renderSimulation(state);
+    toast({ approve: '模拟事实已接受', edit: '修订已保存，原事实已保留', reject: '模拟事实已驳回' }[decision]);
+  } catch (error) {
+    if (simulationIsCurrent(batch, session)) { toast(error.message, true); await loadSimulation(session); }
+  } finally {
+    simulationMutations.delete(key);
+    if (simulationIsCurrent(batch, session) && simulationState) renderSimulationControls(simulationState);
+  }
 }
 
 async function startSimulation() {
-  if (!currentBatch) return;
+  if (!currentBatch || startingSimulationBatch) return;
+  const batch = currentBatch; startingSimulationBatch = batch;
   $('startSimulationBtn').disabled = true;
   try {
-    const session = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations`, { method: 'POST' });
+    const session = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations`, { method: 'POST' });
+    if (currentBatch !== batch) return;
     selectedSimulationId = session.session_id;
     await loadSimulations(session.session_id);
-    toast('模拟会话已建立，已固定当前 SOP 和事实 schema 版本。');
-  } catch (error) { toast(error.message, true); }
-  finally { $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready; }
+    toast('模拟会话已建立，已固定当前 SOP 和事实结构版本。');
+  } catch (error) { if (currentBatch === batch) toast(error.message, true); }
+  finally {
+    startingSimulationBatch = '';
+    $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
+  }
 }
 
-async function submitSimulationTurn() {
+async function submitSimulationTurn(retry = false) {
   if (!currentBatch || !selectedSimulationId || !simulationState || simulationState.status !== 'in_progress') return;
-  const message = $('simulationAnswer').value.trim();
-  if (!message) {
-    toast('请先输入模拟患者回答。', true);
-    $('simulationAnswer').focus();
-    return;
-  }
-  const button = $('submitSimulationTurnBtn');
-  button.disabled = true;
-  button.textContent = '模型整理中…';
+  const batch = currentBatch; const session = selectedSimulationId; const key = simulationKey(batch, session);
+  if (simulationMutations.has(key)) return;
+  const previous = simulationState.pending_request || simulationRequests.get(key);
+  if (previous && !retry) return;
+  const message = previous?.message || $('simulationAnswer').value.trim();
+  if (!message) { toast('请先输入模拟患者回答。', true); $('simulationAnswer').focus(); return; }
+  const request = {
+    request_id: previous?.request_id || requestId(), message,
+    expected_revision: simulationState.session_revision || 0,
+  };
+  simulationRequests.set(key, request); simulationMutations.add(key);
+  renderSimulationControls(simulationState);
   try {
-    simulationState = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/simulations/${encodeURIComponent(selectedSimulationId)}/turn`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message }),
+    const state = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations/${encodeURIComponent(session)}/turn`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
     });
-    $('simulationAnswer').value = '';
-    renderSimulation(simulationState);
-  } catch (error) { toast(error.message, true); }
-  finally {
-    button.textContent = '提交回答';
-    button.disabled = simulationState?.status !== 'in_progress';
+    simulationRequests.delete(key);
+    if (!simulationIsCurrent(batch, session)) return;
+    simulationSessionLoad += 1; simulationState = state;
+    $('simulationAnswer').value = ''; renderSimulation(state);
+  } catch (error) {
+    const local = simulationRequests.get(key);
+    if (local) local.error = error.message;
+    if (simulationIsCurrent(batch, session)) { toast(error.message, true); await loadSimulation(session); }
+  } finally {
+    simulationMutations.delete(key);
+    if (simulationIsCurrent(batch, session) && simulationState) renderSimulationControls(simulationState);
   }
 }
 
@@ -761,8 +1260,11 @@ function formatReviewMeta(reviewer, reviewedAt) {
 }
 
 async function startJob(url, options = {}) {
+  if (!batchState || batchState.batch_id !== currentBatch || isJobRunning()) return;
+  const batch = currentBatch;
   try {
     const data = await api(url, options);
+    if (batch !== currentBatch || batchState?.batch_id !== batch) return;
     activeJobId = data.job.job_id;
     batchState.job = data.job;
     updateSummary();
@@ -776,7 +1278,8 @@ function pollJob(jobId) {
   jobPollTimer = window.setTimeout(async () => {
     try {
       const data = await api(`/api/interviews/jobs/${encodeURIComponent(jobId)}`);
-      if (!batchState || data.job.batch_id !== currentBatch) return;
+      if (activeJobId !== jobId) return;
+      if (!batchState || data.job.batch_id !== currentBatch) { activeJobId = ''; return; }
       batchState.job = data.job;
       updateSummary();
       if (['queued','running'].includes(data.job.status)) pollJob(jobId);
@@ -786,8 +1289,10 @@ function pollJob(jobId) {
         toast(data.job.status === 'complete' ? '处理任务完成' : `处理任务结束：${data.job.message}`, data.job.status !== 'complete');
       }
     } catch (error) {
+      if (activeJobId !== jobId) return;
       activeJobId = '';
       toast(error.message, true);
+      await loadBatch(currentBatch);
     }
   }, 1400);
 }
@@ -850,14 +1355,23 @@ function bindEvents() {
   $('saveRedactionBtn').addEventListener('click',()=>saveRedaction(false));
   $('approveRedactionBtn').addEventListener('click',()=>saveRedaction(true));
   $('buildSopBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`,{method:'POST'}));
+  $('extractObservationsBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/extract-observations`,{method:'POST'}));
+  $('sopObservationsTab').addEventListener('click',()=>selectSopSubstage('observations'));
+  $('sopNodesTab').addEventListener('click',()=>selectSopSubstage('nodes'));
+  $('observationFilter').addEventListener('change',renderObservations);
   $('saveSopReviewsBtn').addEventListener('click',saveSopReviews);
   $('startSimulationBtn').addEventListener('click',startSimulation);
   $('refreshSimulationsBtn').addEventListener('click',()=>loadSimulations(selectedSimulationId));
   $('simulationSessionSelect').addEventListener('change',(event)=>{
+    simulationListLoad += 1;
     if (event.target.value !== selectedSimulationId) $('simulationAnswer').value = '';
     loadSimulation(event.target.value);
   });
-  $('submitSimulationTurnBtn').addEventListener('click',submitSimulationTurn);
+  $('submitSimulationTurnBtn').addEventListener('click',()=>submitSimulationTurn(false));
+  $('retrySimulationTurnBtn').addEventListener('click',()=>submitSimulationTurn(true));
+  $('simulationFactFilter').addEventListener('change',()=>{
+    if (simulationState) { renderSimulationFacts(simulationState); renderSimulationControls(simulationState); }
+  });
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
