@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-simulation-review-3" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-redaction-revision-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -126,19 +126,30 @@
             <button id="interviewRedactBtn" class="primary" type="button" disabled>生成脱敏候选</button>
             <select id="redactionDemoSelect" aria-label="选择脱敏复核样本" disabled></select>
             <button id="loadRedactionBtn" type="button" disabled>加载对照</button>
+            <button id="reviseRedactionBtn" class="primary" type="button" hidden>修订已确认稿</button>
           </div>
           <div class="interview-diff-legend" aria-label="差异标记说明">
             <span><mark class="interview-diff-removed">原文中被移除</mark></span>
             <span><mark class="interview-diff-added">脱敏候选中新增 / 替换</mark></span>
           </div>
           <p id="redactionReviewMeta" class="interview-inline-note" hidden></p>
+          <section id="redactionReviewActions" class="interview-redaction-actions" aria-label="保存脱敏修订" hidden>
+            <div id="redactionRevisionFields" hidden>
+              <label class="interview-sop-field" for="redactionRevisionReason">修订原因（必填）
+                <textarea id="redactionRevisionReason" rows="2" maxlength="2000" placeholder="例如：复核时发现有一处姓名未脱敏。" required></textarea>
+              </label>
+              <p class="interview-inline-note">保存后保留原确认稿和审核记录。已生成的相关观察和 SOP 需要重新处理。</p>
+            </div>
+            <div class="interview-review-actions">
+              <button id="cancelRedactionRevisionBtn" type="button" hidden>取消修订</button>
+              <button id="saveRedactionBtn" type="button">保存修订稿</button>
+              <button id="approveRedactionBtn" class="primary" type="button">保存并确认此样本脱敏</button>
+            </div>
+          </section>
           <div id="redactionComparisonEmpty" class="interview-empty">全部转写确认后，才可生成脱敏候选。</div>
           <div id="redactionComparison" class="interview-comparison-list"></div>
-          <div id="redactionReviewActions" class="interview-review-actions" hidden>
-            <button id="saveRedactionBtn" type="button">保存修订稿</button>
-            <button id="approveRedactionBtn" class="primary" type="button">保存并确认此样本脱敏</button>
-          </div>
-          <p class="interview-inline-note">原文对照包含敏感信息，仅供当前管理员复核，不会进入 SOP 候选。确认后会锁定该样本脱敏结果。</p>
+          <button id="backToRedactionActionsBtn" class="interview-redaction-back" type="button" hidden>返回保存操作</button>
+          <p class="interview-inline-note">原文对照仅供管理员复核。已确认的内容可通过“修订已确认稿”修改。</p>
         </section>
 
         <section class="interview-stage-panel interview-stage-view" id="sopStage" role="tabpanel" aria-labelledby="stageTabSop" hidden>
@@ -243,6 +254,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-simulation-review-3"></script>
+  <script type="module" src="/static/interviews.js?v=interview-redaction-revision-1"></script>
 </body>
 </html>

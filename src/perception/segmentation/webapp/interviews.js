@@ -5,6 +5,9 @@ let batchState = null;
 let activeJobId = '';
 let selectedTranscriptDemo = '';
 let selectedRedactionDemo = '';
+let redactionState = null;
+let redactionLoad = 0;
+let redactionSaving = null;
 let selectedSimulationId = '';
 let simulationState = null;
 let jobPollTimer = null;
@@ -20,6 +23,7 @@ let selectedObservationId = '';
 let observationsLoad = 0;
 let observationSaving = false;
 let batchLoad = 0;
+let sopLoad = 0;
 
 const assertionLabels = { present: '存在 / 已提供', absent: '明确否认', uncertain: '不确定 / 估计', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用' };
 const conceptStateLabels = { known: '已知', answered: '已知', uncertain: '不确定', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用', missing: '待补充', conflicting: '有冲突' };
@@ -76,10 +80,9 @@ function isJobRunning() {
   return ['queued', 'running'].includes(batchState?.job?.status) || Boolean(activeJobId);
 }
 
-function clearReviewPanels() {
-  simulationListLoad += 1;
-  simulationSessionLoad += 1;
+function clearSopPanels() {
   observationsLoad += 1;
+  sopLoad += 1;
   observationsState = null;
   activeSopSubstage = '';
   selectedObservationId = '';
@@ -88,6 +91,15 @@ function clearReviewPanels() {
   $('observationReviewLayout').hidden = true;
   $('observationsEmpty').hidden = false;
   $('observationSummary').textContent = '先抽取观察并复核，再生成 SOP。';
+  $('sopCandidateList').replaceChildren();
+  $('sopEditorEmpty').hidden = false;
+  $('sopReviewActions').hidden = true;
+}
+
+function clearReviewPanels() {
+  simulationListLoad += 1;
+  simulationSessionLoad += 1;
+  clearSopPanels();
   selectedTranscriptDemo = '';
   selectedRedactionDemo = '';
   selectedSimulationId = '';
@@ -100,14 +112,7 @@ function clearReviewPanels() {
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
-  $('redactionComparison').replaceChildren();
-  $('redactionComparisonEmpty').hidden = false;
-  $('redactionComparisonEmpty').textContent = '全部转写确认后，才可生成脱敏候选。';
-  $('redactionReviewActions').hidden = true;
-  $('redactionReviewMeta').hidden = true;
-  $('sopCandidateList').replaceChildren();
-  $('sopEditorEmpty').hidden = false;
-  $('sopReviewActions').hidden = true;
+  resetRedactionComparison('全部转写确认后，才可生成脱敏候选。');
   $('simulationSessionSelect').replaceChildren(new Option('暂无模拟会话', ''));
   $('simulationSessionSelect').disabled = true;
   $('refreshSimulationsBtn').disabled = true;
@@ -152,7 +157,7 @@ function selectWorkflowStage(stage, shouldScroll = true) {
   if (stage === 'simulation') {
     $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
     $('refreshSimulationsBtn').disabled = !currentBatch;
-    if (batchState?.sop_candidate_ready) loadSimulations();
+    loadSimulations();
   }
   if (shouldScroll) {
     const headerHeight = document.querySelector('.interview-body > header')?.getBoundingClientRect().height || 0;
@@ -245,8 +250,7 @@ function updateSummary() {
   $('interviewRedactBtn').textContent = batchState.redaction_pending === 0
     ? '脱敏候选已全部生成'
     : batchState.redaction_ready > 0 ? `继续生成剩余 ${batchState.redaction_pending} 份` : '生成脱敏候选';
-  $('redactionDemoSelect').disabled = batchState.redaction_ready === 0;
-  $('loadRedactionBtn').disabled = batchState.redaction_ready === 0;
+  updateRedactionActions();
   $('buildSopBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
     || (!batchState.sop_candidate_ready && !observationsState?.ready_for_sop)
@@ -302,7 +306,11 @@ function renderDemoLists() {
   } else {
     selectedRedactionDemo = '';
   }
-  select.onchange = () => { selectedRedactionDemo = select.value; loadRedaction(); };
+  select.onchange = () => {
+    if (!mayDiscardRedaction()) { select.value = selectedRedactionDemo; return; }
+    selectedRedactionDemo = select.value;
+    loadRedaction();
+  };
 }
 
 async function loadBatch(batchId, autoSelectStage = false) {
@@ -325,8 +333,9 @@ async function loadBatch(batchId, autoSelectStage = false) {
       $('sopReviewActions').hidden = true;
     }
     if (!autoSelectStage && activeWorkflowStage === 'sop') await loadSopWorkspace();
-    if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo) await loadRedaction();
-    if (!autoSelectStage && activeWorkflowStage === 'simulation' && batchState.sop_candidate_ready) await loadSimulations();
+    if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo
+      && !(isCurrentRedaction(redactionState) && (redactionState.revising || hasRedactionChanges() || redactionSaving === redactionState))) await loadRedaction();
+    if (!autoSelectStage && activeWorkflowStage === 'simulation') await loadSimulations();
     if (batchState.job?.status === 'queued' || batchState.job?.status === 'running') pollJob(batchState.job.job_id);
   } catch (error) { toast(error.message, true); }
 }
@@ -409,77 +418,149 @@ async function saveTranscript(approve) {
   } catch (error) { toast(error.message, true); }
 }
 
+function isCurrentRedaction(state) {
+  return Boolean(state && state.batch === currentBatch && state.demo === selectedRedactionDemo);
+}
+
+function hasRedactionChanges() {
+  return [...$('redactionComparison').querySelectorAll('[data-field="deidentified_text"]')]
+    .some((textarea) => textarea.value !== textarea.defaultValue);
+}
+
+function mayDiscardRedaction() {
+  if (!isCurrentRedaction(redactionState)) return true;
+  if (redactionSaving === redactionState) return false;
+  const dirty = hasRedactionChanges() || (redactionState.revising && $('redactionRevisionReason').value.trim());
+  return !dirty || window.confirm('放弃尚未保存的脱敏修订？');
+}
+
+function updateRedactionActions() {
+  const state = isCurrentRedaction(redactionState) ? redactionState : null;
+  const saving = Boolean(state && redactionSaving === state);
+  const busy = saving || isJobRunning();
+  const approved = state?.data.redaction_status === 'approved';
+  const revising = Boolean(state?.revising);
+  const editable = Boolean(state && (!approved || revising));
+  const canSave = !busy && (!revising || (hasRedactionChanges() && $('redactionRevisionReason').value.trim()));
+  const hasSamples = batchState?.batch_id === currentBatch && batchState.redaction_ready > 0;
+  $('redactionDemoSelect').disabled = !hasSamples || saving;
+  $('loadRedactionBtn').disabled = !hasSamples || saving;
+  $('reviseRedactionBtn').hidden = !approved || revising;
+  $('reviseRedactionBtn').disabled = busy;
+  $('redactionReviewActions').hidden = !editable;
+  $('redactionRevisionFields').hidden = !revising;
+  $('redactionRevisionReason').disabled = saving;
+  $('cancelRedactionRevisionBtn').hidden = !revising;
+  $('cancelRedactionRevisionBtn').disabled = saving;
+  $('saveRedactionBtn').disabled = !canSave;
+  $('approveRedactionBtn').disabled = !canSave;
+  $('approveRedactionBtn').textContent = revising ? '保存并重新确认' : '保存并确认此样本脱敏';
+  $('backToRedactionActionsBtn').hidden = !editable || state.data.segments.length < 4;
+  for (const button of $('redactionComparison').querySelectorAll('.interview-diff-edit-button')) button.disabled = saving;
+  for (const textarea of $('redactionComparison').querySelectorAll('textarea')) textarea.readOnly = saving;
+}
+
+function resetRedactionComparison(message) {
+  redactionLoad += 1;
+  redactionState = null;
+  $('redactionComparison').replaceChildren();
+  $('redactionRevisionReason').value = '';
+  $('redactionComparisonEmpty').textContent = message;
+  $('redactionComparisonEmpty').hidden = false;
+  $('redactionReviewMeta').hidden = true;
+  updateRedactionActions();
+}
+
 async function loadRedaction() {
   if (!currentBatch || !selectedRedactionDemo) return;
-  $('redactionComparison').replaceChildren();
-  $('redactionComparisonEmpty').textContent = '正在加载脱敏前后对照…';
-  $('redactionComparisonEmpty').hidden = false;
+  const batch = currentBatch;
+  const demo = selectedRedactionDemo;
+  resetRedactionComparison('正在加载脱敏前后对照…');
+  const token = redactionLoad;
+  const stillCurrent = () => token === redactionLoad && batch === currentBatch && demo === selectedRedactionDemo;
   try {
-    const data = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/redaction/${encodeURIComponent(selectedRedactionDemo)}`);
-    $('redactionComparisonEmpty').hidden = true;
-    $('redactionReviewMeta').hidden = false;
-    $('redactionReviewMeta').textContent = `当前样本脱敏复核记录：${formatReviewMeta(data.redaction_reviewer, data.redaction_reviewed_at)}`;
-    const locked = data.redaction_status === 'approved';
-    data.segments.forEach((segment) => {
-      const card = document.createElement('article');
-      card.className = 'interview-comparison-card';
-      card.dataset.segmentId = segment.segment_id;
-      const head = document.createElement('div');
-      head.className = 'interview-comparison-head';
-      head.textContent = `${segment.segment_id} · ${formatTime(segment.start_ms)} – ${formatTime(segment.end_ms)} · ${roleLabels[segment.speaker_role] || '不确定'}`;
-      const cols = document.createElement('div');
-      cols.className = 'interview-comparison-columns';
-      const original = document.createElement('div');
-      original.className = 'interview-compare-pane';
-      const originalLabel = document.createElement('strong'); originalLabel.textContent = '脱敏前（受控查看）';
-      const originalText = String(segment.original_text || '');
-      const originalDiff = document.createElement('div'); originalDiff.className = 'interview-diff-text';
-      original.append(originalLabel, originalDiff);
-      const revised = document.createElement('div');
-      revised.className = 'interview-compare-pane';
-      const revisedLabel = document.createElement('strong'); revisedLabel.textContent = '脱敏后候选（可修订）';
-      const revisedToolbar = document.createElement('div'); revisedToolbar.className = 'interview-compare-toolbar';
-      const editButton = document.createElement('button');
-      editButton.type = 'button';
-      editButton.className = 'interview-diff-edit-button';
-      editButton.textContent = '编辑候选';
-      editButton.hidden = locked;
-      const textarea = document.createElement('textarea'); textarea.rows = Math.max(2, Math.min(5, Math.ceil(String(segment.deidentified_text || '').length / 70)));
-      textarea.value = segment.deidentified_text || ''; textarea.disabled = locked; textarea.dataset.field = 'deidentified_text';
-      textarea.hidden = true;
-      const diffPreview = document.createElement('div'); diffPreview.className = 'interview-diff-preview';
-      const diffLabel = document.createElement('small'); diffLabel.textContent = '脱敏候选颜色预览';
-      const revisedDiff = document.createElement('div'); revisedDiff.className = 'interview-diff-text';
-      diffPreview.append(diffLabel, revisedDiff);
-      revisedToolbar.append(revisedLabel, editButton);
-      const updateDiff = () => {
-        const operations = textDiffOperations(originalText, textarea.value);
-        renderDiffText(originalDiff, operations, 'removed');
-        renderDiffText(revisedDiff, operations, 'added');
-      };
-      textarea.addEventListener('input', updateDiff);
-      editButton.addEventListener('click', () => {
-        const enteringEdit = textarea.hidden;
-        textarea.hidden = !enteringEdit;
-        diffPreview.hidden = enteringEdit;
-        editButton.textContent = enteringEdit ? '完成修改' : '编辑候选';
-        if (enteringEdit) textarea.focus();
-        else updateDiff();
-      });
-      updateDiff();
-      revised.append(revisedToolbar, textarea, diffPreview);
-      cols.append(original, revised); card.append(head, cols); $('redactionComparison').append(card);
-    });
-    $('redactionReviewActions').hidden = false;
-    $('saveRedactionBtn').disabled = locked || isJobRunning();
-    $('approveRedactionBtn').disabled = locked || isJobRunning();
-    $('saveRedactionBtn').textContent = locked ? '脱敏已确认' : '保存修订稿';
-    $('approveRedactionBtn').hidden = locked;
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/redaction/${encodeURIComponent(demo)}`);
+    if (!stillCurrent()) return;
+    redactionState = { batch, demo, data, revising: false };
+    renderRedaction();
   } catch (error) {
-    $('redactionComparisonEmpty').textContent = error.message;
-    $('redactionReviewMeta').hidden = true;
-    $('redactionReviewActions').hidden = true;
+    if (stillCurrent()) $('redactionComparisonEmpty').textContent = error.message;
   }
+}
+
+function renderRedaction() {
+  const { data, revising } = redactionState;
+  const approved = data.redaction_status === 'approved';
+  const locked = approved && !revising;
+  const root = $('redactionComparison');
+  root.replaceChildren();
+  $('redactionRevisionReason').value = '';
+  $('redactionComparisonEmpty').hidden = true;
+  $('redactionReviewMeta').hidden = false;
+  const reviewMeta = `${statusLabel(data.redaction_status)} · ${formatReviewMeta(data.redaction_reviewer, data.redaction_reviewed_at)}`;
+  $('redactionReviewMeta').textContent = revising ? `正在修订 · 原记录 ${reviewMeta}` : `当前样本 · ${reviewMeta}`;
+  data.segments.forEach((segment) => {
+    const card = document.createElement('article');
+    card.className = 'interview-comparison-card';
+    card.dataset.segmentId = segment.segment_id;
+    const head = document.createElement('div');
+    head.className = 'interview-comparison-head';
+    head.textContent = `${segment.segment_id} · ${formatTime(segment.start_ms)} – ${formatTime(segment.end_ms)} · ${roleLabels[segment.speaker_role] || '不确定'}`;
+    const cols = document.createElement('div');
+    cols.className = 'interview-comparison-columns';
+    const original = document.createElement('div');
+    original.className = 'interview-compare-pane';
+    const originalLabel = document.createElement('strong'); originalLabel.textContent = '脱敏前（受控查看）';
+    const originalText = String(segment.original_text || '');
+    const originalDiff = document.createElement('div'); originalDiff.className = 'interview-diff-text';
+    original.append(originalLabel, originalDiff);
+    const revised = document.createElement('div');
+    revised.className = 'interview-compare-pane';
+    const revisedLabel = document.createElement('strong');
+    revisedLabel.textContent = revising ? '脱敏后（修订中）' : approved ? '脱敏后（已确认）' : '脱敏后候选';
+    const revisedToolbar = document.createElement('div'); revisedToolbar.className = 'interview-compare-toolbar';
+    const editButton = document.createElement('button');
+    editButton.type = 'button';
+    editButton.className = 'interview-diff-edit-button';
+    editButton.textContent = '修订本段';
+    editButton.hidden = locked;
+    const textarea = document.createElement('textarea'); textarea.rows = Math.max(2, Math.min(5, Math.ceil(String(segment.deidentified_text || '').length / 70)));
+    textarea.defaultValue = segment.deidentified_text || '';
+    textarea.disabled = locked; textarea.dataset.field = 'deidentified_text';
+    textarea.setAttribute('aria-label', `修订脱敏片段 ${segment.segment_id}`);
+    textarea.hidden = true;
+    const diffPreview = document.createElement('div'); diffPreview.className = 'interview-diff-preview';
+    const diffLabel = document.createElement('small'); diffLabel.textContent = '颜色对照';
+    const revisedDiff = document.createElement('div'); revisedDiff.className = 'interview-diff-text';
+    diffPreview.append(diffLabel, revisedDiff);
+    revisedToolbar.append(revisedLabel, editButton);
+    const updateDiff = () => {
+      const operations = textDiffOperations(originalText, textarea.value);
+      renderDiffText(originalDiff, operations, 'removed');
+      renderDiffText(revisedDiff, operations, 'added');
+    };
+    textarea.addEventListener('input', () => { updateDiff(); updateRedactionActions(); });
+    editButton.addEventListener('click', () => {
+      const enteringEdit = textarea.hidden;
+      textarea.hidden = !enteringEdit;
+      diffPreview.hidden = enteringEdit;
+      editButton.textContent = enteringEdit ? '预览改动' : '修订本段';
+      if (enteringEdit) textarea.focus();
+      else updateDiff();
+    });
+    updateDiff();
+    revised.append(revisedToolbar, textarea, diffPreview);
+    cols.append(original, revised); card.append(head, cols); root.append(card);
+  });
+  updateRedactionActions();
+}
+
+function setRedactionRevision(revising) {
+  if (!isCurrentRedaction(redactionState) || redactionState.data.redaction_status !== 'approved') return;
+  if (!revising && !mayDiscardRedaction()) return;
+  redactionState.revising = revising;
+  renderRedaction();
+  $(revising ? 'redactionRevisionReason' : 'reviseRedactionBtn').focus();
 }
 
 function textDiffOperations(beforeText, afterText) {
@@ -560,17 +641,40 @@ function collectRedactionSegments() {
 }
 
 async function saveRedaction(approve) {
-  if (!selectedRedactionDemo) return;
+  const state = redactionState;
+  if (!isCurrentRedaction(state) || redactionSaving === state || isJobRunning()) return;
+  const { batch, demo, data, revising } = state;
+  if (data.redaction_status === 'approved' && !revising) return;
+  const revisionReason = $('redactionRevisionReason').value.trim();
+  if (revising && (!revisionReason || !hasRedactionChanges())) return;
+  const payload = { segments: collectRedactionSegments(), approve, expected_revision: data.redaction_revision,
+    revise_approved: revising, revision_reason: revising ? revisionReason : '' };
+  redactionSaving = state;
+  updateRedactionActions();
   try {
-    const result = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/redaction/${encodeURIComponent(selectedRedactionDemo)}`, {
+    const result = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/redaction/${encodeURIComponent(demo)}`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ segments: collectRedactionSegments(), approve }),
+      body: JSON.stringify(payload),
     });
-    toast(approve ? `${result.demo_id} 脱敏已确认` : `${result.demo_id} 脱敏修订已保存`);
-    await loadBatch(currentBatch);
-    selectedRedactionDemo = result.demo_id;
-    await loadRedaction();
-  } catch (error) { toast(error.message, true); }
+    if (batch !== currentBatch) return;
+    if (result.downstream_invalidated) {
+      clearSopPanels();
+      if (batchState?.batch_id === batch) {
+        batchState.sop_candidate_ready = false;
+        batchState.sop_review_pack_ready = false;
+        updateSummary();
+      }
+    }
+    if (state === redactionState) resetRedactionComparison('正在加载已保存的脱敏稿…');
+    const status = approve ? `${demo} 脱敏已确认` : `${demo} 修订稿已保存，待复核`;
+    toast(result.downstream_invalidated ? `${status}。已归档旧结果，请重新抽取并复核观察，再生成 SOP 草案。` : status);
+    await loadBatch(batch);
+  } catch (error) {
+    if (redactionState === state) toast(error.message, true);
+  } finally {
+    if (redactionSaving === state) redactionSaving = null;
+    updateRedactionActions();
+  }
 }
 
 function selectSopSubstage(stage) {
@@ -765,9 +869,10 @@ async function saveObservationReview(item, decision, fields) {
 async function loadSop() {
   if (!currentBatch || !batchState?.sop_candidate_ready) return;
   const batch = currentBatch;
+  const token = ++sopLoad;
   try {
     const { candidate, reviewed_count, review_pack_ready } = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop`);
-    if (batch !== currentBatch) return;
+    if (batch !== currentBatch || token !== sopLoad) return;
     $('sopEditorEmpty').hidden = true;
     $('sopReviewActions').hidden = !review_pack_ready;
     $('sopReviewProgress').textContent = review_pack_ready
@@ -775,7 +880,9 @@ async function loadSop() {
       : '评审表尚未生成，请先点击“补齐 SOP 评审表”。';
     const root = $('sopCandidateList'); root.replaceChildren();
     candidate.nodes.forEach((node) => root.append(renderSopNode(node)));
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (batch === currentBatch && token === sopLoad) toast(error.message, true);
+  }
 }
 
 function renderSopNode(node) {
@@ -1339,6 +1446,7 @@ function bindEvents() {
   });
   $('interviewRefreshBtn').addEventListener('click',()=>refreshBatches(currentBatch));
   $('interviewBatchSelect').addEventListener('change',(event)=>{
+    if (!mayDiscardRedaction()) { event.target.value = currentBatch; return; }
     currentBatch=event.target.value;
     clearReviewPanels();
     $('interviewAuthorizationConfirm').checked = false;
@@ -1351,7 +1459,15 @@ function bindEvents() {
   $('saveTranscriptBtn').addEventListener('click',()=>saveTranscript(false));
   $('approveTranscriptBtn').addEventListener('click',()=>saveTranscript(true));
   $('interviewRedactBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/redact`,{method:'POST'}));
-  $('loadRedactionBtn').addEventListener('click',()=>loadRedaction());
+  $('loadRedactionBtn').addEventListener('click',()=>{ if (mayDiscardRedaction()) loadRedaction(); });
+  $('reviseRedactionBtn').addEventListener('click',()=>setRedactionRevision(true));
+  $('cancelRedactionRevisionBtn').addEventListener('click',()=>setRedactionRevision(false));
+  $('redactionRevisionReason').addEventListener('input', updateRedactionActions);
+  $('backToRedactionActionsBtn').addEventListener('click',()=>{
+    $('redactionReviewActions').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const firstAction = $('redactionRevisionFields').hidden ? $('approveRedactionBtn') : $('redactionRevisionReason');
+    firstAction.focus({ preventScroll: true });
+  });
   $('saveRedactionBtn').addEventListener('click',()=>saveRedaction(false));
   $('approveRedactionBtn').addEventListener('click',()=>saveRedaction(true));
   $('buildSopBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`,{method:'POST'}));

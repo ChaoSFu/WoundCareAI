@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,17 @@ def _get_row(rows: list[dict[str, str]], demo_id: str) -> dict[str, str]:
     if row is None:
         raise ValueError("样本不存在。")
     return row
+
+
+def _redaction_revision(row: dict[str, str], redacted: list[dict], restricted: list[dict]) -> str:
+    revision = {
+        "status": row.get("redaction_status"),
+        "reviewer": row.get("redaction_reviewer"),
+        "reviewed_at": row.get("redaction_reviewed_at"),
+        "redacted": redacted,
+        "restricted": restricted,
+    }
+    return hashlib.sha256(json.dumps(revision, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 class InterviewWorkflowService:
@@ -227,6 +239,7 @@ class InterviewWorkflowService:
             return sum(1 for row in rows if row.get(field) == value)
         candidate_path = self._root(batch_id) / "sop_candidates" / "sop_candidate_v0.1.json"
         review_pack_path = self._root(batch_id) / "review" / "sop_review.csv"
+        redaction_approved = counts("redaction_status", "approved")
         return {
             "batch_id": batch_id,
             "file_count": len(rows),
@@ -242,10 +255,10 @@ class InterviewWorkflowService:
             "transcript_approved": counts("transcript_status", "approved"),
             "redaction_ready": counts("redaction_status", "review_pending") + counts("redaction_status", "approved"),
             "redaction_pending": sum(1 for row in rows if row.get("redaction_status", "pending") == "pending"),
-            "redaction_approved": counts("redaction_status", "approved"),
+            "redaction_approved": redaction_approved,
             "annotations_complete": counts("annotation_status", "complete"),
-            "sop_candidate_ready": candidate_path.is_file(),
-            "sop_review_pack_ready": review_pack_path.is_file(),
+            "sop_candidate_ready": redaction_approved == len(rows) and candidate_path.is_file(),
+            "sop_review_pack_ready": redaction_approved == len(rows) and review_pack_path.is_file(),
             "job": job,
             "demos": [
                 {
@@ -576,6 +589,7 @@ class InterviewWorkflowService:
             "redaction_status": row.get("redaction_status", "pending"),
             "redaction_reviewer": row.get("redaction_reviewer", ""),
             "redaction_reviewed_at": row.get("redaction_reviewed_at", ""),
+            "redaction_revision": _redaction_revision(row, redacted, restricted),
             "segments": [
                 {
                     "segment_id": public.get("segment_id"),
@@ -589,32 +603,74 @@ class InterviewWorkflowService:
             ],
         }
 
-    def save_redaction_review(self, batch_id: str, demo_id: str, segments: object, approve: bool) -> dict[str, Any]:
-        self._ensure_idle()
+    def save_redaction_review(
+        self, batch_id: str, demo_id: str, segments: object, approve: bool, *,
+        expected_revision: str | None = None, revise_approved: bool = False, revision_reason: str = "",
+    ) -> dict[str, Any]:
         if not DEMO_RE.fullmatch(demo_id) or not isinstance(segments, list):
             raise ValueError("脱敏复核内容格式无效。")
+        if not isinstance(revision_reason, str) or len(revision_reason.strip()) > 2000:
+            raise ValueError("修订原因长度不能超过 2000 字。")
+        root = self._root(batch_id)
+        with self._lock, session_write_lock(root / "review" / "redaction_review.json"):
+            self._ensure_idle()
+            return self._save_redaction_review(batch_id, demo_id, segments, approve,
+                                               expected_revision, revise_approved, revision_reason.strip())
+
+    def _save_redaction_review(
+        self, batch_id: str, demo_id: str, segments: list, approve: bool,
+        expected_revision: str | None, revise_approved: bool, revision_reason: str,
+    ) -> dict[str, Any]:
         manifest_path, rows = self._manifest(batch_id)
         row = _get_row(rows, demo_id)
         if row.get("transcript_status") != "approved":
             raise ValueError("请先完成转写复核。")
-        if row.get("redaction_status") == "approved":
-            raise ValueError("该脱敏稿已确认；如需重新处理，请创建新的批次以保留审核历史。")
+        was_approved = row.get("redaction_status") == "approved"
+        if was_approved and (not revise_approved or not revision_reason or not expected_revision):
+            raise ValueError("请使用“修订已确认稿”并填写修订原因。")
         root = self._root(batch_id)
         redacted_path = root / "redaction" / f"{demo_id}.jsonl"
         restricted_path = root / "redaction" / f"{demo_id}_restricted_review.jsonl"
         redacted, restricted = read_jsonl(redacted_path), read_jsonl(restricted_path)
+        revision = _redaction_revision(row, redacted, restricted)
+        if expected_revision is not None and revision != expected_revision:
+            raise SimulationConflict("脱敏稿已经更新，请重新加载对照后再修订。")
+        if revise_approved and not was_approved:
+            raise SimulationConflict("样本审核状态已经更新，请重新加载对照。")
         if len(segments) != len(redacted) or [x.get("segment_id") for x in redacted] != [x.get("segment_id") for x in restricted]:
             raise ValueError("片段数量或编号不一致。")
+        changed_count = 0
         for public, audit, item in zip(redacted, restricted, segments):
             if not isinstance(item, dict) or item.get("segment_id") != public.get("segment_id"):
                 raise ValueError("脱敏片段顺序或编号发生变化。")
-            text = str(item.get("deidentified_text") or "")
-            if len(text) > 20_000:
-                raise ValueError("脱敏文本过长。")
+            text = item.get("deidentified_text")
+            if not isinstance(text, str) or len(text) > 20_000:
+                raise ValueError("脱敏片段必须为不超过 20000 字的文本。")
+            changed_count += text != public.get("deidentified_text", "")
             public["deidentified_text"] = text
             public["review_status"] = "reviewed" if approve else "pending"
             audit["deidentified_text"] = text
             audit["review_status"] = "reviewed" if approve else "pending"
+        if was_approved and not changed_count:
+            raise ValueError("脱敏文本未改动，当前确认记录已保留。")
+
+        downstream = [path for path in (
+            root / "annotations" / f"{demo_id}.json",
+            root / "sop_candidates" / "sop_candidate_v0.1.json",
+            root / "review" / "sop_review.csv",
+        ) if path.is_file()]
+        archive_id = None
+        if was_approved or downstream:
+            archive_id = self._archive_redaction_revision(
+                root, row, revision, revision_reason, [redacted_path, restricted_path, *downstream], changed_count,
+            )
+            # Keep downstream jobs gated during the replacement. A failed save
+            # leaves the sample pending, with its previous files in the archive.
+            row.update(redaction_status="review_pending", redaction_reviewer="", redaction_reviewed_at="",
+                       annotation_status="pending")
+            save_manifest(manifest_path, rows)
+            for path in downstream:
+                path.unlink(missing_ok=True)
         write_jsonl(redacted_path, redacted)
         write_jsonl(restricted_path, restricted)
         if approve:
@@ -624,10 +680,45 @@ class InterviewWorkflowService:
         else:
             row["redaction_status"] = "review_pending"
         save_manifest(manifest_path, rows)
-        self._audit(batch_id, "redaction_approved" if approve else "redaction_saved", demo_id, {"segment_count": len(redacted)})
-        return {"demo_id": demo_id, "redaction_status": row.get("redaction_status"), "segment_count": len(redacted)}
+        action = "redaction_revised" if was_approved else "redaction_approved" if approve else "redaction_saved"
+        self._audit(batch_id, action, demo_id, {
+            "segment_count": len(redacted), "changed_segment_count": changed_count, "archive_id": archive_id,
+            "redaction_status": row.get("redaction_status"),
+        })
+        return {"demo_id": demo_id, "redaction_status": row.get("redaction_status"), "segment_count": len(redacted),
+                "downstream_invalidated": bool(downstream), "archive_id": archive_id}
+
+    def _archive_redaction_revision(
+        self, root: Path, row: dict[str, str], previous_revision: str, reason: str,
+        files: list[Path], changed_count: int,
+    ) -> str:
+        directory = root / "review" / "redaction_revisions"
+        secure_mkdir(directory)
+        archive = Path(tempfile.mkdtemp(prefix=f"{row['demo_id']}-", dir=directory))
+        try:
+            for path in files:
+                destination = archive / path.relative_to(root)
+                secure_mkdir(destination.parent)
+                with path.open("rb") as source, destination.open("xb") as target:
+                    os.fchmod(target.fileno(), 0o600)
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+            metadata = {
+                "demo_id": row["demo_id"], "previous_revision": previous_revision,
+                "previous_status": row.get("redaction_status"), "previous_reviewer": row.get("redaction_reviewer"),
+                "previous_reviewed_at": row.get("redaction_reviewed_at"),
+                "reason": reason, "reviewer": self.reviewer, "archived_at": _now(),
+                "changed_segment_count": changed_count, "files": [str(path.relative_to(root)) for path in files],
+            }
+            _atomic_private_write(archive / "revision.json", json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+        except Exception:
+            shutil.rmtree(archive, ignore_errors=True)
+            raise
+        return archive.name
 
     def get_sop(self, batch_id: str) -> dict[str, Any]:
+        self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         root = self._root(batch_id)
         candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
         review_path = root / "review" / "sop_review.csv"
@@ -660,6 +751,7 @@ class InterviewWorkflowService:
 
     def save_sop_reviews(self, batch_id: str, nodes: object) -> dict[str, Any]:
         self._ensure_idle()
+        self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         if not isinstance(nodes, list):
             raise ValueError("SOP 评审内容格式无效。")
         root = self._root(batch_id)

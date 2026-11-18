@@ -1569,8 +1569,12 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def save_interview_redaction(batch_id: str, demo_id: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            result = app.state.interview_workflow.save_redaction_review(
-                batch_id, demo_id, payload.get("segments"), bool(payload.get("approve"))
+            result = await run_in_threadpool(
+                app.state.interview_workflow.save_redaction_review,
+                batch_id, demo_id, payload.get("segments"), payload.get("approve") is True,
+                expected_revision=payload.get("expected_revision"),
+                revise_approved=payload.get("revise_approved") is True,
+                revision_reason=payload.get("revision_reason", ""),
             )
             return JSONResponse(result)
         except Exception as exc:

@@ -3364,6 +3364,10 @@ code {
 .interview-role-select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); }
 .interview-segment-card textarea, .interview-compare-pane textarea, .interview-sop-field input, .interview-sop-field textarea, .interview-sop-reason textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fcfdfd; font: inherit; line-height: 1.55; resize: vertical; }
 .interview-review-actions { display: flex; align-items: center; justify-content: flex-end; gap: 9px; flex-wrap: wrap; margin-top: 12px; }
+.interview-redaction-actions { padding: 12px; margin: 10px 0; border: 1px solid var(--line); border-radius: 10px; background: #f7fafb; scroll-margin-top: calc(var(--interview-header-height, 100px) + 154px); }
+.interview-redaction-actions .interview-review-actions { margin-top: 0; }
+.interview-redaction-actions [id="redactionRevisionFields"]:not([hidden]) + .interview-review-actions { margin-top: 12px; }
+.interview-redaction-back { margin-top: 12px; }
 .interview-stage-panel button:disabled { opacity: .5; cursor: not-allowed; }
 .interview-comparison-card { padding: 0; overflow: hidden; }
 .interview-comparison-head { margin: 0; padding: 9px 12px; background: #f1f5f7; }
