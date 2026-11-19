@@ -22,6 +22,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -806,13 +807,27 @@ def cmd_extract(args: argparse.Namespace) -> None:
 def cmd_build_sop(args: argparse.Namespace) -> None:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from src.perception.segmentation.interview_observations import accepted_observations
+    from src.perception.segmentation.interview_observations import _review_lock, accepted_observations
+    from src.perception.segmentation.interview_simulation_state import session_write_lock
+    from src.perception.segmentation.interview_sop import (
+        SOP_CANDIDATE, SOP_REVIEW, accepted_sop_inputs, sop_input_revision, sop_source_state,
+    )
 
     root = batch_root(args.batch_id, args.project_root)
-    out = root / "sop_candidates" / "sop_candidate_v0.1.json"
-    if out.exists():
-        raise PipelineError("已有 SOP 候选，不覆盖候选与审核来源；请使用新批次创建新版本。")
-    manifest_path, rows = manifest_for(root)
+    out = root / SOP_CANDIDATE
+    review_path = root / SOP_REVIEW
+    rebuild = getattr(args, "rebuild", False) is True
+    _, rows = manifest_for(root)
+    previous_bytes = out.read_bytes() if out.is_file() else None
+    previous_candidate = None
+    if previous_bytes is not None:
+        if not rebuild:
+            raise PipelineError("已有 SOP 候选，不覆盖候选与审核来源；过期草案可使用 --rebuild 归档重建。")
+        previous_candidate = json.loads(previous_bytes)
+        if sop_source_state(args.project_root, args.batch_id, root, previous_candidate, rows)["status"] != "stale":
+            raise PipelineError("已有来源有效的 SOP，不需要重建。")
+    elif rebuild:
+        raise PipelineError("当前草案不存在，请刷新后再生成 SOP。")
     if any(row.get("annotation_status") != "complete" for row in rows):
         missing = ", ".join(row["demo_id"] for row in rows if row.get("annotation_status") != "complete")
         raise PipelineError(f"尚未完成信息抽取：{missing}")
@@ -820,7 +835,8 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
         reviewed = accepted_observations(args.project_root, args.batch_id)
     except ValueError as exc:
         raise PipelineError(str(exc)) from exc
-    annotations = reviewed["items"]
+    annotations = accepted_sop_inputs(reviewed)
+    accepted_revision = sop_input_revision(annotations)
     accepted_concepts = {item["concept_id"] for item in annotations}
     accepted_refs = [ref for item in annotations for ref in item["evidence"]]
     evidence_index, segments_by_demo = deidentified_transcript_index(root, rows)
@@ -865,28 +881,92 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
     if not nodes:
         raise PipelineError("候选 SOP 没有任何可核验的逐字证据；未发布文件。")
     result["nodes"] = nodes
-    try:
-        latest = accepted_observations(args.project_root, args.batch_id)
-    except ValueError as exc:
-        raise PipelineError("SOP 生成期间观察审核已变化，请重新生成。") from exc
-    if latest["revision"] != reviewed["revision"] or latest["source_revision"] != reviewed["source_revision"]:
-        raise PipelineError("SOP 生成期间观察审核或来源已变化，请重新生成。")
+    new_id = uuid.uuid4().hex
     result.update({
         "protocol_id": "wound_intake_core",
-        "version": "0.1-draft",
+        "version": f"0.1-draft-{new_id[:8]}",
         "status": "draft",
         "batch_id": args.batch_id,
+        "sop_candidate_id": new_id,
         "generated_at": now_iso(),
         "source_demo_ids": [row["demo_id"] for row in rows],
         "clinical_review_required": True,
         "automation_enabled": False,
         "evidence_validation": "all node quotes matched deidentified reviewed transcript segments",
-        "observation_review_revision": reviewed["revision"],
-        "observation_source_revision": reviewed["source_revision"],
-        "concept_catalog_revision": reviewed["catalog_revision"],
+        "accepted_input_revision": accepted_revision,
     })
-    write_json_once(out, result)
+    with (session_write_lock(root / "review" / "redaction_review.json"),
+          session_write_lock(review_path), _review_lock(root)):
+        try:
+            latest = accepted_observations(args.project_root, args.batch_id)
+        except ValueError as exc:
+            raise PipelineError("SOP 生成期间观察审核已变化，请重新生成。") from exc
+        if (latest["catalog_revision"] != reviewed["catalog_revision"]
+                or sop_input_revision(accepted_sop_inputs(latest)) != accepted_revision):
+            raise PipelineError("SOP 生成期间纳入的观察或概念目录已变化，请重新生成。")
+        _, current_rows = manifest_for(root)
+        if any(row.get("redaction_status") != "approved" for row in current_rows):
+            raise PipelineError("SOP 生成期间脱敏审核已变化，请重新生成。")
+        current_bytes = out.read_bytes() if out.is_file() else None
+        if current_bytes != previous_bytes:
+            raise PipelineError("SOP 生成期间草案已变化，请刷新后重试。")
+        result.update({
+            "observation_review_revision": latest["revision"],
+            "observation_source_revision": latest["source_revision"],
+            "concept_catalog_revision": latest["catalog_revision"],
+        })
+        if previous_candidate is None:
+            write_json_once(out, result)
+        else:
+            state = sop_source_state(args.project_root, args.batch_id, root, previous_candidate, current_rows)
+            if state["status"] != "stale":
+                raise PipelineError("原草案的来源已恢复有效，已保留原评审。")
+            _replace_stale_sop(root, result, state["reason"], previous_bytes)
     print(f"候选 SOP 已生成：{out}（draft，未启用自动问诊）")
+
+
+def _replace_stale_sop(root: Path, candidate: dict[str, Any], reason: str, previous_bytes: bytes) -> None:
+    """Archive prior files under the SOP lock before replacing the active draft."""
+    from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW, SOP_REVISIONS
+
+    archive_root = root / SOP_REVISIONS
+    secure_mkdir(archive_root)
+    staging = Path(tempfile.mkdtemp(prefix=".sop-", dir=archive_root))
+    archive = archive_root / f"sop-{candidate['sop_candidate_id']}"
+    previous_files = [SOP_CANDIDATE]
+    review_path = root / SOP_REVIEW
+    had_review = review_path.is_file()
+    if had_review:
+        previous_files.append(SOP_REVIEW)
+    try:
+        for name in previous_files:
+            target = staging / name
+            secure_mkdir(target.parent)
+            with (root / name).open("rb") as source, target.open("xb") as output:
+                os.fchmod(output.fileno(), 0o600)
+                shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
+        write_json_once(staging / "revision.json", {
+            "archived_at": now_iso(), "reason": reason,
+            "superseded_by": candidate["sop_candidate_id"],
+            "archived_candidate_revision": hashlib.sha256(previous_bytes).hexdigest(),
+        })
+        staging.rename(archive)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    candidate["previous_archive_id"] = archive.name
+    try:
+        review_path.unlink(missing_ok=True)
+        write_json(root / SOP_CANDIDATE, candidate)
+    except Exception:
+        if had_review and not review_path.is_file():
+            # The active candidate is unchanged when its atomic write fails.
+            secure_write(review_path, (archive / SOP_REVIEW).read_bytes().decode("utf-8"))
+        shutil.rmtree(archive, ignore_errors=True)
+        raise
 
 
 def csv_cell(value: Any) -> str:
@@ -937,9 +1017,21 @@ def cmd_observation_review_import(args: argparse.Namespace) -> None:
 
 
 def cmd_review_pack(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_simulation_state import session_write_lock
+    from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_source_state
+
     root = batch_root(args.batch_id, args.project_root)
-    candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
-    candidate = read_json(candidate_path)
+    with session_write_lock(root / "review" / "redaction_review.json"), session_write_lock(root / SOP_REVIEW):
+        candidate = read_json(root / SOP_CANDIDATE)
+        _, rows = manifest_for(root)
+        if sop_source_state(args.project_root, args.batch_id, root, candidate, rows)["status"] == "stale":
+            raise PipelineError("草案来源已变化，请先重新生成 SOP。")
+        _write_sop_review_pack(root / SOP_REVIEW, candidate)
+
+
+def _write_sop_review_pack(out: Path, candidate: dict[str, Any]) -> None:
     rows = []
     for node in candidate.get("nodes", []):
         rows.append({
@@ -959,7 +1051,6 @@ def cmd_review_pack(args: argparse.Namespace) -> None:
         })
     if not rows:
         raise PipelineError("候选 SOP 没有可评审节点")
-    out = root / "review" / "sop_review.csv"
     if out.exists():
         raise PipelineError("SOP 评审表已存在，不覆盖已有评审记录。")
     fd, temp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
@@ -1103,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
     common_batch(p)
     p.add_argument("--llm-base-url", required=True)
     p.add_argument("--model", required=True)
+    p.add_argument("--rebuild", action="store_true", help="重新生成来源已变更的草案，并归档旧草案与评审")
     p.add_argument("--max-tokens", type=positive_int, default=6000)
     p.add_argument("--timeout", type=positive_int, default=300)
     p.set_defaults(func=cmd_build_sop)

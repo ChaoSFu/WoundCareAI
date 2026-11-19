@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-redaction-revision-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-review-consistency-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -179,14 +179,19 @@
           <div id="sopNodesWorkspace" hidden>
             <div class="interview-stage-toolbar">
               <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
-              <span id="sopDraftNotice" class="interview-inline-note">生成结果始终为 draft，不会启用自动问诊。</span>
+              <label id="sopVersionPicker" class="interview-sop-version-picker" hidden>
+                SOP 版本 <select id="sopVersionSelect"></select>
+              </label>
             </div>
+            <p id="sopDraftNotice" class="interview-inline-note" role="status">生成草案后可评审并开始模拟。</p>
             <div id="sopEditorEmpty" class="interview-empty">先完成观察复核，再生成候选 SOP。</div>
             <div id="sopCandidateList" class="interview-sop-list"></div>
             <div id="sopReviewActions" class="interview-review-actions" hidden>
-              <button id="saveSopReviewsBtn" class="primary" type="button">保存 SOP 修改与审核意见</button>
+              <button id="reloadSopReviewsBtn" type="button">重新加载评审</button>
+              <button id="saveSopReviewsBtn" class="primary" type="button" disabled>保存修改</button>
               <span id="sopReviewProgress" class="interview-inline-note"></span>
             </div>
+            <p id="sopReviewConflict" class="interview-inline-note" role="alert" hidden></p>
           </div>
         </section>
 
@@ -254,6 +259,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-redaction-revision-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-review-consistency-1"></script>
 </body>
 </html>

@@ -1544,8 +1544,13 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def save_interview_transcript(batch_id: str, demo_id: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            result = app.state.interview_workflow.save_transcript(
-                batch_id, demo_id, payload.get("segments"), bool(payload.get("approve"))
+            revision = payload.get("expected_revision")
+            if not isinstance(revision, str) or not revision:
+                raise SimulationConflict("缺少转写稿版本，请重新加载当前样本后保存。")
+            result = await run_in_threadpool(
+                app.state.interview_workflow.save_transcript,
+                batch_id, demo_id, payload.get("segments"), payload.get("approve") is True,
+                expected_revision=revision,
             )
             return JSONResponse(result)
         except Exception as exc:
@@ -1581,9 +1586,13 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             _raise_bad_request(exc)
 
     @app.post("/api/interviews/batches/{batch_id}/build-sop")
-    def build_interview_sop(batch_id: str) -> JSONResponse:
+    async def build_interview_sop(batch_id: str, request: Request) -> JSONResponse:
         try:
-            return JSONResponse({"job": app.state.interview_workflow.start_sop_build(batch_id)}, status_code=202)
+            payload = await request.json() if await request.body() else {}
+            job = await run_in_threadpool(
+                app.state.interview_workflow.start_sop_build, batch_id, rebuild=payload.get("rebuild") is True,
+            )
+            return JSONResponse({"job": job}, status_code=202)
         except Exception as exc:
             _raise_bad_request(exc)
 
@@ -1615,9 +1624,9 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             _raise_bad_request(exc)
 
     @app.get("/api/interviews/batches/{batch_id}/sop")
-    def get_interview_sop(batch_id: str) -> JSONResponse:
+    def get_interview_sop(batch_id: str, archive_id: str | None = None) -> JSONResponse:
         try:
-            return JSONResponse(app.state.interview_workflow.get_sop(batch_id))
+            return JSONResponse(app.state.interview_workflow.get_sop(batch_id, archive_id=archive_id))
         except Exception as exc:
             _raise_bad_request(exc)
 
@@ -1625,7 +1634,14 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def save_interview_sop_reviews(batch_id: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            return JSONResponse(app.state.interview_workflow.save_sop_reviews(batch_id, payload.get("nodes")))
+            revision = payload.get("expected_revision")
+            if not isinstance(revision, str) or not revision:
+                raise SimulationConflict("缺少 SOP 评审版本，请重新加载评审后保存。")
+            result = await run_in_threadpool(
+                app.state.interview_workflow.save_sop_reviews,
+                batch_id, payload.get("nodes"), expected_revision=revision,
+            )
+            return JSONResponse(result)
         except Exception as exc:
             _raise_bad_request(exc)
 

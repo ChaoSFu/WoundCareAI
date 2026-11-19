@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from .interview_simulation_state import (
     evidence_for_item, progress_fields, request_fingerprint, session_write_lock, valid_fact_value,
 )
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
+from .interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_source_state
 
 from scripts.interviews.offline_sop_pipeline import (
     batch_root,
@@ -97,6 +99,62 @@ def _redaction_revision(row: dict[str, str], redacted: list[dict], restricted: l
         "restricted": restricted,
     }
     return hashlib.sha256(json.dumps(revision, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _transcript_revision(batch_id: str, row: dict[str, str], segments: list[dict[str, Any]]) -> str:
+    content = {
+        "batch_id": batch_id,
+        "demo_id": row["demo_id"],
+        "audio_path": row.get("audio_path"),
+        "audio_sha256": row.get("sha256"),
+        "status": row.get("transcript_status"),
+        "reviewer": row.get("transcript_reviewer"),
+        "reviewed_at": row.get("transcript_reviewed_at"),
+        "segments": segments,
+    }
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _sop_review_revision(candidate_bytes: bytes, review_bytes: bytes) -> str:
+    # Hash the two inputs separately so their boundary cannot shift.
+    candidate_digest = hashlib.sha256(candidate_bytes).digest()
+    review_digest = hashlib.sha256(review_bytes).digest()
+    return hashlib.sha256(candidate_digest + review_digest).hexdigest()
+
+
+def _sop_review_fields(node: dict[str, Any]) -> dict[str, Any]:
+    fields = ("question_intent", "candidate_question", "trigger_hypothesis", "next_step_hypothesis")
+    values = {key: node.get(key) if node.get(key) is not None else "" for key in fields}
+    concepts = node.get("concept_ids")
+    if concepts is None:
+        concepts = []
+    if isinstance(concepts, str):
+        concepts = [concept.strip() for concept in concepts.split(",") if concept.strip()]
+    elif isinstance(concepts, list):
+        concepts = [concept.strip() if isinstance(concept, str) else concept for concept in concepts]
+    values["concept_ids"] = concepts
+    return values
+
+
+def _validate_reviewed_sop_node(
+    question_id: str, edited: dict[str, Any], current: dict[str, Any], registered: set[str],
+) -> None:
+    question = edited["candidate_question"]
+    if not isinstance(question, str) or not question.strip() or len(question.strip()) > 1500:
+        raise ValueError(f"{question_id} 的候选问法必须为 1 至 1500 字。")
+    if any(not isinstance(edited[key], str) for key in ("question_intent", "trigger_hypothesis", "next_step_hypothesis")):
+        raise ValueError(f"{question_id} 的问题意图和假设必须为文本。")
+    concepts = edited["concept_ids"]
+    if not isinstance(concepts, list) or not concepts:
+        raise ValueError(f"{question_id} 请选择至少一个概念。")
+    existing = current["concept_ids"] if isinstance(current["concept_ids"], list) else []
+    for concept in concepts:
+        if not isinstance(concept, str) or not CONCEPT_ID_RE.fullmatch(concept) or concept.lower() == "unknown":
+            raise ValueError(f"{question_id} 含有无效的概念编号，请从概念目录选择。")
+        if concept not in registered and concept not in existing:
+            raise ValueError(f"{question_id} 含有未登记的新概念，请从概念目录选择。")
+    if len(set(concepts)) != len(concepts):
+        raise ValueError(f"{question_id} 的概念不能重复。")
 
 
 class InterviewWorkflowService:
@@ -230,15 +288,24 @@ class InterviewWorkflowService:
                 rows = _read_manifest(child / "corpus_manifest.csv")
             except Exception:
                 continue
-            result.append(self._summary(child.name, rows))
+            result.append({"batch_id": child.name, "file_count": len(rows), "job": self._load_job(child.name)})
         return result
 
     def _summary(self, batch_id: str, rows: list[dict[str, str]]) -> dict[str, Any]:
         job = self._load_job(batch_id)
         def counts(field: str, value: str) -> int:
             return sum(1 for row in rows if row.get(field) == value)
-        candidate_path = self._root(batch_id) / "sop_candidates" / "sop_candidate_v0.1.json"
-        review_pack_path = self._root(batch_id) / "review" / "sop_review.csv"
+        root = self._root(batch_id)
+        candidate_path = root / SOP_CANDIDATE
+        review_pack_path = root / SOP_REVIEW
+        candidate_exists = candidate_path.is_file()
+        source_state = {"status": "missing", "reason": ""}
+        if candidate_exists:
+            try:
+                candidate = json.loads(candidate_path.read_bytes())
+                source_state = sop_source_state(self.project_root, batch_id, root, candidate, rows)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                source_state = {"status": "stale", "reason": "草案文件当前无法核对。"}
         redaction_approved = counts("redaction_status", "approved")
         return {
             "batch_id": batch_id,
@@ -257,8 +324,13 @@ class InterviewWorkflowService:
             "redaction_pending": sum(1 for row in rows if row.get("redaction_status", "pending") == "pending"),
             "redaction_approved": redaction_approved,
             "annotations_complete": counts("annotation_status", "complete"),
-            "sop_candidate_ready": redaction_approved == len(rows) and candidate_path.is_file(),
-            "sop_review_pack_ready": redaction_approved == len(rows) and review_pack_path.is_file(),
+            "sop_candidate_exists": candidate_exists,
+            "sop_candidate_ready": source_state["status"] in {"current", "legacy"},
+            "sop_needs_rebuild": source_state["status"] == "stale",
+            "sop_stale_reason": source_state["reason"],
+            "sop_provenance_status": source_state["status"],
+            "sop_archive_count": len(sop_archive_paths(root)),
+            "sop_review_pack_ready": candidate_exists and review_pack_path.is_file(),
             "job": job,
             "demos": [
                 {
@@ -373,18 +445,22 @@ class InterviewWorkflowService:
         manifest_path, rows = self._manifest(batch_id)
         if not rows:
             raise ValueError("批次中没有音频样本。")
-        if any(row.get("transcript_status") == "approved" for row in rows):
-            raise ValueError("该批次已有转写确认记录，不能重新转写；请检查任务状态或新建批次。")
-        if any(row.get("asr_status", "pending") not in {"pending", "complete"} for row in rows):
+        pending_rows = [row for row in rows if row.get("transcript_status") != "approved"]
+        if any(row.get("asr_status", "pending") not in {"pending", "complete"} for row in pending_rows):
             raise ValueError("批次中存在异常转写状态，请先检查清单。")
         root = self._root(batch_id)
+        missing_approved = [
+            row["demo_id"] for row in rows if row.get("transcript_status") == "approved"
+            and not (root / "transcripts" / f"{row['demo_id']}.jsonl").is_file()
+        ]
+        if missing_approved:
+            raise ValueError(f"已确认的校对稿文件缺失，请从备份恢复：{', '.join(missing_approved)}。")
         steps: list[tuple[str, list[str], str | None]] = []
         base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
-        missing_asr = any(
-            row.get("asr_status") != "complete"
+        missing_asr = [
+            row["demo_id"] for row in pending_rows if row.get("asr_status") != "complete"
             or not (root / "asr" / f"{row['demo_id']}.jsonl").is_file()
-            for row in rows
-        )
+        ]
         if missing_asr:
             transcribe = [
                 "transcribe", *base,
@@ -395,8 +471,12 @@ class InterviewWorkflowService:
             ]
             if self.asr_backend == "qwen3-asr":
                 transcribe.extend(["--aligner-dir", self.aligner_model_dir])
-            steps.append(("批量音频转写", transcribe, self.asr_python))
-        for row in rows:
+            if len(missing_asr) == len(rows):
+                steps.append(("批量音频转写", transcribe, self.asr_python))
+            else:
+                steps.extend((f"补转写 {demo_id}", [*transcribe, "--demo-id", demo_id], self.asr_python)
+                             for demo_id in missing_asr)
+        for row in pending_rows:
             demo_id = row["demo_id"]
             transcript_path = root / "transcripts" / f"{demo_id}.jsonl"
             if not transcript_path.is_file():
@@ -404,7 +484,7 @@ class InterviewWorkflowService:
         if not steps:
             raise ValueError("本批转写稿已生成，请在下方逐条校对并确认。")
         changed = False
-        for row in rows:
+        for row in pending_rows:
             if row.get("authorization_status") != "approved":
                 row["authorization_status"] = "approved"
                 row["authorization_reviewer"] = self.reviewer
@@ -438,22 +518,37 @@ class InterviewWorkflowService:
         ]
         return self._start_job(batch_id, "redaction", steps)
 
-    def start_sop_build(self, batch_id: str) -> dict[str, Any]:
+    def _sop_source_state(self, batch_id: str, root: Path, candidate: dict[str, Any]) -> dict[str, str]:
+        return sop_source_state(self.project_root, batch_id, root, candidate, self._manifest(batch_id)[1])
+
+    def start_sop_build(self, batch_id: str, *, rebuild: bool = False) -> dict[str, Any]:
         _, rows = self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         root = self._root(batch_id)
-        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
-        review_path = root / "review" / "sop_review.csv"
-        if candidate_path.exists() and review_path.exists():
-            raise ValueError("该批次已有 SOP 候选，系统不会覆盖候选和评审意见。请先导出归档，或使用新批次创建新版本。")
+        candidate_path = root / SOP_CANDIDATE
+        review_path = root / SOP_REVIEW
         if candidate_path.exists():
-            return self._start_job(batch_id, "sop", [("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python)])
+            candidate = read_json(candidate_path)
+            source_state = sop_source_state(self.project_root, batch_id, root, candidate, rows)
+            if source_state["status"] == "stale":
+                if not rebuild:
+                    raise ValueError("草案来源已变更，请选择“重新生成 SOP”以归档旧草案和评审。")
+            elif rebuild or review_path.exists():
+                raise ValueError("该批次已有来源有效的 SOP 候选。")
+            else:
+                return self._start_job(batch_id, "sop", [
+                    ("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python),
+                ])
+        elif rebuild:
+            raise ValueError("当前草案已变化，请刷新页面后再生成 SOP。")
         observations = self.get_observations(batch_id)
         if not observations["ready_for_sop"]:
             raise ValueError("请先抽取并完成观察复核，映射概念后再生成 SOP；至少保留一条已接受观察。")
         base_url, model = self._llm_settings()
         base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
+        build_flags = ["--rebuild"] if rebuild else []
         return self._start_job(batch_id, "sop", [
-            ("生成 SOP 候选", ["build-sop", *base, "--llm-base-url", base_url, "--model", model], self.asr_python),
+            ("重新生成 SOP 候选" if rebuild else "生成 SOP 候选",
+             ["build-sop", *base, *build_flags, "--llm-base-url", base_url, "--model", model], self.asr_python),
             ("生成临床评审表", ["review-pack", *base], self.asr_python),
         ])
 
@@ -507,6 +602,7 @@ class InterviewWorkflowService:
         return {
             "demo_id": demo_id,
             "transcript_status": row.get("transcript_status", "pending"),
+            "transcript_revision": _transcript_revision(batch_id, row, segments),
             "transcript_reviewer": row.get("transcript_reviewer", ""),
             "transcript_reviewed_at": row.get("transcript_reviewed_at", ""),
             "segments": segments,
@@ -523,15 +619,30 @@ class InterviewWorkflowService:
             raise ValueError("音频文件不存在。")
         return path
 
-    def save_transcript(self, batch_id: str, demo_id: str, segments: object, approve: bool) -> dict[str, Any]:
-        self._ensure_idle()
+    def save_transcript(
+        self, batch_id: str, demo_id: str, segments: object, approve: bool, *,
+        expected_revision: str | None = None,
+    ) -> dict[str, Any]:
         if not DEMO_RE.fullmatch(demo_id) or not isinstance(segments, list):
             raise ValueError("转写复核内容格式无效。")
+        root = self._root(batch_id)
+        # Both review stages update the same batch manifest.
+        with self._lock, session_write_lock(root / "review" / "redaction_review.json"):
+            self._ensure_idle()
+            return self._save_transcript(batch_id, demo_id, segments, approve, expected_revision)
+
+    def _save_transcript(
+        self, batch_id: str, demo_id: str, segments: list, approve: bool, expected_revision: str | None,
+    ) -> dict[str, Any]:
         manifest_path, rows = self._manifest(batch_id)
         row = _get_row(rows, demo_id)
+        root = self._root(batch_id)
+        transcript_path = root / "transcripts" / f"{demo_id}.jsonl"
+        if expected_revision is not None:
+            if not transcript_path.is_file() or expected_revision != _transcript_revision(batch_id, row, read_jsonl(transcript_path)):
+                raise SimulationConflict("转写稿已更新或与当前样本不匹配，请重新打开该样本再操作，当前编辑未写入。")
         if row.get("transcript_status") == "approved":
             raise ValueError("该转写已确认；如需重新修改，请先创建新的语料批次以保留审核历史。")
-        root = self._root(batch_id)
         original = read_jsonl(root / "asr" / f"{demo_id}.jsonl")
         if len(segments) != len(original):
             raise ValueError("片段数量发生变化，请保留所有原始片段。")
@@ -561,14 +672,17 @@ class InterviewWorkflowService:
         if approve and not any(item["raw_text"] for item in normalized):
             raise ValueError("校对稿为空，不能确认。")
         normalized.sort(key=lambda item: int(item["segment_id"].rsplit("s", 1)[-1]))
-        write_jsonl(root / "transcripts" / f"{demo_id}.jsonl", normalized)
+        write_jsonl(transcript_path, normalized)
         if approve:
             row["transcript_status"] = "approved"
             row["transcript_reviewer"] = self.reviewer
             row["transcript_reviewed_at"] = _now()
         save_manifest(manifest_path, rows)
         self._audit(batch_id, "transcript_approved" if approve else "transcript_saved", demo_id, {"segment_count": len(normalized)})
-        return {"demo_id": demo_id, "transcript_status": row.get("transcript_status"), "segment_count": len(normalized)}
+        return {
+            "demo_id": demo_id, "transcript_status": row.get("transcript_status"), "segment_count": len(normalized),
+            "transcript_revision": _transcript_revision(batch_id, row, normalized),
+        }
 
     def get_redaction_comparison(self, batch_id: str, demo_id: str) -> dict[str, Any]:
         if not DEMO_RE.fullmatch(demo_id):
@@ -717,19 +831,32 @@ class InterviewWorkflowService:
             raise
         return archive.name
 
-    def get_sop(self, batch_id: str) -> dict[str, Any]:
-        self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
+    def get_sop(self, batch_id: str, archive_id: str | None = None) -> dict[str, Any]:
+        self._manifest(batch_id)
         root = self._root(batch_id)
-        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
-        review_path = root / "review" / "sop_review.csv"
-        if not candidate_path.is_file():
-            raise ValueError("当前批次尚未生成 SOP 候选。")
-        candidate = read_json(candidate_path)
+        with session_write_lock(root / "review" / "redaction_review.json"), session_write_lock(root / SOP_REVIEW):
+            paths = sop_archive_paths(root)
+            archives = sop_archive_metadata(paths)
+            archive = paths.get(archive_id) if archive_id is not None else None
+            if archive_id is not None and archive is None:
+                raise ValueError("SOP 归档不存在。")
+            directory = archive or root
+            candidate_path = directory / SOP_CANDIDATE
+            review_path = directory / SOP_REVIEW
+            candidate_bytes = candidate_path.read_bytes() if candidate_path.is_file() else b""
+            review_bytes = review_path.read_bytes() if review_path.is_file() else b""
+            candidate = json.loads(candidate_bytes) if candidate_bytes else None
+            if candidate is None:
+                source_state = {"status": "missing", "reason": ""}
+            elif archive is not None:
+                source_state = {"status": "archived", "reason": ""}
+            else:
+                source_state = self._sop_source_state(batch_id, root, candidate)
         review_by_id: dict[str, dict[str, str]] = {}
-        if review_path.is_file():
-            with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
-                review_by_id = {row.get("question_id", ""): row for row in csv.DictReader(handle)}
-        for node in candidate.get("nodes", []):
+        if review_bytes:
+            review_by_id = {row.get("question_id", ""): row
+                            for row in csv.DictReader(io.StringIO(review_bytes.decode("utf-8-sig"), newline=""))}
+        for node in (candidate or {}).get("nodes", []):
             review = review_by_id.get(node.get("question_id", ""), {})
             edit_text = review.get("clinician_edit", "")
             if review.get("decision") in {"edit", "approve"} and edit_text:
@@ -746,79 +873,121 @@ class InterviewWorkflowService:
         return {
             "candidate": candidate,
             "reviewed_count": sum(bool(v.get("decision")) for v in review_by_id.values()),
-            "review_pack_ready": review_path.is_file(),
+            "review_pack_ready": bool(review_bytes),
+            "review_revision": _sop_review_revision(candidate_bytes, review_bytes),
+            "concepts": load_concept_catalog(self.project_root)["concepts"],
+            "provenance_status": source_state["status"],
+            "needs_rebuild": source_state["status"] == "stale",
+            "stale_reason": source_state["reason"],
+            "archives": archives,
+            "archive_id": archive_id,
         }
 
-    def save_sop_reviews(self, batch_id: str, nodes: object) -> dict[str, Any]:
+    def save_sop_reviews(
+        self, batch_id: str, nodes: object, *, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
         self._ensure_idle()
-        self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         if not isinstance(nodes, list):
             raise ValueError("SOP 评审内容格式无效。")
         root = self._root(batch_id)
-        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
         review_path = root / "review" / "sop_review.csv"
-        if not candidate_path.is_file() or not review_path.is_file():
-            raise ValueError("SOP 候选或评审表不存在。")
-        candidate = read_json(candidate_path)
-        candidate_by_id = {node.get("question_id"): node for node in candidate.get("nodes", [])}
-        with review_path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            fieldnames = list(reader.fieldnames or [])
-            rows = list(reader)
-        payload_by_id = {str(item.get("question_id") or ""): item for item in nodes if isinstance(item, dict)}
-        if set(payload_by_id) != set(candidate_by_id):
-            raise ValueError("评审节点与 SOP 候选不一致。")
-        valid_decisions = {"", "approve", "edit", "reject"}
-        fields = ("question_intent", "candidate_question", "concept_ids", "trigger_hypothesis", "next_step_hypothesis")
-        for row in rows:
-            question_id = row.get("question_id", "")
-            item = payload_by_id[question_id]
-            decision = str(item.get("decision") or "").strip().lower()
-            reason = str(item.get("reason") or "").strip()
-            if decision not in valid_decisions:
+        # Match the lock order used when an upstream change archives this draft.
+        with session_write_lock(root / "review" / "redaction_review.json"), session_write_lock(review_path):
+            return self._save_sop_reviews(batch_id, root, review_path, nodes, expected_revision)
+
+    def _save_sop_reviews(
+        self, batch_id: str, root: Path, review_path: Path, nodes: list, expected_revision: str | None,
+    ) -> dict[str, Any]:
+        self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
+        candidate_path = root / "sop_candidates" / "sop_candidate_v0.1.json"
+        try:
+            candidate_bytes = candidate_path.read_bytes()
+            review_bytes = review_path.read_bytes()
+        except FileNotFoundError:
+            if expected_revision is not None:
+                raise SimulationConflict("SOP 草案或评审表已变化，请刷新后再提交。") from None
+            raise ValueError("SOP 候选或评审表不存在。") from None
+        revision = _sop_review_revision(candidate_bytes, review_bytes)
+        if expected_revision is not None and revision != expected_revision:
+            raise SimulationConflict("SOP 草案或评审已更新，请重新加载后核对本次修改。")
+        candidate = json.loads(candidate_bytes)
+        source_state = self._sop_source_state(batch_id, root, candidate)
+        if source_state["status"] == "stale":
+            raise SimulationConflict("SOP 来源已变化，请刷新并重新生成草案后再评审。")
+        candidate_nodes = candidate.get("nodes", [])
+        candidate_by_id = {node["question_id"]: node for node in candidate_nodes}
+        reader = csv.DictReader(io.StringIO(review_bytes.decode("utf-8-sig"), newline=""))
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+        rows_by_id = {row.get("question_id", ""): row for row in rows}
+        if len(candidate_by_id) != len(candidate_nodes) or len(rows_by_id) != len(rows) or set(rows_by_id) != set(candidate_by_id):
+            raise ValueError("SOP 评审表与当前草案的节点不一致。")
+
+        changes: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        registered = {item["concept_id"] for item in load_concept_catalog(self.project_root)["concepts"]}
+        for item in nodes:
+            question_id = item.get("question_id") if isinstance(item, dict) else None
+            if not isinstance(question_id, str) or question_id not in rows_by_id or question_id in seen_ids:
+                raise ValueError("评审节点无效、重复或不属于当前 SOP 草案。")
+            seen_ids.add(question_id)
+            row = rows_by_id[question_id]
+            previous_decision = row.get("decision") or ""
+            previous_reason = row.get("reason") or ""
+            decision = item.get("decision", previous_decision)
+            reason = item.get("reason", previous_reason)
+            if not isinstance(decision, str) or decision.strip().lower() not in {"", "approve", "edit", "reject"}:
                 raise ValueError(f"{question_id} 的评审决策无效。")
-            if decision in {"edit", "reject"} and not reason:
-                raise ValueError(f"{question_id} 选择修改或驳回时需要填写依据。")
-            edited = {
-                key: item.get(key, candidate_by_id[question_id].get(key))
-                for key in fields
-            }
-            if not isinstance(edited["concept_ids"], list):
-                edited["concept_ids"] = [part.strip() for part in str(edited["concept_ids"] or "").split(",") if part.strip()]
+            if not isinstance(reason, str) or len(reason.strip()) > 2000:
+                raise ValueError(f"{question_id} 的评审依据不能超过 2000 字。")
+            decision, reason = decision.strip().lower(), reason.strip()
+
             current_values = dict(candidate_by_id[question_id])
-            try:
-                previous_edit = json.loads(row.get("clinician_edit") or "{}")
+            if previous_decision in {"edit", "approve"}:
+                try:
+                    previous_edit = json.loads(row.get("clinician_edit") or "{}")
+                except json.JSONDecodeError:
+                    previous_edit = None
                 if isinstance(previous_edit, dict):
                     current_values.update(previous_edit)
-            except json.JSONDecodeError:
-                pass
-            changed = any(edited[key] != current_values.get(key) for key in fields)
-            if changed and decision != "edit":
+            current = _sop_review_fields(current_values)
+            edited = _sop_review_fields({**current, **item})
+            fields_changed = edited != current
+            if not fields_changed and decision == previous_decision and reason == previous_reason:
+                continue
+            if decision in {"edit", "reject"} and not reason:
+                raise ValueError(f"{question_id} 选择修改或驳回时需要填写依据。")
+            if fields_changed and decision != "edit":
                 raise ValueError(f"{question_id} 修改了候选内容，请将决策设为“修改”并填写依据。")
-            row["decision"] = decision
+            if decision != "reject":
+                _validate_reviewed_sop_node(question_id, edited, current, registered)
+
             if decision == "edit":
                 row["clinician_edit"] = json.dumps(edited, ensure_ascii=False)
-            elif not row.get("clinician_edit"):
+            elif decision == "approve" and previous_decision not in {"edit", "approve"}:
                 row["clinician_edit"] = ""
+            row["decision"] = decision
             row["reason"] = reason
             row["reviewer"] = self.reviewer if decision else ""
             row["reviewed_at"] = _now() if decision else ""
-        fd, temporary = tempfile.mkstemp(prefix=f".{review_path.name}.", dir=review_path.parent)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(rows)
-                handle.flush()
-                os.fsync(handle.fileno())
-            Path(temporary).replace(review_path)
-        except Exception:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+            changes.append({"question_id": question_id, "previous_decision": previous_decision, "decision": decision})
+
         reviewed_count = sum(bool(row.get("decision")) for row in rows)
-        self._audit(batch_id, "sop_reviews_saved", details={"reviewed_count": reviewed_count, "node_count": len(rows)})
-        return {"reviewed_count": reviewed_count, "node_count": len(rows)}
+        if changes:
+            for name in ("decision", "clinician_edit", "reason", "reviewer", "reviewed_at"):
+                if name not in fieldnames:
+                    fieldnames.append(name)
+            output = io.StringIO(newline="")
+            writer = csv.DictWriter(output, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+            content = "\ufeff" + output.getvalue()
+            _atomic_private_write(review_path, content)
+            revision = _sop_review_revision(candidate_bytes, content.encode("utf-8"))
+            self._audit(batch_id, "sop_reviews_saved", details={
+                "reviewed_count": reviewed_count, "node_count": len(rows), "changes": changes, "review_revision": revision,
+            })
+        return {"reviewed_count": reviewed_count, "node_count": len(rows), "review_revision": revision}
 
     def _simulation_dir(self, batch_id: str) -> Path:
         return self._root(batch_id) / "review" / "simulations"
@@ -926,11 +1095,17 @@ class InterviewWorkflowService:
 
     def start_simulation(self, batch_id: str) -> dict[str, Any]:
         sop = self.get_sop(batch_id)
+        if sop.get("needs_rebuild"):
+            raise ValueError(f"草案来源已变化，请重新生成 SOP 后开始新模拟。{sop['stale_reason']}")
         candidate = sop.get("candidate")
         if not isinstance(candidate, dict):
             raise ValueError("当前批次没有有效的 SOP 候选。")
         snapshot = self._simulation_question_snapshot(candidate)
+        if candidate.get("sop_candidate_id"):
+            snapshot["sop_candidate_id"] = candidate["sop_candidate_id"]
         catalog = load_concept_catalog(self.project_root)
+        if candidate.get("concept_catalog_revision") and candidate["concept_catalog_revision"] != catalog["revision"]:
+            raise ValueError("标准概念目录已更改，请重新生成 SOP 后开始新模拟。")
         canonical_snapshot = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         protocol_revision = hashlib.sha256(canonical_snapshot.encode("utf-8")).hexdigest()
         config = self.llm_config

@@ -1,0 +1,181 @@
+"""SOP sources and archived drafts for the interview workbench."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .interview_observations import get_observations
+
+
+SOP_CANDIDATE = Path("sop_candidates/sop_candidate_v0.1.json")
+SOP_REVIEW = Path("review/sop_review.csv")
+SOP_REVISIONS = Path("review/sop_revisions")
+REDACTION_REVISIONS = Path("review/redaction_revisions")
+_OBSERVATION_FIELDS = (
+    "observation_id", "demo_id", "kind", "concept_id", "observation", "question_intent",
+    "answer_type", "directness", "source_type", "assertion_status", "effective_time", "value",
+    "unit", "evidence",
+)
+_ACCEPTED_DECISIONS = {"approve", "edit"}
+
+
+def accepted_sop_inputs(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use only reviewed source content, excluding mutable audit information."""
+    accepted = [
+        {field: item.get(field) for field in _OBSERVATION_FIELDS}
+        for item in state["items"]
+        if item.get("review", {}).get("decision") in _ACCEPTED_DECISIONS
+        and item.get("source_approved") and item.get("evidence_valid") and item.get("concept_registered")
+    ]
+    return sorted(accepted, key=lambda item: item["observation_id"])
+
+
+def sop_input_revision(accepted: list[dict[str, Any]]) -> str:
+    payload = json.dumps(accepted, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    result = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(result, dict):
+        raise ValueError("SOP 文件内容无效。")
+    return result
+
+
+def _legacy_refs(nodes: list[dict[str, Any]]) -> list[dict[str, str]]:
+    refs = []
+    for node in nodes:
+        for ref in node.get("evidence") or []:
+            if isinstance(ref, dict) and all(isinstance(ref.get(key), str) and ref[key].strip()
+                                              for key in ("demo_id", "segment_id", "quote")):
+                refs.append(ref)
+    return refs
+
+
+def _find_legacy_source_change(
+    project_root: Path, batch_id: str, root: Path, candidate: dict[str, Any], demo_ids: set[str],
+) -> str:
+    nodes = [node for node in candidate.get("nodes", []) if isinstance(node, dict)]
+    refs = _legacy_refs(nodes)
+    cited_ids = {observation_id for node in nodes for observation_id in node.get("source_observation_ids", [])
+                 if isinstance(observation_id, str)}
+    text_by_demo: dict[str, dict[str, str]] = {}
+    for ref in refs:
+        demo = ref["demo_id"]
+        if demo not in demo_ids:
+            return "旧草案引用的样本已不在批次中。"
+        if demo not in text_by_demo:
+            path = root / "redaction" / f"{demo}.jsonl"
+            try:
+                segments = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                text_by_demo[demo] = {segment["segment_id"]: segment.get("deidentified_text", "") for segment in segments}
+            except (OSError, ValueError, KeyError, TypeError):
+                return "旧草案引用的脱敏材料已无法核对。"
+        if ref["quote"] not in text_by_demo[demo].get(ref["segment_id"], ""):
+            return "旧草案的引用与当前脱敏材料不一致。"
+
+    if not (refs or cited_ids) or not (root / "review" / "observation_reviews.json").is_file():
+        return ""
+
+    def timestamp(value: Any) -> float | None:
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except (TypeError, ValueError):
+            return None
+
+    generated = timestamp(candidate.get("generated_at"))
+    state = get_observations(project_root, batch_id)
+    items_by_id = {item["observation_id"]: item for item in state["items"]}
+    matching_ids = cited_ids | {
+        item["observation_id"] for item in state["items"] if any(
+            existing.get("demo_id") == ref["demo_id"] and existing.get("segment_id") == ref["segment_id"]
+            and isinstance(existing.get("quote"), str)
+            and (existing["quote"] in ref["quote"] or ref["quote"] in existing["quote"])
+            for existing in (item.get("evidence") or []) if isinstance(existing, dict) for ref in refs
+        )
+    }
+    for event in state.get("history", []):
+        observation_id = event.get("observation_id")
+        decision = event.get("decision")
+        if observation_id not in matching_ids or decision not in {"edit", "reject"}:
+            continue
+        reviewed = timestamp(event.get("reviewed_at"))
+        if generated is not None and reviewed is not None and reviewed < generated:
+            continue
+        previous = event.get("previous") or {}
+        if decision == "reject" and previous.get("decision") == "reject":
+            continue
+        if decision == "edit":
+            original = items_by_id.get(observation_id, {}).get("original_observation", {})
+            earlier = previous.get("edited", original)
+            updated = (event.get("updated") or {}).get("edited", {})
+            if previous.get("decision") != "reject" and earlier == updated:
+                continue
+        return "旧草案引用的观察已被修订或排除。"
+    return ""
+
+
+def sop_source_state(
+    project_root: Path, batch_id: str, root: Path, candidate: dict[str, Any], rows: list[dict[str, str]],
+) -> dict[str, str]:
+    if not rows or any(row.get("redaction_status") != "approved" for row in rows):
+        return {"status": "stale", "reason": "批次仍有脱敏稿待确认。"}
+
+    fields = ("observation_review_revision", "observation_source_revision", "concept_catalog_revision")
+    if not any(key in candidate for key in (*fields, "accepted_input_revision")):
+        try:
+            reason = _find_legacy_source_change(project_root, batch_id, root, candidate,
+                                                {row["demo_id"] for row in rows})
+        except (OSError, ValueError, TypeError, KeyError):
+            reason = "暂时无法核对旧草案引用的观察。"
+        return {"status": "stale", "reason": reason} if reason else {"status": "legacy", "reason": ""}
+
+    try:
+        state = get_observations(project_root, batch_id)
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"status": "stale", "reason": "暂时无法核对草案的观察来源。"}
+    if candidate.get("concept_catalog_revision") != state["catalog_revision"]:
+        return {"status": "stale", "reason": "标准概念目录已更改。"}
+    if candidate.get("accepted_input_revision"):
+        if candidate["accepted_input_revision"] != sop_input_revision(accepted_sop_inputs(state)):
+            return {"status": "stale", "reason": "草案纳入的观察内容或来源已更改。"}
+    elif (candidate.get("observation_source_revision") != state["source_revision"]
+          or candidate.get("observation_review_revision") != state["revision"]
+          or not state["ready_for_sop"]):
+        # Drafts created before semantic fingerprints stored only batch revisions.
+        return {"status": "stale", "reason": "草案记录的观察来源或复核版本已更改。"}
+    return {"status": "current", "reason": ""}
+
+
+def sop_archive_paths(root: Path) -> dict[str, Path]:
+    paths = {}
+    for directory in (SOP_REVISIONS, REDACTION_REVISIONS):
+        archive_root = root / directory
+        if archive_root.is_dir():
+            for path in archive_root.iterdir():
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", path.name) and (path / SOP_CANDIDATE).is_file():
+                    paths[path.name] = path
+    return paths
+
+
+def sop_archive_metadata(paths: dict[str, Path]) -> list[dict[str, Any]]:
+    archives = []
+    for archive_id, path in paths.items():
+        try:
+            metadata = _read_json(path / "revision.json")
+            candidate = _read_json(path / SOP_CANDIDATE)
+        except (OSError, ValueError):
+            continue
+        archives.append({
+            "archive_id": archive_id,
+            "version": candidate.get("version"),
+            "generated_at": candidate.get("generated_at"),
+            "archived_at": metadata.get("archived_at"),
+            "reason": metadata.get("reason", ""),
+        })
+    return sorted(archives, key=lambda entry: entry["archived_at"] or "", reverse=True)

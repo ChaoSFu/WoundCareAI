@@ -4,6 +4,9 @@ let currentBatch = '';
 let batchState = null;
 let activeJobId = '';
 let selectedTranscriptDemo = '';
+let transcriptState = null;
+let transcriptLoad = 0;
+let transcriptSaving = null;
 let selectedRedactionDemo = '';
 let redactionState = null;
 let redactionLoad = 0;
@@ -24,6 +27,9 @@ let observationsLoad = 0;
 let observationSaving = false;
 let batchLoad = 0;
 let sopLoad = 0;
+let sopState = null;
+let savingSopState = null;
+let transcriptPlaybackEnd = null;
 
 const assertionLabels = { present: '存在 / 已提供', absent: '明确否认', uncertain: '不确定 / 估计', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用' };
 const conceptStateLabels = { known: '已知', answered: '已知', uncertain: '不确定', unknown: '不知道', declined: '暂不回答', not_applicable: '不适用', missing: '待补充', conflicting: '有冲突' };
@@ -55,7 +61,11 @@ async function api(url, options = {}) {
   const response = await fetch(url, { credentials: 'same-origin', ...options });
   let data = {};
   try { data = await response.json(); } catch { /* empty response */ }
-  if (!response.ok) throw new Error(data.detail || `请求失败（${response.status}）`);
+  if (!response.ok) {
+    const error = new Error(data.detail || `请求失败（${response.status}）`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -80,12 +90,21 @@ function isJobRunning() {
   return ['queued', 'running'].includes(batchState?.job?.status) || Boolean(activeJobId);
 }
 
+function sopCandidateExists() {
+  return Boolean(batchState?.sop_candidate_exists ?? batchState?.sop_candidate_ready);
+}
+
+function sopCanStartSimulation() {
+  return Boolean(batchState?.sop_candidate_ready && !batchState.sop_needs_rebuild);
+}
+
 function clearSopPanels() {
   observationsLoad += 1;
   sopLoad += 1;
   observationsState = null;
   activeSopSubstage = '';
   selectedObservationId = '';
+  sopState = null;
   $('observationList').replaceChildren();
   $('observationDetail').replaceChildren();
   $('observationReviewLayout').hidden = true;
@@ -94,6 +113,9 @@ function clearSopPanels() {
   $('sopCandidateList').replaceChildren();
   $('sopEditorEmpty').hidden = false;
   $('sopReviewActions').hidden = true;
+  $('sopReviewConflict').hidden = true;
+  $('sopVersionPicker').hidden = true;
+  $('sopVersionSelect').replaceChildren();
 }
 
 function clearReviewPanels() {
@@ -104,14 +126,7 @@ function clearReviewPanels() {
   selectedRedactionDemo = '';
   selectedSimulationId = '';
   simulationState = null;
-  $('transcriptEditor').hidden = true;
-  $('transcriptEditorEmpty').hidden = false;
-  $('transcriptEditorEmpty').textContent = '转写任务完成后，选择一个 demo 复核。重要医学词、否定、日期和说话人请结合音频确认。';
-  $('transcriptSegments').replaceChildren();
-  const audio = $('interviewAudioPlayer');
-  audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
+  resetTranscriptEditor('转写任务完成后，选择一个 demo 复核。重要医学词、否定、日期和说话人请结合音频确认。');
   resetRedactionComparison('全部转写确认后，才可生成脱敏候选。');
   $('simulationSessionSelect').replaceChildren(new Option('暂无模拟会话', ''));
   $('simulationSessionSelect').disabled = true;
@@ -147,7 +162,7 @@ function selectWorkflowStage(stage, shouldScroll = true) {
   Object.entries(workflowStages).forEach(([key, panelId]) => {
     $(panelId).hidden = key !== stage;
   });
-  if (stage === 'transcription' && batchState?.transcript_prepared > 0 && !selectedTranscriptDemo) {
+  if (stage === 'transcription' && batchState?.batch_id === currentBatch && batchState.transcript_prepared > 0 && !selectedTranscriptDemo) {
     const firstDemo = batchState.demos.find((demo) => demo.transcript_prepared);
     if (firstDemo) loadTranscript(firstDemo.demo_id);
   }
@@ -155,7 +170,7 @@ function selectWorkflowStage(stage, shouldScroll = true) {
     && $('redactionComparison').childElementCount === 0) loadRedaction();
   if (stage === 'sop') loadSopWorkspace();
   if (stage === 'simulation') {
-    $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
+    $('startSimulationBtn').disabled = !sopCanStartSimulation();
     $('refreshSimulationsBtn').disabled = !currentBatch;
     loadSimulations();
   }
@@ -205,11 +220,13 @@ async function refreshBatches(prefer = '') {
 function updateSummary() {
   if (!batchState) return;
   const total = batchState.file_count;
+  const sopExists = sopCandidateExists();
+  const needsRebuild = Boolean(batchState.sop_needs_rebuild);
   const cards = [
     ['音频', `${total} 份`],
     ['转写确认', `${batchState.transcript_approved}/${total}`],
     ['脱敏确认', `${batchState.redaction_approved}/${total}`],
-    ['SOP 候选', batchState.sop_candidate_ready ? '已生成 draft' : '待生成'],
+    ['SOP 候选', needsRebuild ? '来源已变化 · 待重建' : sopExists ? '已生成草案' : '待生成'],
   ];
   $('interviewBatchSummary').innerHTML = cards.map(([label, value]) => `
     <div class="interview-summary-item"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>
@@ -221,11 +238,11 @@ function updateSummary() {
   redactionBadge.textContent = batchState.redaction_approved === total ? '全部已确认' : `${batchState.redaction_approved}/${total} 已确认`;
   redactionBadge.className = `status-chip ${batchState.redaction_approved === total ? 'ready' : 'progress'}`;
   const sopBadge = $('sopStageBadge');
-  sopBadge.textContent = batchState.sop_candidate_ready ? 'draft · 待临床审核'
+  sopBadge.textContent = needsRebuild ? '来源已变化 · 待重建' : sopExists ? '草案 · 节点评审'
     : batchState.redaction_approved !== total ? '等待脱敏复核'
       : observationsState?.ready_for_sop ? '观察已复核 · 可生成 SOP' : '等待观察抽取与复核';
-  sopBadge.className = `status-chip ${batchState.sop_candidate_ready ? 'progress' : ''}`;
-  if (!batchState.sop_candidate_ready) {
+  sopBadge.className = `status-chip ${sopExists ? 'progress' : ''}`;
+  if (!sopExists) {
     $('sopEditorEmpty').textContent = observationsState?.ready_for_sop
       ? '观察复核已完成，可以生成 SOP 候选。' : '先完成观察复核，再生成候选 SOP。';
   }
@@ -236,6 +253,7 @@ function updateSummary() {
   $('interviewTranscribeBtn').textContent = (batchState.asr_pending === 0 && batchState.transcript_prepared === total)
     ? '转写已完成'
     : batchState.asr_pending === 0 ? '补齐转写复核稿' : '开始音频转文字';
+  updateTranscriptActions();
   $('interviewAuthorizationConfirm').disabled = isJobRunning()
     || batchState.authorization_approved === total
     || (batchState.asr_pending === 0 && batchState.transcript_prepared === total);
@@ -253,19 +271,19 @@ function updateSummary() {
   updateRedactionActions();
   $('buildSopBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
-    || (!batchState.sop_candidate_ready && !observationsState?.ready_for_sop)
-    || (batchState.sop_candidate_ready && batchState.sop_review_pack_ready);
+    || ((!sopExists || needsRebuild) && !observationsState?.ready_for_sop)
+    || (sopExists && !needsRebuild && batchState.sop_review_pack_ready);
   $('extractObservationsBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
     || Boolean(observationsState?.extraction_complete);
   $('extractObservationsBtn').textContent = observationsState?.extraction_complete
     ? '结构化观察已抽取' : observationsState?.items?.length ? '继续抽取剩余观察' : '抽取结构化观察';
-  $('buildSopBtn').textContent = batchState.sop_candidate_ready
-    ? batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表'
-    : '生成 SOP 候选';
-  $('startSimulationBtn').disabled = !batchState.sop_candidate_ready;
-  $('simulationStageBadge').textContent = batchState.sop_candidate_ready ? '沙盒 · draft 可模拟' : '等待 SOP 候选';
-  $('simulationStageBadge').className = `status-chip ${batchState.sop_candidate_ready ? 'progress' : ''}`;
+  $('buildSopBtn').textContent = needsRebuild ? '生成新版 SOP'
+    : sopExists ? (batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表') : '生成 SOP 候选';
+  $('startSimulationBtn').disabled = !sopCanStartSimulation();
+  $('simulationStageBadge').textContent = needsRebuild ? '等待新版 SOP' : sopCanStartSimulation() ? '当前草案可模拟' : '等待 SOP 候选';
+  $('simulationStageBadge').className = `status-chip ${sopExists ? 'progress' : ''}`;
+  updateSopReviewActions();
   renderDemoLists();
   renderJob();
 }
@@ -282,6 +300,7 @@ function renderJob() {
 
 function renderDemoLists() {
   if (!batchState) return;
+  const batch = batchState.batch_id;
   const transcriptList = $('transcriptDemoList');
   transcriptList.innerHTML = batchState.demos.map((demo) => {
     const label = demo.transcript_prepared ? statusLabel(demo.transcript_status) : '等待转写';
@@ -293,7 +312,9 @@ function renderDemoLists() {
     `;
   }).join('');
   transcriptList.querySelectorAll('[data-transcript-demo]').forEach((button) => {
-    button.addEventListener('click', () => loadTranscript(button.dataset.transcriptDemo));
+    button.addEventListener('click', () => {
+      if (batch === currentBatch && mayDiscardTranscript()) loadTranscript(button.dataset.transcriptDemo);
+    });
   });
 
   const redactionOptions = batchState.demos.filter((demo) => ['review_pending', 'approved'].includes(demo.redaction_status));
@@ -327,7 +348,7 @@ async function loadBatch(batchId, autoSelectStage = false) {
     $('interviewAuthorizationConfirm').checked = batchState.authorization_approved === batchState.file_count;
     renderBatch(batchState);
     if (autoSelectStage) selectWorkflowStage(nextWorkflowStage(batchState), false);
-    if (!batchState.sop_candidate_ready) {
+    if (!sopCandidateExists()) {
       $('sopCandidateList').replaceChildren();
       $('sopEditorEmpty').hidden = false;
       $('sopReviewActions').hidden = true;
@@ -348,14 +369,60 @@ function renderBatch(state) {
   updateSummary();
 }
 
-async function loadTranscript(demoId) {
-  if (!currentBatch || !demoId) return;
-  selectedTranscriptDemo = demoId;
+function isCurrentTranscript(state) {
+  return Boolean(state && state === transcriptState && state.batch === currentBatch && state.demo === selectedTranscriptDemo);
+}
+
+function mayDiscardTranscript() {
+  const state = transcriptState;
+  if (!isCurrentTranscript(state)) return true;
+  if (state === transcriptSaving) return false;
+  if (state.data.transcript_status === 'approved') return true;
+  const dirty = collectTranscriptSegments().some((segment, index) => {
+    const original = state.data.segments[index];
+    return segment.segment_id !== original?.segment_id || segment.raw_text !== (original?.raw_text || '')
+      || segment.speaker_role !== (original?.speaker_role || 'unknown');
+  });
+  return !dirty || window.confirm('放弃尚未保存的转写校对？');
+}
+
+function updateTranscriptActions() {
+  const state = isCurrentTranscript(transcriptState) ? transcriptState : null;
+  const locked = state?.data.transcript_status === 'approved';
+  const saving = Boolean(state && transcriptSaving === state);
+  const unavailable = !state?.data.transcript_revision || locked || saving || isJobRunning();
+  $('saveTranscriptBtn').disabled = unavailable;
+  $('approveTranscriptBtn').disabled = unavailable;
+  $('saveTranscriptBtn').textContent = locked ? '转写已确认' : '保存校对稿';
+  for (const input of $('transcriptSegments').querySelectorAll('textarea, select')) input.disabled = locked || saving;
+}
+
+function resetTranscriptEditor(message) {
+  transcriptLoad += 1;
+  transcriptState = null;
   $('transcriptEditor').hidden = true;
   $('transcriptEditorEmpty').hidden = false;
-  $('transcriptEditorEmpty').textContent = `正在加载 ${demoId} 的转写和音频…`;
+  $('transcriptEditorEmpty').textContent = message;
+  $('transcriptSegments').replaceChildren();
+  const audio = $('interviewAudioPlayer');
+  transcriptPlaybackEnd = null;
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  updateTranscriptActions();
+}
+
+async function loadTranscript(demoId) {
+  const batch = currentBatch;
+  if (!batch || !demoId) return;
+  selectedTranscriptDemo = demoId;
+  resetTranscriptEditor(`正在加载 ${demoId} 的转写和音频…`);
+  const token = transcriptLoad;
+  const stillCurrent = () => batch === currentBatch && demoId === selectedTranscriptDemo && token === transcriptLoad;
   try {
-    const data = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/transcripts/${encodeURIComponent(demoId)}`);
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/transcripts/${encodeURIComponent(demoId)}`);
+    if (!stillCurrent()) return;
+    if (data.demo_id !== demoId) throw new Error('返回的转写样本与当前选择不一致，请重新选择样本。');
     $('transcriptEditorEmpty').hidden = true;
     $('transcriptEditor').hidden = false;
     $('transcriptDemoTitle').textContent = `${demoId} · ${statusLabel(data.transcript_status)} · 复核：${formatReviewMeta(data.transcript_reviewer, data.transcript_reviewed_at)}`;
@@ -370,15 +437,29 @@ async function loadTranscript(demoId) {
       card.dataset.segmentId = segment.segment_id;
       const head = document.createElement('div');
       head.className = 'interview-segment-head';
-      const time = document.createElement('span');
-      time.textContent = `${segment.segment_id} · ${formatTime(segment.start_ms)} – ${formatTime(segment.end_ms)}`;
+      const start = segment.start_ms, end = segment.end_ms;
+      const hasTime = Number.isFinite(start) && start >= 0;
+      const time = document.createElement(hasTime ? 'button' : 'span');
+      time.textContent = `${formatTime(start)} – ${formatTime(end)}`;
+      if (hasTime) {
+        time.type = 'button';
+        time.className = 'interview-evidence-link';
+        time.setAttribute('aria-label', `播放 ${segment.segment_id}，从 ${formatTime(start)} 开始`);
+        time.addEventListener('click', () => {
+          if (!stillCurrent()) return;
+          transcriptPlaybackEnd = Number.isFinite(end) && end > start ? end / 1000 : null;
+          audio.currentTime = start / 1000;
+          audio.play().catch(() => toast('当前音频无法播放，请检查音频文件。', true));
+        });
+      }
+      const segmentId = document.createElement('span'); segmentId.textContent = segment.segment_id;
       const role = document.createElement('select');
       role.className = 'interview-role-select';
       role.disabled = locked;
       Object.entries(roleLabels).forEach(([value, label]) => role.add(new Option(label, value)));
       role.value = segment.speaker_role || 'unknown';
       role.dataset.field = 'speaker_role';
-      head.append(time, role);
+      head.append(segmentId, time, role);
       const text = document.createElement('textarea');
       text.rows = Math.max(2, Math.min(6, Math.ceil(String(segment.raw_text || '').length / 62)));
       text.value = segment.raw_text || '';
@@ -387,11 +468,11 @@ async function loadTranscript(demoId) {
       card.append(head, text);
       segments.append(card);
     });
-    $('saveTranscriptBtn').disabled = locked || isJobRunning();
-    $('approveTranscriptBtn').disabled = locked || isJobRunning();
-    $('saveTranscriptBtn').textContent = locked ? '转写已确认' : '保存校对稿';
+    transcriptState = { batch, demo: demoId, data };
+    updateTranscriptActions();
     renderDemoLists();
   } catch (error) {
+    if (!stillCurrent()) return;
     $('transcriptEditorEmpty').textContent = error.message;
     toast(error.message, true);
   }
@@ -406,16 +487,28 @@ function collectTranscriptSegments() {
 }
 
 async function saveTranscript(approve) {
-  if (!selectedTranscriptDemo) return;
+  const state = transcriptState;
+  if (!isCurrentTranscript(state) || !state.data.transcript_revision || state.data.transcript_status === 'approved'
+    || transcriptSaving === state || isJobRunning()) return;
+  const { batch, demo, data } = state;
+  const segments = collectTranscriptSegments();
+  transcriptSaving = state;
+  updateTranscriptActions();
   try {
-    const result = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/transcripts/${encodeURIComponent(selectedTranscriptDemo)}`, {
+    await api(`/api/interviews/batches/${encodeURIComponent(batch)}/transcripts/${encodeURIComponent(demo)}`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ segments: collectTranscriptSegments(), approve }),
+      body: JSON.stringify({ segments, approve, expected_revision: data.transcript_revision }),
     });
-    toast(approve ? `${result.demo_id} 转写已确认` : `${result.demo_id} 校对稿已保存`);
-    await loadBatch(currentBatch);
-    await loadTranscript(result.demo_id);
-  } catch (error) { toast(error.message, true); }
+    if (!isCurrentTranscript(state)) return;
+    toast(approve ? `${demo} 转写已确认` : `${demo} 校对稿已保存`);
+    await loadBatch(batch);
+    if (isCurrentTranscript(state)) await loadTranscript(demo);
+  } catch (error) {
+    if (isCurrentTranscript(state)) toast(error.message, true);
+  } finally {
+    if (transcriptSaving === state) transcriptSaving = null;
+    updateTranscriptActions();
+  }
 }
 
 function isCurrentRedaction(state) {
@@ -660,7 +753,9 @@ async function saveRedaction(approve) {
     if (result.downstream_invalidated) {
       clearSopPanels();
       if (batchState?.batch_id === batch) {
+        batchState.sop_candidate_exists = false;
         batchState.sop_candidate_ready = false;
+        batchState.sop_needs_rebuild = false;
         batchState.sop_review_pack_ready = false;
         updateSummary();
       }
@@ -689,9 +784,9 @@ function selectSopSubstage(stage) {
 
 async function loadSopWorkspace() {
   if (!currentBatch) return;
-  selectSopSubstage(activeSopSubstage || (batchState?.sop_candidate_ready ? 'nodes' : 'observations'));
+  selectSopSubstage(activeSopSubstage || (sopCandidateExists() ? 'nodes' : 'observations'));
   const tasks = [loadObservations()];
-  if (batchState?.sop_candidate_ready) tasks.push(loadSop());
+  if (sopCandidateExists() || batchState?.sop_archive_count) tasks.push(loadSop());
   await Promise.all(tasks);
 }
 
@@ -720,7 +815,8 @@ function renderObservations() {
   if (!data) return;
   const items = data.items || [];
   const summary = data.summary || {};
-  $('observationSummary').textContent = `${summary.total ?? items.length} 条观察 · ${summary.pending || 0} 条待复核 · ${summary.accepted || 0} 条已接受 · ${summary.rejected || 0} 条已排除${summary.unregistered ? ` · ${summary.unregistered} 条概念待归并` : ''}`;
+  const stale = data.stale_reviews ? ' · 来源已变化，请复核待处理项' : '';
+  $('observationSummary').textContent = `${summary.total ?? items.length} 条观察 · ${summary.pending || 0} 条待复核 · ${summary.accepted || 0} 条已接受 · ${summary.rejected || 0} 条已排除${summary.unregistered ? ` · ${summary.unregistered} 条概念待归并` : ''}${stale}`;
   $('observationReviewLayout').hidden = !items.length;
   $('observationsEmpty').hidden = Boolean(items.length);
   $('observationsEmpty').textContent = batchState?.redaction_approved === batchState?.file_count
@@ -748,8 +844,9 @@ function renderObservations() {
   $('observationDetail').replaceChildren();
   if (item) $('observationDetail').append(renderObservationEditor(item));
   else $('observationDetail').textContent = '当前筛选下没有观察。可切换查看已复核记录。';
-  if (data.ready_for_sop && !batchState?.sop_candidate_ready) {
-    const next = document.createElement('button'); next.type = 'button'; next.className = 'primary'; next.textContent = '前往生成 SOP';
+  if (data.ready_for_sop && !sopCanStartSimulation()) {
+    const next = document.createElement('button'); next.type = 'button'; next.className = 'primary';
+    next.textContent = batchState?.sop_needs_rebuild ? '前往生成新版 SOP' : '前往生成 SOP';
     next.addEventListener('click', () => selectSopSubstage('nodes'));
     $('observationDetail').append(next);
   }
@@ -807,6 +904,10 @@ function renderObservationEditor(item) {
   const actions = document.createElement('div'); actions.className = 'interview-review-actions';
   [['approve', '接受观察'], ['edit', '保存修订'], ['reject', '排除此观察']].forEach(([decision, label]) => {
     const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+    if (decision !== 'reject' && (!item.evidence_valid || !item.source_approved)) {
+      button.disabled = true;
+      button.dataset.invalidEvidence = 'true';
+    }
     if (decision === 'approve') button.className = 'primary';
     button.addEventListener('click', () => {
       const reasonText = reason.querySelector('textarea').value.trim();
@@ -856,36 +957,124 @@ async function saveObservationReview(item, decision, fields) {
     if (batch !== currentBatch) return;
     observationsLoad += 1; observationsState = data;
     renderObservations(); updateSummary(); toast('观察复核已保存');
+    if (sopCandidateExists()) await loadBatch(batch);
   } catch (error) { if (batch === currentBatch) toast(error.message, true); }
   finally {
     observationSaving = false;
     if (batch === currentBatch) {
-      $('observationDetail').querySelectorAll('button,input,textarea,select').forEach((el) => { el.disabled = false; });
+      $('observationDetail').querySelectorAll('button,input,textarea,select').forEach((el) => {
+        el.disabled = el.dataset.invalidEvidence === 'true';
+      });
       $('observationList').querySelectorAll('button').forEach((el) => { el.disabled = false; });
     }
   }
 }
 
-async function loadSop() {
-  if (!currentBatch || !batchState?.sop_candidate_ready) return;
+function sopReviewChanges() {
+  if (sopState?.batch !== currentBatch) return [];
+  return collectSopReviews().filter((node) => JSON.stringify(node) !== sopState.originalNodes.get(node.question_id));
+}
+
+function mayDiscardSopReviews() {
+  if (savingSopState && savingSopState === sopState) return false;
+  return !sopReviewChanges().length || window.confirm('放弃未保存的 SOP 评审修改？');
+}
+
+function updateSopReviewActions() {
+  const state = sopState?.batch === currentBatch ? sopState : null;
+  const data = state?.data;
+  if (!data) return;
+  const stale = Boolean(data.needs_rebuild || batchState?.sop_needs_rebuild);
+  const readOnly = Boolean(data.archive_id || stale || !data.review_pack_ready || !data.review_revision);
+  const saving = savingSopState === state;
+  const dirtyCount = sopReviewChanges().length;
+  const conflict = state.conflict || '';
+  const locked = readOnly || saving || isJobRunning();
+  $('sopCandidateList').querySelectorAll('input, textarea, select').forEach((el) => { el.disabled = locked; });
+  $('sopReviewActions').hidden = readOnly && !dirtyCount;
+  $('saveSopReviewsBtn').textContent = saving ? '正在保存…' : dirtyCount ? `保存 ${dirtyCount} 项修改` : '保存修改';
+  $('saveSopReviewsBtn').disabled = locked || !dirtyCount || Boolean(conflict);
+  $('reloadSopReviewsBtn').disabled = saving;
+  $('sopVersionSelect').disabled = saving;
+  $('sopReviewConflict').hidden = !conflict;
+  $('sopReviewConflict').textContent = conflict;
+  const nodeCount = data.candidate?.nodes?.length ?? 0;
+  $('sopReviewProgress').textContent = `${data.reviewed_count || 0}/${nodeCount} 已评审${dirtyCount ? ` · ${dirtyCount} 项未保存` : ''}`;
+  const reason = data.stale_reason || batchState?.sop_stale_reason;
+  if (data.archive_id) {
+    const archive = (data.archives || []).find((entry) => entry.archive_id === data.archive_id);
+    $('sopDraftNotice').textContent = `当前查看历史草案 ${data.candidate?.version || ''}，节点和评审保持归档时的状态。${archive?.reason ? ` ${archive.reason}` : ''}`;
+  } else if (stale) {
+    $('sopDraftNotice').textContent = `${reason || '观察来源或结论已变化。'} 生成新版后可开启新模拟。`;
+  } else if (data.provenance_status === 'legacy') {
+    $('sopDraftNotice').textContent = `历史草案 · ${data.reviewed_count || 0}/${nodeCount} 已评审 · 当时尚未保存完整来源版本。`;
+  } else if (data.candidate) {
+    $('sopDraftNotice').textContent = `${data.candidate.version || '草案'} · ${data.reviewed_count || 0}/${nodeCount} 已评审。触发和下一步假设用于评审参考。`;
+  } else {
+    $('sopDraftNotice').textContent = '当前没有可用草案，可切换查看历史版本。';
+  }
+}
+
+async function loadSop({ archiveId = sopState?.data.archive_id, force = false } = {}) {
+  if (!currentBatch || (!sopCandidateExists() && !batchState?.sop_archive_count)) return;
+  if (!force && (sopReviewChanges().length || (sopState && savingSopState === sopState))) return;
   const batch = currentBatch;
   const token = ++sopLoad;
   try {
-    const { candidate, reviewed_count, review_pack_ready } = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop`);
+    const query = archiveId ? `?archive_id=${encodeURIComponent(archiveId)}` : '';
+    const data = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop${query}`);
     if (batch !== currentBatch || token !== sopLoad) return;
-    $('sopEditorEmpty').hidden = true;
-    $('sopReviewActions').hidden = !review_pack_ready;
-    $('sopReviewProgress').textContent = review_pack_ready
-      ? `已登记 ${reviewed_count}/${candidate.nodes.length} 条评审意见 · 当前版本 ${candidate.version || 'draft'} · 自动问诊未启用`
-      : '评审表尚未生成，请先点击“补齐 SOP 评审表”。';
+    if (!force && sopReviewChanges().length) return;
+    const versionSelect = $('sopVersionSelect');
+    const archives = data.archives || [];
+    versionSelect.replaceChildren(new Option(sopCandidateExists() ? '当前草案' : '当前无草案', ''));
+    archives.forEach((entry) => {
+      const date = entry.archived_at ? new Date(entry.archived_at).toLocaleString() : '';
+      versionSelect.add(new Option(`历史 · ${entry.version || '草案'}${date ? ` · ${date}` : ''}`, entry.archive_id));
+    });
+    versionSelect.value = data.archive_id || '';
+    $('sopVersionPicker').hidden = !archives.length;
+    $('sopEditorEmpty').hidden = Boolean(data.candidate);
     const root = $('sopCandidateList'); root.replaceChildren();
-    candidate.nodes.forEach((node) => root.append(renderSopNode(node)));
+    for (const node of data.candidate?.nodes || []) root.append(renderSopNode(node, data.concepts || []));
+    sopState = { batch, data, originalNodes: new Map(collectSopReviews().map((node) => [node.question_id, JSON.stringify(node)])) };
+    if (!data.archive_id && typeof data.needs_rebuild === 'boolean') {
+      batchState.sop_needs_rebuild = data.needs_rebuild;
+      batchState.sop_stale_reason = data.stale_reason;
+      if (data.needs_rebuild || !data.candidate) batchState.sop_candidate_ready = false;
+    }
+    updateSummary();
   } catch (error) {
     if (batch === currentBatch && token === sopLoad) toast(error.message, true);
   }
 }
 
-function renderSopNode(node) {
+function sopConceptPicker(selected, catalog) {
+  const picker = document.createElement('details'); picker.className = 'interview-sop-concepts';
+  const label = document.createElement('summary');
+  const list = document.createElement('div'); list.className = 'interview-sop-concept-list';
+  const definitions = new Map(catalog.map((concept) => [concept.concept_id, concept]));
+  const selectedIds = new Set(selected);
+  const updateLabel = () => {
+    const labels = [...list.querySelectorAll('input:checked')].map((el) => definitions.get(el.value)?.label || el.value);
+    label.textContent = labels.length ? `采集字段（${labels.length}） · ${labels.join('、')}` : '选择采集字段';
+  };
+  for (const id of new Set([...selectedIds, ...definitions.keys()])) {
+    const entry = definitions.get(id);
+    const option = document.createElement('label');
+    const input = document.createElement('input'); input.type = 'checkbox'; input.value = id;
+    input.dataset.field = 'concept_ids'; input.checked = selectedIds.has(id);
+    option.append(input, document.createTextNode(entry?.label || `${id}（旧字段）`));
+    option.title = entry?.definition || '可保留此旧字段，或改用已登记字段。';
+    list.append(option);
+  }
+  picker.append(label, list);
+  list.addEventListener('change', updateLabel);
+  updateLabel();
+  return picker;
+}
+
+function renderSopNode(node, concepts) {
   const card = document.createElement('article');
   card.className = 'interview-sop-card';
   card.dataset.questionId = node.question_id;
@@ -902,7 +1091,7 @@ function renderSopNode(node) {
   grid.append(
     field('问题意图', node.question_intent || '', 'question_intent'),
     field('候选问法', node.candidate_question || '', 'candidate_question', true),
-    field('概念字段（逗号分隔）', (node.concept_ids || []).join(', '), 'concept_ids'),
+    sopConceptPicker(Array.isArray(node.concept_ids) ? node.concept_ids : [], concepts),
     field('触发假设', node.trigger_hypothesis || '', 'trigger_hypothesis', true),
     field('下一步假设', node.next_step_hypothesis || '', 'next_step_hypothesis', true),
   );
@@ -937,7 +1126,7 @@ function collectSopReviews() {
       decision: value('decision'),
       question_intent: value('question_intent'),
       candidate_question: value('candidate_question'),
-      concept_ids: value('concept_ids').split(',').map((x) => x.trim()).filter(Boolean),
+      concept_ids: [...card.querySelectorAll('[data-field="concept_ids"]:checked')].map((input) => input.value),
       trigger_hypothesis: value('trigger_hypothesis'),
       next_step_hypothesis: value('next_step_hypothesis'),
       reason: value('reason'),
@@ -946,14 +1135,32 @@ function collectSopReviews() {
 }
 
 async function saveSopReviews() {
+  const state = sopState;
+  if (state?.batch !== currentBatch || state.data.archive_id || state.data.needs_rebuild || state.conflict || savingSopState) return;
+  const nodes = sopReviewChanges();
+  if (!nodes.length || !state.data.review_revision) return;
+  savingSopState = state;
+  updateSopReviewActions();
   try {
-    const result = await api(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/sop/reviews`, {
-      method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({nodes:collectSopReviews()}),
+    const result = await api(`/api/interviews/batches/${encodeURIComponent(state.batch)}/sop/reviews`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nodes, expected_revision: state.data.review_revision }),
     });
-    $('sopReviewProgress').textContent=`已登记 ${result.reviewed_count}/${result.node_count} 条评审意见 · 当前仍为 draft`;
-    toast('SOP 修改与评审意见已保存');
-    await loadSop();
-  } catch(error) { toast(error.message,true); }
+    if (sopState !== state || state.batch !== currentBatch) return;
+    for (const node of nodes) state.originalNodes.set(node.question_id, JSON.stringify(node));
+    state.data.review_revision = result.review_revision;
+    state.data.reviewed_count = result.reviewed_count;
+    toast(`已保存 ${nodes.length} 项 SOP 评审`);
+    await loadSop({ archiveId: null, force: true });
+  } catch (error) {
+    if (sopState === state && state.batch === currentBatch) {
+      if (error.status === 409) state.conflict = `${error.message} 本页未保存修改仍保留。`;
+      toast(error.message, true);
+    }
+  } finally {
+    if (savingSopState === state) savingSopState = null;
+    updateSopReviewActions();
+  }
 }
 
 function simulationKey(batch = currentBatch, session = selectedSimulationId) {
@@ -985,9 +1192,11 @@ async function loadSimulations(prefer = selectedSimulationId) {
       simulationState = null;
       $('simulationWorkspace').hidden = true;
       $('simulationEmpty').hidden = false;
-      $('simulationEmpty').textContent = batchState?.sop_candidate_ready
-        ? '尚无模拟会话。点击“开始新模拟”按当前 SOP 快照开始。'
-        : '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
+      $('simulationEmpty').textContent = batchState?.sop_needs_rebuild
+        ? '观察来源或结论已变化。生成新版 SOP 后可开启新模拟。'
+        : sopCanStartSimulation()
+          ? '尚无模拟会话。点击“开始新模拟”按当前 SOP 快照开始。'
+          : '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
       return;
     }
     sessions.forEach((session) => {
@@ -1056,7 +1265,7 @@ function renderSimulationControls(state) {
   $('retrySimulationTurnBtn').hidden = !pending;
   $('retrySimulationTurnBtn').disabled = busy || completed;
   $('retrySimulationTurnBtn').textContent = busy ? '模型整理中…' : '重试原回答';
-  $('startSimulationBtn').disabled = Boolean(startingSimulationBatch) || !batchState?.sop_candidate_ready;
+  $('startSimulationBtn').disabled = Boolean(startingSimulationBatch) || !sopCanStartSimulation();
   $('refreshSimulationsBtn').disabled = busy || !currentBatch;
   $('simulationFactList').querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = busy || el.dataset.locked === 'true'; });
 }
@@ -1305,7 +1514,7 @@ async function reviewSimulationFact(fact, decision, details) {
 }
 
 async function startSimulation() {
-  if (!currentBatch || startingSimulationBatch) return;
+  if (!currentBatch || startingSimulationBatch || !sopCanStartSimulation()) return;
   const batch = currentBatch; startingSimulationBatch = batch;
   $('startSimulationBtn').disabled = true;
   try {
@@ -1317,7 +1526,7 @@ async function startSimulation() {
   } catch (error) { if (currentBatch === batch) toast(error.message, true); }
   finally {
     startingSimulationBatch = '';
-    $('startSimulationBtn').disabled = !batchState?.sop_candidate_ready;
+    $('startSimulationBtn').disabled = !sopCanStartSimulation();
   }
 }
 
@@ -1424,7 +1633,7 @@ function bindEvents() {
   });
   $('interviewUploadBtn').addEventListener('click', async () => {
     const files=[...$('interviewAudioFiles').files];
-    if (!files.length) return;
+    if (!files.length || !mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews()) return;
     const form=new FormData();
     const batchId=$('interviewBatchInput').value.trim();
     if (batchId) form.append('batch_id',batchId);
@@ -1446,13 +1655,21 @@ function bindEvents() {
   });
   $('interviewRefreshBtn').addEventListener('click',()=>refreshBatches(currentBatch));
   $('interviewBatchSelect').addEventListener('change',(event)=>{
-    if (!mayDiscardRedaction()) { event.target.value = currentBatch; return; }
+    if (!mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews()) {
+      event.target.value = currentBatch;
+      return;
+    }
     currentBatch=event.target.value;
     clearReviewPanels();
     $('interviewAuthorizationConfirm').checked = false;
     loadBatch(currentBatch, true);
   });
   $('interviewAuthorizationConfirm').addEventListener('change', updateSummary);
+  $('interviewAudioPlayer').addEventListener('timeupdate', (event) => {
+    if (transcriptPlaybackEnd === null || event.target.currentTime < transcriptPlaybackEnd) return;
+    transcriptPlaybackEnd = null;
+    event.target.pause();
+  });
   $('interviewTranscribeBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/transcribe`,{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({authorization_confirmed:$('interviewAuthorizationConfirm').checked}),
   }));
@@ -1470,12 +1687,28 @@ function bindEvents() {
   });
   $('saveRedactionBtn').addEventListener('click',()=>saveRedaction(false));
   $('approveRedactionBtn').addEventListener('click',()=>saveRedaction(true));
-  $('buildSopBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`,{method:'POST'}));
+  $('buildSopBtn').addEventListener('click', () => {
+    if (!mayDiscardSopReviews()) return;
+    if (sopReviewChanges().length) clearSopPanels();
+    startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rebuild: Boolean(batchState?.sop_needs_rebuild) }),
+    });
+  });
   $('extractObservationsBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/extract-observations`,{method:'POST'}));
   $('sopObservationsTab').addEventListener('click',()=>selectSopSubstage('observations'));
   $('sopNodesTab').addEventListener('click',()=>selectSopSubstage('nodes'));
   $('observationFilter').addEventListener('change',renderObservations);
   $('saveSopReviewsBtn').addEventListener('click',saveSopReviews);
+  $('sopCandidateList').addEventListener('input', updateSopReviewActions);
+  $('sopCandidateList').addEventListener('change', updateSopReviewActions);
+  $('reloadSopReviewsBtn').addEventListener('click', () => {
+    if (mayDiscardSopReviews()) loadSop({ force: true });
+  });
+  $('sopVersionSelect').addEventListener('change', (event) => {
+    if (mayDiscardSopReviews()) loadSop({ archiveId: event.target.value, force: true });
+    else event.target.value = sopState?.data.archive_id || '';
+  });
   $('startSimulationBtn').addEventListener('click',startSimulation);
   $('refreshSimulationsBtn').addEventListener('click',()=>loadSimulations(selectedSimulationId));
   $('simulationSessionSelect').addEventListener('change',(event)=>{

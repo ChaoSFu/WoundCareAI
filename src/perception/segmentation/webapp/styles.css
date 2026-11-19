@@ -3392,6 +3392,12 @@ code {
 .interview-sop-head h4 { margin: 4px 0 0; font-size: 15px; }
 .interview-sop-head select { min-width: 115px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: white; color: var(--ink); }
 .interview-sop-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.interview-sop-version-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ink-soft); font-size: 13px; }
+.interview-sop-version-picker select { max-width: min(100%, 420px); }
+.interview-sop-concepts { min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.interview-sop-concepts summary { color: var(--ink-soft); cursor: pointer; overflow-wrap: anywhere; }
+.interview-sop-concept-list { display: grid; gap: 6px; max-height: 200px; overflow-y: auto; padding-top: 8px; }
+.interview-sop-concept-list label { display: flex; align-items: center; gap: 8px; }
 .interview-sop-field, .interview-sop-reason { display: grid; gap: 6px; color: var(--ink-soft); font-size: 12px; font-weight: 700; }
 .interview-sop-field:nth-child(2) { grid-column: 1 / -1; }
 .interview-sop-evidence { margin-top: 11px; border-top: 1px solid var(--line); padding-top: 9px; color: var(--muted); font-size: 12px; }

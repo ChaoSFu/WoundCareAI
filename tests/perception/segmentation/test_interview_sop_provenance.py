@@ -1,0 +1,182 @@
+"""Synthetic SOP lineage fixtures without patient data or a live model."""
+
+from __future__ import annotations
+
+import argparse
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.interviews import offline_sop_pipeline as pipeline
+from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW, SOP_REVISIONS
+from src.perception.segmentation.interview_workflow import InterviewWorkflowService
+
+
+class SOPProvenanceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name)
+        self.batch = "sop_demo"
+        self.root = pipeline.batch_root(self.batch, self.project)
+        self.service = InterviewWorkflowService(self.project, llm_config={
+            "base_url": "http://127.0.0.1:8001/v1", "model_name": "test-model",
+        })
+        self.rows = [{
+            "demo_id": "demo_001", "authorization_status": "approved", "transcript_status": "approved",
+            "redaction_status": "approved", "annotation_status": "complete",
+        }]
+        pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows)
+        self.evidence = [{"demo_id": "demo_001", "segment_id": "s01", "quote": "左脚"}]
+        self.extra_evidence = [{"demo_id": "demo_001", "segment_id": "s02", "quote": "两周"}]
+        self.redaction_path = self.root / "redaction" / "demo_001.jsonl"
+        pipeline.write_jsonl(self.redaction_path, [
+            {"segment_id": "s01", "deidentified_text": "患者说左脚"},
+            {"segment_id": "s02", "deidentified_text": "患者说两周"},
+        ])
+        pipeline.write_json(self.root / "annotations" / "demo_001.json", {"items": [
+            {"kind": "answer", "concept_id": "wound.location", "observation": "患者说伤口在左脚", "evidence": self.evidence},
+            {"kind": "answer", "concept_id": "wound.onset", "observation": "患者说两周", "evidence": self.extra_evidence},
+        ]})
+        self.node = {"question_id": "Q01", "candidate_question": "伤口在哪里？", "question_intent": "位置",
+                     "concept_ids": ["wound.location"], "evidence": self.evidence}
+
+    def review(self, concept_id: str, decision: str, **fields) -> None:
+        state = self.service.get_observations(self.batch)
+        item = next(item for item in state["items"] if item["concept_id"] == concept_id)
+        self.service.save_observation_reviews(self.batch, [
+            {"observation_id": item["observation_id"], "decision": decision, **fields},
+        ], state["revision"], state["source_revision"])
+
+    def args(self, *, rebuild: bool = False) -> argparse.Namespace:
+        return argparse.Namespace(project_root=self.project, batch_id=self.batch, rebuild=rebuild,
+                                  llm_base_url="http://127.0.0.1:8001/v1", model="test", timeout=1, max_tokens=1000)
+
+    def build(self, *, rebuild: bool = False) -> None:
+        with patch.object(pipeline, "local_chat", return_value={"nodes": [{**self.node}]}):
+            pipeline.cmd_build_sop(self.args(rebuild=rebuild))
+        pipeline.cmd_review_pack(self.args())
+
+    def approve_sources(self) -> None:
+        self.review("wound.location", "approve")
+        self.review("wound.onset", "reject", reason="不在该轮范围")
+
+    def test_changed_admitted_observation_blocks_new_simulations_but_keeps_old_session(self):
+        self.approve_sources()
+        self.build()
+        old_session = self.service.start_simulation(self.batch)
+        self.review("wound.location", "reject", reason="证据应排除")
+        summary = self.service.get_batch(self.batch)
+        self.assertTrue(summary["sop_candidate_exists"])
+        self.assertTrue(summary["sop_needs_rebuild"])
+        self.assertFalse(summary["sop_candidate_ready"])
+        self.assertTrue(self.service.get_sop(self.batch)["needs_rebuild"])
+        with self.assertRaisesRegex(ValueError, "重新生成 SOP"):
+            self.service.start_simulation(self.batch)
+        with self.assertRaisesRegex(ValueError, "观察复核"):
+            self.service.start_sop_build(self.batch, rebuild=True)
+        self.assertEqual(self.service.get_simulation(self.batch, old_session["session_id"])["protocol_revision"],
+                         old_session["protocol_revision"])
+
+    def test_confirming_same_content_or_changing_exclusion_reason_does_not_make_sop_stale(self):
+        self.approve_sources()
+        self.build()
+        self.review("wound.location", "approve", reason="再次复核内容一致")
+        self.review("wound.onset", "reject", reason="仍不纳入")
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "current")
+        self.assertTrue(self.service.get_batch(self.batch)["sop_candidate_ready"])
+
+    def test_distinct_candidate_requires_explicit_rebuild_and_preserves_archive(self):
+        self.approve_sources()
+        self.build()
+        first_candidate = self.root / SOP_CANDIDATE
+        old_bytes = first_candidate.read_bytes()
+        old_review = (self.root / SOP_REVIEW).read_bytes()
+        old = self.service.start_simulation(self.batch)
+        self.review("wound.location", "edit", observation="根据自述定位在左脚", reason="增加来源说明")
+        with self.assertRaisesRegex(ValueError, "重新生成 SOP"):
+            self.service.start_sop_build(self.batch)
+        with patch.object(self.service, "_start_job") as start_job:
+            self.service.start_sop_build(self.batch, rebuild=True)
+        self.assertIn("--rebuild", start_job.call_args.args[2][0][1])
+        self.build(rebuild=True)
+        rebuilt = self.service.get_sop(self.batch)
+        self.assertEqual(rebuilt["provenance_status"], "current")
+        archive_id = rebuilt["candidate"]["previous_archive_id"]
+        archive = self.root / SOP_REVISIONS / archive_id
+        self.assertEqual(old_bytes, (archive / SOP_CANDIDATE).read_bytes())
+        self.assertEqual(old_review, (archive / SOP_REVIEW).read_bytes())
+        self.assertEqual(rebuilt["archives"][0]["archive_id"], archive_id)
+        historical = self.service.get_sop(self.batch, archive_id=archive_id)
+        self.assertEqual(historical["provenance_status"], "archived")
+        self.assertNotEqual(historical["candidate"]["sop_candidate_id"], rebuilt["candidate"]["sop_candidate_id"])
+        new = self.service.start_simulation(self.batch)
+        self.assertNotEqual(old["protocol_revision"], new["protocol_revision"])
+
+    def test_failed_rebuild_keeps_active_files_and_does_not_archive(self):
+        self.approve_sources()
+        self.build()
+        self.review("wound.location", "edit", observation="另一读法", reason="纠正说明")
+        prior_candidate = (self.root / SOP_CANDIDATE).read_bytes()
+        prior_review = (self.root / SOP_REVIEW).read_bytes()
+        with patch.object(pipeline, "local_chat", return_value={"nodes": []}):
+            with self.assertRaisesRegex(pipeline.PipelineError, "逐字证据"):
+                pipeline.cmd_build_sop(self.args(rebuild=True))
+        self.assertEqual(prior_candidate, (self.root / SOP_CANDIDATE).read_bytes())
+        self.assertEqual(prior_review, (self.root / SOP_REVIEW).read_bytes())
+        self.assertEqual(self.service.get_sop(self.batch)["archives"], [])
+
+    def test_failed_active_write_restores_prior_review_and_candidate(self):
+        self.approve_sources()
+        self.build()
+        self.review("wound.location", "edit", observation="另一读法", reason="纠正说明")
+        prior_candidate = (self.root / SOP_CANDIDATE).read_bytes()
+        prior_review = (self.root / SOP_REVIEW).read_bytes()
+        with (patch.object(pipeline, "local_chat", return_value={"nodes": [{**self.node}]}),
+              patch.object(pipeline, "write_json", side_effect=OSError("模拟写入失败"))):
+            with self.assertRaisesRegex(OSError, "写入失败"):
+                pipeline.cmd_build_sop(self.args(rebuild=True))
+        self.assertEqual(prior_candidate, (self.root / SOP_CANDIDATE).read_bytes())
+        self.assertEqual(prior_review, (self.root / SOP_REVIEW).read_bytes())
+        self.assertEqual(self.service.get_sop(self.batch)["archives"], [])
+
+    def test_batch_list_does_not_scan_sop_sources(self):
+        self.approve_sources()
+        self.build()
+        with patch("src.perception.segmentation.interview_workflow.sop_source_state") as source_scan:
+            self.assertEqual(self.service.list_batches(), [{"batch_id": self.batch, "file_count": 1, "job": None}])
+        source_scan.assert_not_called()
+
+    def test_pre_fingerprint_draft_checks_all_recorded_revisions(self):
+        self.approve_sources()
+        self.build()
+        path = self.root / SOP_CANDIDATE
+        old_format = pipeline.read_json(path)
+        old_format.pop("accepted_input_revision")
+        pipeline.write_json(path, old_format)
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "current")
+        self.review("wound.location", "approve", reason="改动记录版本")
+        self.assertTrue(self.service.get_sop(self.batch)["needs_rebuild"])
+
+    def test_legacy_draft_remains_usable_until_relevant_observation_is_corrected(self):
+        pipeline.write_json(self.root / SOP_CANDIDATE, {
+            "version": "0.1-draft", "generated_at": "2020-01-01T00:00:00+00:00", "nodes": [self.node],
+        })
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "legacy")
+        self.review("wound.onset", "reject", reason="与草案引用不相关")
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "legacy")
+        self.assertEqual(self.service.start_simulation(self.batch)["current_question"]["question_id"], "Q01")
+        self.review("wound.location", "edit", observation="已重新解释该证据", reason="更正")
+        self.assertTrue(self.service.get_sop(self.batch)["needs_rebuild"])
+
+    def test_legacy_draft_removed_quote_is_stale_and_readable(self):
+        pipeline.write_json(self.root / SOP_CANDIDATE, {"version": "0.1-draft", "nodes": [self.node]})
+        pipeline.write_jsonl(self.redaction_path, [{"segment_id": "s01", "deidentified_text": "已修订"}])
+        state = self.service.get_sop(self.batch)
+        self.assertEqual(state["provenance_status"], "stale")
+        self.assertEqual(state["candidate"]["nodes"][0]["question_id"], "Q01")
+
+
+if __name__ == "__main__":
+    unittest.main()
