@@ -10,20 +10,19 @@ A 阶段的产品目标、任务分解、技术实现状态和验收标准见[�
 
 ```mermaid
 flowchart LR
-  A[初始信息与既往记录] --> B[已知事实和缺失项]
-  B --> C[版本化问诊流程]
-  C --> D[患者对话]
-  D --> E[回答解析与事实候选]
-  E --> F[完整性与矛盾检查]
-  F -->|需要澄清| C
-  F -->|待临床确认| G[医护人员复核]
-  F -->|可确认| G
-  G --> H[结构化伤口记录]
-  H --> I[图像、量化、随访和报告]
-  I --> B
+  DRAFT["现有 · 离线语料<br/>与 SOP 草案"] --> SANDBOX["现有 · 管理员沙盒"]
+  SANDBOX -.-> PROTOCOL["规划 · 医护审定<br/>问诊规则"]
+  PROTOCOL -.-> PATIENT["规划 · 受控患者<br/>信息采集"]
+  PATIENT -.-> EVIDENCE["规划 · 多源证据<br/>与医护复核"]
+  WOUND["现有 · 伤口图像<br/>量化与随访"] -.-> EVIDENCE
+
+  classDef current fill:#EAF4F1,stroke:#4D8278,color:#193E37
+  classDef planned fill:#F1F3F8,stroke:#778298,color:#26354D
+  class DRAFT,SANDBOX,WOUND current
+  class PROTOCOL,PATIENT,EVIDENCE planned
 ```
 
-当前代码已有患者、伤口、随访、图像、量化和报告复核的数据流，但患者侧自适应问诊尚未实现。问诊模块应挂接到 `patient_id + wound_id + visit_id`，把每次问诊绑定到具体伤口和随访，不能只把回答追加进自由文本 `notes`。
+工作台已经支持离线语料审核和草案沙盒回放。患者采集联动属于规划，应通过 `patient_id + wound_id + visit_id` 绑定到本次就诊与对应伤口，并保留各条证据的来源和时间。
 
 ## 2. 如何从医患诊疗过程提炼流程
 
@@ -96,54 +95,49 @@ flowchart LR
 
 ### 2.7 端到端信息处理流程图
 
+首批 10 份录音已形成包含 8 个节点的初版草案。图中「现有」指仓库中的功能，最新版服务器部署和首批语料的临床评审仍待确认。
+
 ```mermaid
+%%{init: {"flowchart": {"rankSpacing": 32, "padding": 12, "subGraphTitleMargin": {"top": 3, "bottom": 12}}}}%%
 flowchart TB
-  subgraph BUILD["A. 离线语料治理与 SOP 构建"]
-    A["医患诊疗语音<br/>授权与患者/伤口/随访登记"] --> B["本地 ASR<br/>角色、时间戳、置信度"]
-    B --> C{"转写质量合格？"}
-    C -->|否或低置信| D["人工校对关键片段"]
-    C -->|通过| E["脱敏双检<br/>规则/实体识别 + 本地 LLM 复查"]
-    D --> E
-    E --> F["对话原子化标注<br/>事实、问法、否定、时间、来源、后续动作"]
-    F --> G["归并同义概念<br/>关键词回链原句"]
-    F --> H["临床事实模型<br/>字段、类型、来源、状态"]
-    G --> I["LLM 提议候选问题/分支<br/>附指南或院内规范依据"]
-    H --> J["资深医护审核与规则确认"]
-    I --> J
-    J --> K["发布版本化 SOP 拓扑<br/>问题、触发、停止、转交"]
-    K --> L["问题库映射事实模型"]
+  subgraph BUILD["A · 现有离线流程"]
+    AUDIO["上传录音、登记批次<br/>确认使用授权"] --> TRANSCRIPT["本地转写<br/>人工回听与校对"]
+    TRANSCRIPT --> REDACTION["生成脱敏稿<br/>人工对照复核"]
+    REDACTION --> OBSERVATIONS["抽取有引文的观察<br/>人工复核并映射标准字段"]
+    OBSERVATIONS --> DRAFT["生成 SOP 草案<br/>逐节点评审与修订留痕"]
   end
 
-  subgraph PATIENT["B. 患者/照护者信息采集"]
-    M["初始信息与本次伤口"] --> N["确定性流程引擎<br/>选择缺失、过期或冲突字段"]
-    L --> N
-    N --> O["逐题对话<br/>LLM 自然表达并抽取候选"]
-    O --> P["事实校验<br/>原话、来源、时间、否定、单位"]
-    P --> Q{"需要澄清或转交？"}
-    Q -->|澄清| N
-    Q -->|转交| R["医护人员复核"]
-    Q -->|可记录| S["保存问诊事实<br/>保留患者自述来源"]
+  subgraph SANDBOX["B · 现有管理员沙盒"]
+    SNAPSHOT["固定草案快照<br/>用虚构回答按序问诊"] --> FACTS["按字段澄清与抽取<br/>复核候选事实及原话"]
   end
+  DRAFT --> SANDBOX
+  FACTS -->|人工反馈| DRAFT
 
-  subgraph TRAIN["C. 医护培训模拟"]
-    L --> T["审核过的模拟/去标识化病例"]
-    T --> U["模拟问诊与评分<br/>漏项、分支、澄清、转交"]
-    U --> R
+  subgraph VALIDATION["C · 规划规则验证"]
+    RULES["医护审定场景与决策表<br/>含追问、结束和人工转交"] -.-> COMPARE["同一协议、同一测试场景<br/>比较顺序与按状态选问"]
+    COMPARE -.-> READY{"采集与转交均达标<br/>且通过应用评审？"}
+    READY -.->|未通过，修订后复测| RULES
   end
+  DRAFT -.-> VALIDATION
 
-  subgraph ANALYSIS["D. 多源分析、护理方案与反馈"]
-    S --> V["多源证据包<br/>患者自述 + 医护观察 + 图像/测量 + 随访"]
-    W["现有系统<br/>分割、量化、颜色分析"] --> V
-    V --> X["完整性/冲突提示<br/>保留各证据来源"]
-    X --> Y["LLM 报告/护理方案草稿<br/>列依据与未确定项"]
-    Y --> R
-    R --> Z["医护审核、修订与签署"]
-    Z --> AA["正式记录与后续随访"]
-    AA -.->|逐字段修订与质量反馈| J
+  subgraph APPLICATION["D · 规划受控应用"]
+    TRAINING["医护培训<br/>合成病例与关键项评分"]
+    PATIENT["先验证受监督采集<br/>再评估居家入口"] -.-> EVIDENCE["汇合患者自述、医护观察<br/>以及现有图像、测量与随访"]
+    EVIDENCE -.-> PLAN["资深医护复核证据<br/>审核护理方案与随访计划"]
   end
+  READY -.->|通过| APPLICATION
+
+  classDef current fill:#EAF4F1,stroke:#4D8278,color:#193E37
+  classDef planned fill:#F1F3F8,stroke:#778298,color:#26354D
+  class AUDIO,TRANSCRIPT,REDACTION,OBSERVATIONS,DRAFT,SNAPSHOT,FACTS current
+  class RULES,COMPARE,READY,TRAINING,PATIENT,EVIDENCE,PLAN planned
+  style BUILD fill:#F7FBF9,stroke:#CCDCD6
+  style SANDBOX fill:#F7FBF9,stroke:#CCDCD6
+  style VALIDATION fill:#FAFBFD,stroke:#D9DFE8
+  style APPLICATION fill:#FAFBFD,stroke:#D9DFE8
 ```
 
-图中实线表示业务数据流，虚线表示经过复盘和审核的改进反馈。患者回答进入结构化记录时仍标记为患者自述；图像分析、医护查体和量化结果分别保留来源。培训模拟使用隔离的案例数据，不写入患者病历。
+实线表示现有工作台路径，虚线表示规划。当前模拟事实保留引文、字段状态和复核记录，并与患者病历隔离。未来由程序按审定规则选下一问，大模型辅助表达、解析和证据提取。
 
 ## 3. 问诊内容与分支方式
 
