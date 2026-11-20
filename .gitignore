@@ -23,6 +23,7 @@ env/
 /data/raw/
 /data/processed/
 /data/annotations/
+/data/knowledge/
 
 # Model weights and artifacts
 *.pth

@@ -4,13 +4,15 @@
 
 问诊语料工作台新增“问诊模拟”步骤，供管理员用虚构回答回放当前 SOP 候选，查看逐题推进、澄清和结构化事实候选。它是流程开发和培训验证工具，不是患者端功能：不关联患者/伤口记录，不写入现有病历，不用于诊断、分诊或护理决策。页面会提醒不要输入真实患者身份信息。
 
-目前生成的 SOP 仍为 draft。服务端按快照顺序执行节点，`trigger_hypothesis` 和 `next_step_hypothesis` 供评审参考。每题最多澄清两轮。仍缺失或冲突的字段保持原状态，系统登记原因后进入下一题。新会话排除评审为 `reject` 的节点。
+目前生成的 SOP 仍为 draft。模拟支持按草案顺序和按已审核拓扑两种方式。每题最多澄清两轮，仍缺失或冲突的字段保留原状态，随后按所选方式推进。新会话排除评审为 `reject` 的节点。
+
+拓扑模式由服务端根据字段状态或明确值执行审核后的分支，记录命中的规则和去向。`trigger_hypothesis` 和 `next_step_hypothesis` 仍供评审参考。验证时应覆盖肯定、否定、未知及兜底的去向。各路径只对已到达问题统计字段缺项。
 
 ## 对话与抽取
 
 1. 管理员选择已有语料批次，进入“问诊模拟”，点击“开始新模拟”。
-2. 服务端读取当时有效的 SOP 候选及 `clinician_edit`，生成不可变的问题快照和修订哈希；每个问题只采用当时的候选问法与稳定 `concept_id`。
-3. 页面逐题呈现 SOP 问题，管理员只需在“模拟患者回答”框输入虚构的自然语言回答。
+2. 选择顺序问诊或当前处于已审核状态的问诊拓扑。服务端读取有效 SOP 及评审修改，保存问题快照和修订哈希，拓扑模式还保存本次执行的拓扑规则与版本。
+3. 页面逐题呈现 SOP 问题，在“模拟患者回答”框输入虚构的自然语言回答。
 4. 本机 LLM 获得当前主题的相关问答、实际澄清句、已有候选事实和待补字段。服务端保存已抽出的事实，按字段状态决定是否需要追问。
 5. 模型自动判断整轮回答类别，并为每个字段单独给出断言状态。界面分别展示问题处理进度、字段处理进度、已有明确结果与缺项或冲突。
 6. 服务端只接受当前节点允许的概念与逐字证据。跨轮结论可以同时引用多条患者原话。已登记概念按会话创建时固定的目录校验类型和状态。
@@ -55,7 +57,7 @@ data/processed/interviews/<batch_id>/review/simulations/<session_id>.json
 目录权限为 `0700`，会话文件权限为 `0600`。API 受现有单管理员登录保护，并返回 `Cache-Control: no-store`：
 
 - `GET /api/interviews/batches/{batch_id}/simulations`：列出会话概要。
-- `POST /api/interviews/batches/{batch_id}/simulations`：按当前 SOP 建立新会话。
+- `POST /api/interviews/batches/{batch_id}/simulations`：按当前 SOP 建立新会话，传入 `routing_mode` 为 `sequential` 或 `topology`。省略时按草案顺序执行。
 - `GET /api/interviews/batches/{batch_id}/simulations/{session_id}`：读取会话。
 - `POST /api/interviews/batches/{batch_id}/simulations/{session_id}/turn`：提交 `message`、`request_id`、`expected_revision`。重试沿用该条回答的 `request_id`。
 - `PUT /api/interviews/batches/{batch_id}/simulations/{session_id}/facts/{fact_id}/review`：提交 `approve`、`edit` 或 `reject`。修订时附值与状态，修订和驳回须填写理由。
@@ -70,7 +72,7 @@ Web 服务必须能访问本机 LLM。默认读取 `WOUNDCARE_LLM_BASE_URL` 与 
 
 ## 仍需临床验证的部分
 
-- 当前 SOP 候选不具备已审核的机器可执行分支，模拟器按顺序回放，不验证分支准确性。
+- 已审核拓扑用于管理员沙盒回放。规则的场景适用性与分支质量仍需用独立测试案例验证。
 - 模型抽取结果是候选，不是经校准的置信结论；精确引文校验只能确认出处，不能证明医学解释正确。
 - 这一版本支持模拟输入与逐轮抽取；未接入真实患者身份、患者确认、医生签署、数据库病历或量化分析。
 - 模拟器只应使用虚构/合成回答。临床人员仍需检查事实、否定、时间范围、来源和概念映射。

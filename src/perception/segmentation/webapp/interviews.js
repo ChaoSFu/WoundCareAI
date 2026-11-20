@@ -1,3 +1,5 @@
+import { createTopologyEditor } from './interview-topology.js?v=interview-topology-1';
+
 const $ = (id) => document.getElementById(id);
 
 let currentBatch = '';
@@ -95,7 +97,27 @@ function sopCandidateExists() {
 }
 
 function sopCanStartSimulation() {
-  return Boolean(batchState?.sop_candidate_ready && !batchState.sop_needs_rebuild);
+  return Boolean(batchState?.batch_id === currentBatch && batchState?.sop_candidate_ready && !batchState.sop_needs_rebuild);
+}
+
+const topologyEditor = createTopologyEditor({
+  api, toast, getBatch: () => currentBatch,
+  canEdit: () => sopCanStartSimulation(),
+  isBusy: () => isJobRunning(),
+  onAvailabilityChange: updateSimulationStart,
+});
+
+function updateSimulationStart() {
+  const mode = $('simulationRoutingMode');
+  const ready = sopCanStartSimulation();
+  const hasTopology = topologyEditor.available();
+  mode.options[1].disabled = !hasTopology;
+  mode.disabled = !ready || Boolean(startingSimulationBatch);
+  $('startSimulationBtn').disabled = mode.disabled || (mode.value === 'topology' && !hasTopology);
+  $('simulationRoutingNotice').hidden = !ready;
+  $('simulationRoutingNotice').textContent = hasTopology
+    ? '新建会话将固定所选方式和当时的草案版本。'
+    : '当前未批准可用的拓扑。可按草案顺序开始，或到「SOP 优化 → 问诊拓扑」完成审批。';
 }
 
 function clearSopPanels() {
@@ -116,6 +138,8 @@ function clearSopPanels() {
   $('sopReviewConflict').hidden = true;
   $('sopVersionPicker').hidden = true;
   $('sopVersionSelect').replaceChildren();
+  $('sopKnowledgeNotice').hidden = true;
+  topologyEditor.reset();
 }
 
 function clearReviewPanels() {
@@ -141,6 +165,8 @@ function clearReviewPanels() {
   $('simulationFactFilter').value = 'active';
   $('simulationPendingNotice').hidden = true;
   $('simulationMeta').textContent = '';
+  $('simulationRoutingHistory').replaceChildren();
+  $('simulationRoutingMode').value = 'sequential';
   $('simulationAnswer').value = '';
   $('simulationStageBadge').textContent = '等待 SOP 候选';
   $('simulationStageBadge').className = 'status-chip';
@@ -170,7 +196,8 @@ function selectWorkflowStage(stage, shouldScroll = true) {
     && $('redactionComparison').childElementCount === 0) loadRedaction();
   if (stage === 'sop') loadSopWorkspace();
   if (stage === 'simulation') {
-    $('startSimulationBtn').disabled = !sopCanStartSimulation();
+    updateSimulationStart();
+    topologyEditor.load();
     $('refreshSimulationsBtn').disabled = !currentBatch;
     loadSimulations();
   }
@@ -280,7 +307,8 @@ function updateSummary() {
     ? '结构化观察已抽取' : observationsState?.items?.length ? '继续抽取剩余观察' : '抽取结构化观察';
   $('buildSopBtn').textContent = needsRebuild ? '生成新版 SOP'
     : sopExists ? (batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表') : '生成 SOP 候选';
-  $('startSimulationBtn').disabled = !sopCanStartSimulation();
+  updateSimulationStart();
+  topologyEditor.updateControls();
   $('simulationStageBadge').textContent = needsRebuild ? '等待新版 SOP' : sopCanStartSimulation() ? '当前草案可模拟' : '等待 SOP 候选';
   $('simulationStageBadge').className = `status-chip ${sopExists ? 'progress' : ''}`;
   updateSopReviewActions();
@@ -356,7 +384,9 @@ async function loadBatch(batchId, autoSelectStage = false) {
     if (!autoSelectStage && activeWorkflowStage === 'sop') await loadSopWorkspace();
     if (!autoSelectStage && activeWorkflowStage === 'redaction' && batchState.redaction_ready && selectedRedactionDemo
       && !(isCurrentRedaction(redactionState) && (redactionState.revising || hasRedactionChanges() || redactionSaving === redactionState))) await loadRedaction();
-    if (!autoSelectStage && activeWorkflowStage === 'simulation') await loadSimulations();
+    if (!autoSelectStage && activeWorkflowStage === 'simulation') {
+      await Promise.all([loadSimulations(), topologyEditor.load()]);
+    }
     if (batchState.job?.status === 'queued' || batchState.job?.status === 'running') pollJob(batchState.job.job_id);
   } catch (error) { toast(error.message, true); }
 }
@@ -776,10 +806,12 @@ function selectSopSubstage(stage) {
   activeSopSubstage = stage;
   $('sopObservationsWorkspace').hidden = stage !== 'observations';
   $('sopNodesWorkspace').hidden = stage !== 'nodes';
-  [['sopObservationsTab', 'observations'], ['sopNodesTab', 'nodes']].forEach(([id, key]) => {
+  $('sopTopologyWorkspace').hidden = stage !== 'topology';
+  [['sopObservationsTab', 'observations'], ['sopNodesTab', 'nodes'], ['sopTopologyTab', 'topology']].forEach(([id, key]) => {
     $(id).classList.toggle('active', key === stage);
     $(id).setAttribute('aria-pressed', String(key === stage));
   });
+  if (stage === 'topology') topologyEditor.load();
 }
 
 async function loadSopWorkspace() {
@@ -1037,6 +1069,7 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
     $('sopEditorEmpty').hidden = Boolean(data.candidate);
     const root = $('sopCandidateList'); root.replaceChildren();
     for (const node of data.candidate?.nodes || []) root.append(renderSopNode(node, data.concepts || []));
+    renderKnowledgeNotice(data.candidate?.knowledge_retrieval);
     sopState = { batch, data, originalNodes: new Map(collectSopReviews().map((node) => [node.question_id, JSON.stringify(node)])) };
     if (!data.archive_id && typeof data.needs_rebuild === 'boolean') {
       batchState.sop_needs_rebuild = data.needs_rebuild;
@@ -1105,7 +1138,50 @@ function renderSopNode(node, concepts) {
     const p=document.createElement('p'); p.textContent=`${item.demo_id} · ${item.segment_id}：“${item.quote}”`; evidence.append(p);
   });
   card.append(head,grid,reason,audit,evidence);
+  if (node.knowledge_evidence?.length) {
+    const sources = document.createElement('details');
+    sources.className = 'interview-sop-evidence';
+    const header = document.createElement('summary');
+    header.textContent = `专业知识引用（${node.knowledge_evidence.length} 条）`;
+    sources.append(header);
+    node.knowledge_evidence.forEach((item) => {
+      const entry = document.createElement('p');
+      const reference = [item.title, item.source_version && `版本 ${item.source_version}`, item.locator, item.chunk_id]
+        .filter(Boolean).join(' · ');
+      entry.textContent = [reference, item.quote && `“${item.quote}”`].filter(Boolean).join('\n');
+      if (item.source_url) {
+        try {
+          const url = new URL(item.source_url);
+          if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+            const link = document.createElement('a');
+            link.href = url.href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = '查看原始出处';
+            entry.append(' ', link);
+          }
+        } catch {
+          // A legacy source with an invalid URL still has a readable excerpt.
+        }
+      }
+      sources.append(entry);
+    });
+    card.append(sources);
+  }
   return card;
+}
+
+function renderKnowledgeNotice(retrieval) {
+  const notice = $('sopKnowledgeNotice');
+  notice.hidden = !retrieval;
+  if (!retrieval) return;
+  const revision = retrieval.revision ? ` · 知识库修订 ${String(retrieval.revision).slice(0, 12)}` : '';
+  const labels = {
+    retrieved: `检索了 ${retrieval.retrieved_chunk_ids?.length || 0} 条专业知识片段，逐条引用请查看节点证据`,
+    no_matches: '本次生成未检索到匹配的专业知识片段',
+    not_configured: '本次生成使用已复核语料，暂无已审核的专业知识片段',
+  };
+  notice.textContent = `${labels[retrieval.status] || '专业知识检索结果已记录'}${revision}`;
 }
 
 function field(label, value, name, multiline=false) {
@@ -1152,6 +1228,7 @@ async function saveSopReviews() {
     state.data.reviewed_count = result.reviewed_count;
     toast(`已保存 ${nodes.length} 项 SOP 评审`);
     await loadSop({ archiveId: null, force: true });
+    await topologyEditor.load();
   } catch (error) {
     if (sopState === state && state.batch === currentBatch) {
       if (error.status === 409) state.conflict = `${error.message} 本页未保存修改仍保留。`;
@@ -1174,6 +1251,10 @@ function simulationIsCurrent(batch, session) {
 function requestId() {
   return globalThis.crypto?.randomUUID?.().replaceAll('-', '')
     || `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+}
+
+function simulationModeLabel(state) {
+  return state.routing_mode === 'topology' ? '拓扑分支' : '顺序问诊';
 }
 
 async function loadSimulations(prefer = selectedSimulationId) {
@@ -1200,9 +1281,11 @@ async function loadSimulations(prefer = selectedSimulationId) {
       return;
     }
     sessions.forEach((session) => {
-      const progress = `${session.progress?.completed_nodes || 0}/${session.progress?.total_nodes || 0}`;
+      const progress = session.routing_mode === 'topology'
+        ? `已访问 ${session.progress?.visited_nodes || 0} 题`
+        : `${session.progress?.completed_nodes || 0}/${session.progress?.total_nodes || 0}`;
       const date = session.created_at ? new Date(session.created_at).toLocaleString() : '时间未知';
-      select.add(new Option(`${date} · ${session.protocol_version} · ${progress} · ${session.status === 'completed' ? '已完成' : '进行中'}`, session.session_id));
+      select.add(new Option(`${date} · ${simulationModeLabel(session)} · ${session.protocol_version} · ${progress} · ${session.status === 'completed' ? '已完成' : '进行中'}`, session.session_id));
     });
     select.disabled = false;
     selectedSimulationId = sessions.some((item) => item.session_id === prefer) ? prefer : sessions[0].session_id;
@@ -1265,7 +1348,7 @@ function renderSimulationControls(state) {
   $('retrySimulationTurnBtn').hidden = !pending;
   $('retrySimulationTurnBtn').disabled = busy || completed;
   $('retrySimulationTurnBtn').textContent = busy ? '模型整理中…' : '重试原回答';
-  $('startSimulationBtn').disabled = Boolean(startingSimulationBatch) || !sopCanStartSimulation();
+  updateSimulationStart();
   $('refreshSimulationsBtn').disabled = busy || !currentBatch;
   $('simulationFactList').querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = busy || el.dataset.locked === 'true'; });
 }
@@ -1274,14 +1357,19 @@ function renderSimulation(state) {
   $('simulationEmpty').hidden = true;
   $('simulationWorkspace').hidden = false;
   const completed = state.status !== 'in_progress';
+  const branched = state.routing_mode === 'topology';
+  const modeLabel = simulationModeLabel(state);
   const pendingFacts = (state.facts || []).filter((fact) => !fact.review_status || fact.review_status === 'pending_clinician_review').length;
-  $('simulationStageBadge').textContent = completed ? `模拟完成 · ${pendingFacts} 条待复核` : '模拟进行中';
+  $('simulationStageBadge').textContent = completed ? `${modeLabel}完成 · ${pendingFacts} 条待复核` : `${modeLabel}进行中`;
   $('simulationStageBadge').className = `status-chip ${completed && !pendingFacts ? 'ready' : 'progress'}`;
-  $('simulationMeta').textContent = `SOP ${state.protocol_id} · ${state.protocol_version} · 修订 ${String(state.protocol_revision || '').slice(0, 12)} · 事实结构 ${state.fact_schema_id} ${state.fact_schema_version} · 模型 ${state.extractor_model}`;
+  const topologyRevision = state.topology_revision ? ` · 拓扑修订 ${String(state.topology_revision).slice(0, 12)}` : '';
+  $('simulationMeta').textContent = `${modeLabel} · SOP ${state.protocol_id} · ${state.protocol_version} · 修订 ${String(state.protocol_revision || '').slice(0, 12)}${topologyRevision} · 事实结构 ${state.fact_schema_id} ${state.fact_schema_version} · 模型 ${state.extractor_model}`;
   const progress = state.progress || {};
   const totalConcepts = progress.total_concepts ?? (state.concept_states || []).length;
   $('simulationProgress').innerHTML = [
-    ['问题已处理', `${progress.completed_nodes || 0} / ${progress.total_nodes || 0}`],
+    ...(branched
+      ? [['已访问 / 全图节点', `${progress.visited_nodes || 0} / ${progress.total_nodes || 0}`]]
+      : [['问题已处理', `${progress.completed_nodes || 0} / ${progress.total_nodes || 0}`]]),
     ['字段已处理', totalConcepts ? `${progress.processed_concepts || 0} / ${totalConcepts}` : '暂无映射字段'],
     ['已有明确值', String(progress.known_concepts || 0)],
     ['待补 / 有冲突', `${progress.missing_concepts || 0} / ${progress.conflicting_concepts || 0}`],
@@ -1305,10 +1393,28 @@ function renderSimulation(state) {
     transcript.append(article);
   });
   transcript.scrollTop = transcript.scrollHeight;
+  renderSimulationRouting(state);
   renderConceptStates(state);
   renderSimulationFacts(state);
   renderFactReviewHistory(state);
   renderSimulationControls(state);
+}
+
+function renderSimulationRouting(state) {
+  const history = $('simulationRoutingHistory');
+  history.replaceChildren();
+  const fields = { state: '采集状态', assertion_status: '明确断言', value: '字段值' };
+  const labels = new Map((state.concept_states || []).map((item) => [item.concept_id, item.label]));
+  for (const outcome of state.node_outcomes || []) {
+    const step = outcome.transition;
+    if (!step) continue;
+    const rule = step.field === 'default' ? '兜底'
+      : [labels.get(step.concept_id) || step.concept_id, fields[step.field], `优先级 ${step.priority}`].filter(Boolean).join(' · ');
+    const item = document.createElement('li');
+    item.textContent = `${outcome.question_id || step.from_node_id} → ${step.to_node_id || '结束模拟'}（${rule}）`;
+    history.append(item);
+  }
+  history.hidden = !history.childElementCount;
 }
 
 function renderConceptStates(state) {
@@ -1515,18 +1621,28 @@ async function reviewSimulationFact(fact, decision, details) {
 
 async function startSimulation() {
   if (!currentBatch || startingSimulationBatch || !sopCanStartSimulation()) return;
+  const routingMode = $('simulationRoutingMode').value;
+  if (routingMode === 'topology' && !topologyEditor.available()) return;
   const batch = currentBatch; startingSimulationBatch = batch;
-  $('startSimulationBtn').disabled = true;
+  updateSimulationStart();
   try {
-    const session = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations`, { method: 'POST' });
+    const session = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/simulations`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ routing_mode: routingMode }),
+    });
     if (currentBatch !== batch) return;
     selectedSimulationId = session.session_id;
     await loadSimulations(session.session_id);
     toast('模拟会话已建立，已固定当前 SOP 和事实结构版本。');
-  } catch (error) { if (currentBatch === batch) toast(error.message, true); }
+  } catch (error) {
+    if (currentBatch === batch) {
+      toast(error.message, true);
+      await topologyEditor.load();
+    }
+  }
   finally {
     startingSimulationBatch = '';
-    $('startSimulationBtn').disabled = !sopCanStartSimulation();
+    updateSimulationStart();
   }
 }
 
@@ -1633,7 +1749,7 @@ function bindEvents() {
   });
   $('interviewUploadBtn').addEventListener('click', async () => {
     const files=[...$('interviewAudioFiles').files];
-    if (!files.length || !mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews()) return;
+    if (!files.length || !mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) return;
     const form=new FormData();
     const batchId=$('interviewBatchInput').value.trim();
     if (batchId) form.append('batch_id',batchId);
@@ -1655,7 +1771,7 @@ function bindEvents() {
   });
   $('interviewRefreshBtn').addEventListener('click',()=>refreshBatches(currentBatch));
   $('interviewBatchSelect').addEventListener('change',(event)=>{
-    if (!mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews()) {
+    if (!mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) {
       event.target.value = currentBatch;
       return;
     }
@@ -1698,6 +1814,7 @@ function bindEvents() {
   $('extractObservationsBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/extract-observations`,{method:'POST'}));
   $('sopObservationsTab').addEventListener('click',()=>selectSopSubstage('observations'));
   $('sopNodesTab').addEventListener('click',()=>selectSopSubstage('nodes'));
+  $('sopTopologyTab').addEventListener('click',()=>selectSopSubstage('topology'));
   $('observationFilter').addEventListener('change',renderObservations);
   $('saveSopReviewsBtn').addEventListener('click',saveSopReviews);
   $('sopCandidateList').addEventListener('input', updateSopReviewActions);
@@ -1710,7 +1827,11 @@ function bindEvents() {
     else event.target.value = sopState?.data.archive_id || '';
   });
   $('startSimulationBtn').addEventListener('click',startSimulation);
-  $('refreshSimulationsBtn').addEventListener('click',()=>loadSimulations(selectedSimulationId));
+  $('simulationRoutingMode').addEventListener('change', updateSimulationStart);
+  $('refreshSimulationsBtn').addEventListener('click',()=>{
+    loadSimulations(selectedSimulationId);
+    topologyEditor.load();
+  });
   $('simulationSessionSelect').addEventListener('change',(event)=>{
     simulationListLoad += 1;
     if (event.target.value !== selectedSimulationId) $('simulationAnswer').value = '';

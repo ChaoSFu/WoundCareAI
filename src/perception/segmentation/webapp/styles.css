@@ -3406,6 +3406,82 @@ code {
 .interview-sop-substeps { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 16px; }
 .interview-sop-substeps button { padding: 9px 13px; border-radius: 9px; font-size: 12px; }
 .interview-sop-substeps button.active { background: #edf4ff; border-color: #c1d5fb; color: #245ca9; }
+.interview-topology-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.interview-topology-head h4, .interview-topology-head h5 { margin: 0; }
+.interview-topology-head h4 { font-size: 17px; }
+.interview-topology-head .interview-inline-note { margin-top: 5px; }
+.interview-topology-entry { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 16px 0 12px; }
+.interview-topology-field { display: grid; gap: 5px; min-width: 0; color: var(--ink-soft); font-size: 12px; font-weight: 700; }
+.interview-topology-field > :is(select, input) { width: 100%; min-width: 0; padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font: inherit; }
+.interview-topology-layout { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); align-items: start; gap: 12px; }
+.interview-topology-panel { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: #f7fafb; }
+.interview-topology-panel h5 { margin: 0 0 12px; color: var(--ink); font-size: 14px; }
+.interview-topology-panel .interview-topology-head { align-items: center; margin-bottom: 10px; }
+.interview-topology-panel .interview-topology-head h5 { margin: 0; }
+.interview-topology-diagram {
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+}
+.interview-topology-board { position: relative; margin-inline: auto; }
+.interview-topology-board > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.interview-topology-line-condition { fill: none; stroke: #187669; stroke-width: 2; }
+.interview-topology-line-fallback { fill: none; stroke: #657587; stroke-width: 2; stroke-dasharray: 5 4; }
+.interview-topology-arrow-condition { fill: #187669; }
+.interview-topology-arrow-fallback { fill: #657587; }
+.interview-topology-board > .interview-topology-diagram-node {
+  position: absolute;
+  top: var(--node-y);
+  left: var(--node-x);
+  display: grid;
+  align-content: center;
+  width: var(--node-width);
+  height: var(--node-height);
+  box-sizing: border-box;
+  border: 1px solid #adbec9;
+  border-radius: 8px;
+  padding: 5px 9px;
+  background: #f4f7fa;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: left;
+}
+.interview-topology-diagram-node[data-selected="true"] {
+  border-color: #238073;
+  background: #e4f4f1;
+}
+.interview-topology-diagram-node span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.interview-topology-graph, .interview-topology-rules { display: grid; gap: 10px; }
+.interview-topology-graph { max-height: 560px; overflow: auto; padding: 2px; }
+.interview-topology-node { padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: white; }
+.interview-topology-node[data-selected="true"] { border-color: #479083; }
+.interview-topology-node > button { display: flex; width: 100%; justify-content: space-between; align-items: start; gap: 8px; padding: 7px 9px; border-radius: 7px; text-align: left; white-space: normal; }
+.interview-topology-node > button span:first-child { overflow-wrap: anywhere; }
+.interview-topology-entry-mark { flex: none; color: #206257; font-size: 11px; }
+.interview-topology-edges { margin: 6px 0 1px 12px; padding: 0 0 0 13px; list-style: none; border-left: 1px solid #9fb3b6; }
+.interview-topology-edges li { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 8px; padding: 6px 0; color: var(--ink-soft); font-size: 12px; overflow-wrap: anywhere; }
+.interview-topology-edges li::before { position: absolute; top: 14px; left: -13px; width: 9px; border-top: 1px solid #9fb3b6; content: ''; }
+.interview-topology-edges li button { padding: 2px 6px; border-radius: 5px; font-size: 12px; }
+.interview-topology-missing { margin: 7px 0 1px; color: #7c5c26; font-size: 12px; }
+.interview-topology-rule { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
+.interview-topology-rule legend { padding: 0 5px; color: var(--ink); font-size: 12px; font-weight: 700; }
+.interview-topology-rule button { align-self: end; justify-self: start; }
+.interview-topology-errors { margin: 12px 0 0; padding: 8px 10px 8px 27px; border-radius: 8px; background: #fff5e7; color: #734719; font-size: 12px; line-height: 1.5; }
+.interview-topology-errors li { margin: 3px 0; overflow-wrap: anywhere; }
+.interview-routing-history { margin: 8px 0 0; padding-left: 20px; color: var(--ink-soft); font-size: 12px; line-height: 1.55; }
+@media (max-width: 900px) {
+  .interview-topology-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .interview-topology-entry, .interview-topology-rule { grid-template-columns: 1fr; }
+}
 .interview-observation-layout { display: grid; grid-template-columns: minmax(200px,.6fr) minmax(0,1.5fr); gap: 14px; align-items: start; }
 .interview-observation-list { display: grid; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 11px; background: #fff; }
 .interview-observation-list > label { font-size: 12px; font-weight: 700; }

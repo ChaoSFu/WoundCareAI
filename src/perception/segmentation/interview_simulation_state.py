@@ -45,9 +45,10 @@ def active_facts(session: dict[str, Any]) -> list[dict[str, Any]]:
             if fact.get("review_status") not in INACTIVE_REVIEWS]
 
 
-def concept_states(session: dict[str, Any]) -> list[dict[str, Any]]:
+def concept_states(session: dict[str, Any], *, question_ids: set[str] | None = None) -> list[dict[str, Any]]:
     concepts = list(dict.fromkeys(
         concept for node in session.get("protocol_snapshot", {}).get("nodes", [])
+        if question_ids is None or node.get("question_id") in question_ids
         for concept in node.get("concept_ids", [])
     ))
     definitions = {item.get("concept_id"): item

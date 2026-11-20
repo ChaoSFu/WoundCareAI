@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "chunks": [
+    {
+      "chunk_id": "international_pi_2026.skin_change",
+      "title": "International Guideline · 压力性损伤皮肤及组织评估",
+      "source_version": "第 4 版，2026",
+      "locator": "Skin and Tissue Assessment · STA1 / Implementation considerations",
+      "source_url": "https://www.internationalguideline.com/assessment",
+      "text": "在压力性损伤相关评估中，纳入患者及照护者对皮肤变化的反馈。问诊可用直接、易懂的问题收集他们看到或感到的变化，并把自述与医护的视诊、触诊记录区分。",
+      "concept_ids": ["wound.change", "care.support"],
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "international_pi_2026.localized_pain",
+      "title": "International Guideline · 压力性损伤皮肤及组织评估",
+      "source_version": "第 4 版，2026",
+      "locator": "Skin and Tissue Assessment · STA1 / Implementation considerations",
+      "source_url": "https://www.internationalguideline.com/assessment",
+      "text": "皮肤评估可以询问局部疼痛的位置和感受。部分患者无法感知或表达疼痛，回答能力与患者自述的疼痛情况需要分别理解。",
+      "concept_ids": ["wound.pain", "wound.location"],
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "iwgdf_2023.foot_ulcer_location",
+      "title": "IWGDF Practical Guidelines · 糖尿病相关足部溃疡评估",
+      "source_version": "2023 更新版",
+      "locator": "第 4.1.1 节 Classification of the foot ulcer · Site",
+      "source_url": "https://iwgdfguidelines.org/wp-content/uploads/2023/07/IWGDF-2023-01-Practical-Guidelines.pdf",
+      "text": "糖尿病相关足部溃疡评估会记录伤口在足部的具体部位。问诊可收集患者能描述的左右侧和位置，再由医护确认专业部位记录。",
+      "concept_ids": ["wound.location"],
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "iwgdf_2023.foot_ulcer_context",
+      "title": "IWGDF Practical Guidelines · 糖尿病相关足部溃疡评估",
+      "source_version": "2023 更新版",
+      "locator": "第 4.1.2 节 Determining the cause of the ulcer",
+      "source_url": "https://iwgdfguidelines.org/wp-content/uploads/2023/07/IWGDF-2023-01-Practical-Guidelines.pdf",
+      "text": "了解足部伤口出现前的可能事件，包括患者报告的鞋具、赤脚或活动经历。问诊记录患者能确认的经历和时间，并保留不确定表达，供医护进一步评估。",
+      "concept_ids": ["wound.cause", "wound.onset"],
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    }
+  ]
+}

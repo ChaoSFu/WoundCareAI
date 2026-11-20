@@ -126,6 +126,12 @@ def sop_source_state(
     if not rows or any(row.get("redaction_status") != "approved" for row in rows):
         return {"status": "stale", "reason": "批次仍有脱敏稿待确认。"}
 
+    from .interview_knowledge import knowledge_rebuild_reason
+
+    knowledge_reason = knowledge_rebuild_reason(project_root, candidate)
+    if knowledge_reason:
+        return {"status": "stale", "reason": knowledge_reason}
+
     fields = ("observation_review_revision", "observation_source_revision", "concept_catalog_revision")
     if not any(key in candidate for key in (*fields, "accepted_input_revision")):
         try:

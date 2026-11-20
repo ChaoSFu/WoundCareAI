@@ -1652,10 +1652,33 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
 
-    @app.post("/api/interviews/batches/{batch_id}/simulations")
-    def start_interview_simulation(batch_id: str) -> JSONResponse:
+    @app.get("/api/interviews/batches/{batch_id}/sop/topology")
+    def get_interview_topology(batch_id: str) -> JSONResponse:
         try:
-            return JSONResponse(app.state.interview_workflow.start_simulation(batch_id), status_code=201)
+            return JSONResponse(app.state.interview_workflow.get_topology(batch_id))
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.put("/api/interviews/batches/{batch_id}/sop/topology")
+    async def save_interview_topology(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = await run_in_threadpool(
+                app.state.interview_workflow.save_topology,
+                batch_id, payload.get("topology"), payload.get("expected_revision"), payload.get("action"),
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/simulations")
+    async def start_interview_simulation(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json() if await request.body() else {}
+            session = await run_in_threadpool(
+                app.state.interview_workflow.start_simulation, batch_id, payload.get("routing_mode", "sequential"),
+            )
+            return JSONResponse(session, status_code=201)
         except Exception as exc:
             _raise_bad_request(exc)
 

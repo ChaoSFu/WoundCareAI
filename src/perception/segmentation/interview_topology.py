@@ -1,0 +1,199 @@
+"""Validate administrator-reviewed routing rules for the interview sandbox."""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from math import isfinite
+from typing import Any, Sequence
+
+
+FIELD_STATES = (
+    "known", "missing", "conflicting", "uncertain", "unknown", "declined", "not_applicable",
+)
+KNOWN_ASSERTIONS = ("present", "absent")
+CONDITION_FIELDS = ("state", "assertion_status", "value")
+
+
+class TopologyValidationError(ValueError):
+    """A proposed topology cannot be used to start a sandbox session."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = errors
+        super().__init__(" ".join(errors))
+
+
+def _scalar_kind(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int) or (isinstance(value, float) and isfinite(value)):
+        return "number"
+    if isinstance(value, str) and value.strip():
+        return "string"
+    return None
+
+
+def _nodes_by_id(nodes: Sequence[dict[str, Any]]) -> dict[str, set[str]]:
+    index: dict[str, set[str]] = {}
+    for node in nodes:
+        review = node.get("review")
+        if node.get("review_decision") == "reject" or (isinstance(review, dict) and review.get("decision") == "reject"):
+            continue
+        node_id = node.get("question_id")
+        if not isinstance(node_id, str) or not node_id.strip() or node_id in index:
+            raise TopologyValidationError(["候选 SOP 的节点编号缺失或重复。"])
+        index[node_id] = set(node.get("concept_ids") or [])
+    if not index:
+        raise TopologyValidationError(["候选 SOP 没有可用于拓扑的问诊节点。"])
+    return index
+
+
+def _rule_errors(
+    rule: Any, nodes: dict[str, set[str]], catalog: dict[str, dict[str, Any]], label: str,
+) -> list[str]:
+    if not isinstance(rule, dict):
+        return [f"{label}须为对象。"]
+
+    errors = []
+    source = rule.get("from_node_id")
+    target = rule.get("to_node_id")
+    field = rule.get("field")
+    concept = rule.get("concept_id")
+    operator = rule.get("operator")
+    priority = rule.get("priority")
+    value = rule.get("value")
+    source_valid = isinstance(source, str) and source in nodes
+    if not source_valid:
+        errors.append(f"{label}引用了无效或已驳回的起点。")
+    if "to_node_id" not in rule or (target is not None and (not isinstance(target, str) or target not in nodes)):
+        errors.append(f"{label}须指定可用的目标节点或明确结束。")
+
+    if field == "default":
+        if operator != "always" or any(item is not None for item in (concept, priority, value)):
+            errors.append(f"{label}的默认去向须无条件执行，并且无字段、条件值或优先级。")
+        return errors
+
+    if field not in CONDITION_FIELDS or operator != "eq":
+        errors.append(f"{label}仅支持字段状态、明确断言或精确值的等于条件。")
+    if type(priority) is not int or priority < 1:
+        errors.append(f"{label}的优先级须为正整数。")
+    if not isinstance(concept, str) or not source_valid or concept not in nodes[source]:
+        errors.append(f"{label}只可引用起点节点采集的字段。")
+        return errors
+    if field == "state" and value not in FIELD_STATES:
+        errors.append(f"{label}的字段状态无效。")
+    if field == "assertion_status" and value not in KNOWN_ASSERTIONS:
+        errors.append(f"{label}的明确断言仅支持肯定或否定。")
+    if field == "value":
+        kind = _scalar_kind(value)
+        expected_kind = catalog.get(concept, {}).get("value_type")
+        if kind is None or (expected_kind and expected_kind != kind):
+            errors.append(f"{label}的精确值须为有效标量，并且符合该字段的类型。")
+    return errors
+
+
+def _graph_errors(
+    entry: str, nodes: dict[str, set[str]], grouped: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    errors = []
+    edges = {
+        node: {rule["to_node_id"] for rule in rules if rule["to_node_id"] is not None}
+        for node, rules in grouped.items()
+    }
+    reachable = {entry}
+    queue = deque([entry])
+    while queue:
+        for target in edges[queue.popleft()] - reachable:
+            reachable.add(target)
+            queue.append(target)
+    if len(reachable) != len(nodes):
+        errors.append(f"入口无法到达这些节点：{', '.join(node for node in nodes if node not in reachable)}。")
+
+    incoming = Counter(target for targets in edges.values() for target in targets)
+    queue = deque(node for node in nodes if not incoming[node])
+    removed = 0
+    while queue:
+        removed += 1
+        for target in edges[queue.popleft()]:
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                queue.append(target)
+    if removed != len(nodes):
+        errors.append("问诊拓扑存在循环，请为分支配置可结束的路径。")
+    return errors
+
+
+def normalize_topology(
+    topology: Any,
+    nodes: Sequence[dict[str, Any]],
+    concept_catalog: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Return a validated, canonical graph bound to the supplied SOP nodes.
+
+    Each node needs a default route. The graph is acyclic, so following any
+    combination of routes eventually reaches an explicit null destination.
+    """
+    index = _nodes_by_id(nodes)
+    if not isinstance(topology, dict) or not isinstance(topology.get("rules"), list):
+        raise TopologyValidationError(["拓扑须包含入口节点和分支规则列表。"])
+    entry = topology.get("entry_node_id")
+    if not isinstance(entry, str) or entry not in index:
+        raise TopologyValidationError(["拓扑入口须为可用的问诊节点。"])
+    catalog = {definition["concept_id"]: definition for definition in concept_catalog or []}
+
+    errors = []
+    grouped: dict[str, list[dict[str, Any]]] = {node: [] for node in index}
+    for position, rule in enumerate(topology["rules"], 1):
+        rule_errors = _rule_errors(rule, index, catalog, f"第 {position} 条规则")
+        errors.extend(rule_errors)
+        if not rule_errors:
+            grouped[rule["from_node_id"]].append({
+                key: rule.get(key) for key in (
+                    "from_node_id", "concept_id", "field", "operator", "value", "to_node_id", "priority",
+                )
+            })
+    if errors:
+        raise TopologyValidationError(errors)
+
+    normalized = []
+    for node_id, rules in grouped.items():
+        defaults = [rule for rule in rules if rule["field"] == "default"]
+        conditions = [rule for rule in rules if rule["field"] != "default"]
+        if len(defaults) != 1:
+            errors.append(f"节点 {node_id} 须有且仅有一个默认去向。")
+        priorities = {rule["priority"] for rule in conditions}
+        if len(priorities) != len(conditions):
+            errors.append(f"节点 {node_id} 的条件优先级须各不相同。")
+        predicates = {(rule["concept_id"], rule["field"], _scalar_kind(rule["value"]), rule["value"])
+                      for rule in conditions}
+        if len(predicates) != len(conditions):
+            errors.append(f"节点 {node_id} 存在重复条件。")
+        normalized.extend(sorted(conditions, key=lambda rule: rule["priority"]) + defaults)
+    if errors:
+        raise TopologyValidationError(errors)
+    errors = _graph_errors(entry, index, grouped)
+    if errors:
+        raise TopologyValidationError(errors)
+    return {"entry_node_id": entry, "rules": normalized}
+
+
+def choose_transition(
+    topology: dict[str, Any], node_id: str, concept_states: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Match the first condition for this node and fall back to its default."""
+    states = {item["concept_id"]: item for item in concept_states}
+    for rule in topology["rules"]:
+        if rule["from_node_id"] != node_id:
+            continue
+        field = rule["field"]
+        if field == "default":
+            return rule
+        state = states.get(rule["concept_id"], {})
+        expected = rule["value"]
+        if field == "state" and state.get("state", "missing") == expected:
+            return rule
+        if field == "state" or state.get("state") != "known":
+            continue
+        actual = state.get(field)
+        if _scalar_kind(actual) == _scalar_kind(expected) and actual == expected:
+            return rule
+    raise TopologyValidationError(["当前节点缺少默认去向，请重新核对拓扑。"])

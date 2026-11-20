@@ -1,0 +1,423 @@
+import { renderTopologyDiagram } from './interview-topology-diagram.js?v=interview-topology-1';
+
+const $ = (id) => document.getElementById(id);
+
+const topologyStatuses = {
+  missing: '待配置', draft: '拓扑草案', approved: '沙盒已批准', stale: '需要重新评审',
+};
+const ruleFields = {
+  state: '采集状态', assertion_status: '明确断言', value: '字段值', default: '兜底分支',
+};
+const ruleStates = {
+  known: '已知', missing: '待补充', conflicting: '有冲突', uncertain: '不确定 / 估计',
+  unknown: '不知道', declined: '暂不回答', not_applicable: '不适用',
+};
+const assertions = { present: '明确提供', absent: '明确否认' };
+const endLabel = '结束模拟';
+
+function replaceOptions(select, choices, value) {
+  select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+  if (value && !choices.some(([id]) => id === value)) {
+    select.add(new Option(`${value}（当前不可用）`, value));
+  }
+  select.value = value ?? '';
+}
+
+function fieldLabel(text, input) {
+  const label = document.createElement('label');
+  label.className = 'interview-topology-field';
+  label.append(text, input);
+  return label;
+}
+
+function selectField(text, choices, value, onChange) {
+  const select = document.createElement('select');
+  replaceOptions(select, choices, value);
+  select.addEventListener('change', () => onChange(select.value));
+  return fieldLabel(text, select);
+}
+
+function ruleValueText(rule) {
+  if (rule.field === 'state') return ruleStates[rule.value] || '待选择';
+  if (rule.field === 'assertion_status') return assertions[rule.value] || '待选择';
+  if (typeof rule.value === 'boolean') return rule.value ? '是' : '否';
+  return rule.value === null || rule.value === '' ? '待填写' : String(rule.value);
+}
+
+function nodeLabel(node) {
+  return `${node.question_id} · ${node.candidate_question || node.question_intent || '未填写问题'}`;
+}
+
+export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, onAvailabilityChange }) {
+  let record = null;
+  let draft = null;
+  let baseline = '';
+  let revision = null;
+  let candidateRevision = '';
+  let selected = '';
+  let loadToken = 0;
+  let saving = false;
+  let error = '';
+
+  const nodes = () => record?.nodes || [];
+  const orphanedRules = () => {
+    const ids = new Set(nodes().map((node) => node.question_id));
+    return (draft?.rules || []).filter((rule) => !ids.has(rule.from_node_id));
+  };
+  const concepts = () => new Map((record?.concepts || []).map((item) => [item.concept_id, item]));
+  const serialize = () => JSON.stringify(draft);
+  const hasChanges = () => Boolean(draft && serialize() !== baseline);
+  const hasConflict = () => Boolean(hasChanges()
+    && (revision !== record?.editing_revision || candidateRevision !== record?.candidate_revision));
+  const controlsLocked = () => saving || isBusy() || !canEdit() || hasConflict();
+  const available = () => Boolean(record?.available && canEdit());
+
+  function reset() {
+    loadToken += 1;
+    record = null;
+    draft = null;
+    selected = '';
+    error = '';
+    saving = false;
+    render();
+    onAvailabilityChange();
+  }
+
+  function adopt(next, force) {
+    const preserve = hasChanges() && !force;
+    record = next;
+    if (!preserve) {
+      const topology = next.topology;
+      draft = {
+        entry_node_id: topology?.entry_node_id || nodes()[0]?.question_id || '',
+        rules: (topology?.rules || []).map((rule) => ({ ...rule })),
+      };
+      baseline = serialize();
+      revision = next.editing_revision;
+      candidateRevision = next.candidate_revision;
+    }
+    if (!nodes().some((node) => node.question_id === selected)) {
+      selected = nodes().find((node) => node.question_id === draft.entry_node_id)?.question_id
+        || nodes()[0]?.question_id || '';
+    }
+  }
+
+  function ruleCondition(rule, fields) {
+    if (rule.field === 'default') return '兜底';
+    const label = fields.get(rule.concept_id)?.label || rule.concept_id || '待选字段';
+    return `${rule.priority || '—'} · ${label} / ${ruleFields[rule.field] || '条件'} = ${ruleValueText(rule)}`;
+  }
+
+  function renderGraph() {
+    const graph = $('topologyGraph');
+    graph.replaceChildren();
+    const definitions = concepts();
+    const grouped = new Map(nodes().map((node) => [node.question_id, []]));
+    draft.rules.forEach((rule) => grouped.get(rule.from_node_id)?.push(rule));
+    renderTopologyDiagram($('topologyDiagram'), {
+      nodes: nodes(), grouped, entry: draft.entry_node_id, selected,
+      choose: (id) => chooseNode(id, true), describe: (rule) => ruleCondition(rule, definitions),
+    });
+    for (const node of nodes()) {
+      const id = node.question_id;
+      const card = document.createElement('div');
+      card.className = 'interview-topology-node';
+      card.dataset.selected = String(id === selected);
+      const title = document.createElement('button');
+      title.type = 'button';
+      title.setAttribute('aria-pressed', String(id === selected));
+      const label = document.createElement('span');
+      label.textContent = nodeLabel(node);
+      title.append(label);
+      if (id === draft.entry_node_id) {
+        const entry = document.createElement('span');
+        entry.className = 'interview-topology-entry-mark';
+        entry.textContent = '入口';
+        title.append(entry);
+      }
+      title.addEventListener('click', () => chooseNode(id, true));
+      card.append(title);
+      const rules = grouped.get(id);
+      if (rules.length) {
+        const list = document.createElement('ul');
+        list.className = 'interview-topology-edges';
+        const priority = (rule) => rule.field === 'default' ? Infinity : rule.priority || Infinity;
+        for (const rule of [...rules].sort((a, b) => priority(a) - priority(b))) {
+          const edge = document.createElement('li');
+          const condition = document.createElement('span');
+          condition.textContent = `${ruleCondition(rule, definitions)} →`;
+          edge.append(condition);
+          if (grouped.has(rule.to_node_id)) {
+            const target = document.createElement('button');
+            target.type = 'button';
+            target.textContent = rule.to_node_id;
+            target.setAttribute('aria-label', `查看 ${rule.to_node_id} 的分支`);
+            target.addEventListener('click', () => chooseNode(rule.to_node_id, true));
+            edge.append(target);
+          } else {
+            const target = document.createElement('b');
+            target.textContent = rule.to_node_id ? `${rule.to_node_id}（不可用）` : endLabel;
+            edge.append(target);
+          }
+          list.append(edge);
+        }
+        card.append(list);
+      }
+      if (!rules.some((rule) => rule.field === 'default')) {
+        const missing = document.createElement('p');
+        missing.className = 'interview-topology-missing';
+        missing.textContent = '缺少兜底分支';
+        card.append(missing);
+      }
+      graph.append(card);
+    }
+  }
+
+  function updateRule(rule, changes, redraw = false) {
+    Object.assign(rule, changes);
+    renderGraph();
+    if (redraw) renderRules();
+    updateControls();
+  }
+
+  function valueField(rule) {
+    const saveValue = (value) => updateRule(rule, { value });
+    const options = rule.field === 'state' ? ruleStates : rule.field === 'assertion_status' ? assertions : null;
+    if (options) {
+      return selectField('匹配条件', [['', '请选择'], ...Object.entries(options)], rule.value, (value) => saveValue(value || null));
+    }
+    const type = concepts().get(rule.concept_id)?.value_type;
+    if (type === 'boolean') {
+      return selectField('匹配条件', [['', '请选择'], ['true', '是'], ['false', '否']],
+        rule.value === null ? '' : String(rule.value), (value) => saveValue(value === '' ? null : value === 'true'));
+    }
+    const input = document.createElement('input');
+    const numeric = type === 'number' || type === 'integer';
+    input.type = numeric ? 'number' : 'text';
+    input.step = type === 'integer' ? '1' : 'any';
+    input.maxLength = 500;
+    input.value = rule.value ?? '';
+    input.addEventListener('input', () => {
+      saveValue(input.value === '' ? null : numeric ? input.valueAsNumber : input.value);
+    });
+    return fieldLabel('匹配值（完全一致）', input);
+  }
+
+  function renderRule(rule, index, node) {
+    const fieldset = document.createElement('fieldset');
+    fieldset.className = 'interview-topology-rule';
+    const legend = document.createElement('legend');
+    legend.textContent = `规则 ${index + 1}`;
+    const fields = concepts();
+    const nodeConcepts = (node.concept_ids || []).map((id) => [id, fields.get(id)?.label || id]);
+    fieldset.append(legend, selectField('规则类型', Object.entries(ruleFields), rule.field, (field) => {
+      updateRule(rule, {
+        field,
+        operator: field === 'default' ? 'always' : 'eq',
+        concept_id: field === 'default' ? null : nodeConcepts[0]?.[0] || null,
+        value: null,
+        priority: field === 'default' ? null : nextPriority(node.question_id),
+      }, true);
+    }));
+    if (rule.field !== 'default') {
+      fieldset.append(selectField('依据字段', [['', '请选择'], ...nodeConcepts], rule.concept_id, (conceptId) => {
+        updateRule(rule, { concept_id: conceptId || null, value: null }, true);
+      }), valueField(rule));
+      const priority = document.createElement('input');
+      priority.type = 'number';
+      priority.min = '1';
+      priority.step = '1';
+      priority.value = rule.priority ?? '';
+      priority.addEventListener('input', () => updateRule(rule, { priority: priority.valueAsNumber || null }));
+      fieldset.append(fieldLabel('优先级（小的先匹配）', priority));
+    }
+    const targets = nodes().filter((item) => item.question_id !== selected)
+      .map((item) => [item.question_id, nodeLabel(item)]);
+    fieldset.append(selectField('下一步', [['', endLabel], ...targets], rule.to_node_id, (target) => {
+      updateRule(rule, { to_node_id: target || null });
+    }));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '移除规则';
+    remove.addEventListener('click', () => {
+      draft.rules.splice(draft.rules.indexOf(rule), 1);
+      renderGraph();
+      renderRules();
+      updateControls();
+      $('addTopologyRuleBtn').focus();
+    });
+    fieldset.append(remove);
+    return fieldset;
+  }
+
+  function renderRules() {
+    const root = $('topologyRules');
+    root.replaceChildren();
+    const node = nodes().find((item) => item.question_id === selected);
+    if (!node) return;
+    const rules = draft.rules.filter((rule) => rule.from_node_id === selected);
+    if (!rules.length) {
+      const empty = document.createElement('p');
+      empty.className = 'interview-empty';
+      empty.textContent = '此问题尚未配置分支。';
+      root.append(empty);
+    }
+    rules.forEach((rule, index) => root.append(renderRule(rule, index, node)));
+  }
+
+  function nextPriority(nodeId) {
+    const priorities = draft.rules.filter((rule) => rule.from_node_id === nodeId)
+      .map((rule) => rule.priority || 0);
+    return Math.max(0, ...priorities) + 1;
+  }
+
+  function chooseNode(nodeId, focus = false) {
+    selected = nodeId;
+    $('topologyNode').value = nodeId;
+    renderGraph();
+    renderRules();
+    updateControls();
+    if (focus) $('topologyNode').focus();
+  }
+
+  function addRule() {
+    const node = nodes().find((item) => item.question_id === selected);
+    if (!node || controlsLocked()) return;
+    const hasDefault = draft.rules.some((rule) => rule.from_node_id === selected && rule.field === 'default');
+    draft.rules.push({
+      from_node_id: selected,
+      concept_id: hasDefault ? node.concept_ids?.[0] || null : null,
+      field: hasDefault ? 'state' : 'default',
+      operator: hasDefault ? 'eq' : 'always',
+      priority: hasDefault ? nextPriority(selected) : null,
+      value: null,
+      to_node_id: null,
+    });
+    renderGraph();
+    renderRules();
+    updateControls();
+    $('topologyRules').lastElementChild?.querySelector('select')?.focus();
+  }
+
+  function updateControls() {
+    const enabled = Boolean(draft && nodes().length);
+    const locked = controlsLocked();
+    const conflict = hasConflict();
+    $('topologyEditor').hidden = !enabled;
+    $('topologyStatus').className = `status-chip ${available() ? 'ready' : enabled ? 'progress' : ''}`;
+    $('topologyStatus').textContent = topologyStatuses[record?.status] || '待配置';
+    const review = record?.reviewer ? ` · ${record.reviewer}${record.reviewed_at ? ` · ${new Date(record.reviewed_at).toLocaleString()}` : ''}` : '';
+    $('topologyNotice').textContent = error || (conflict
+      ? '当前 SOP 或拓扑已在别处更新。请重新加载后再提交。'
+      : !enabled ? '有可用的 SOP 草案后，可设置入口和分支。'
+        : review && record.status === 'approved' ? `已批准用于管理员沙盒${review}`
+          : record.status === 'stale' ? '原批准版本已失效，请按当前草案复核并批准分支。'
+            : '条件分支按优先级匹配。图中的「结束模拟」仅结束当前测试会话。');
+    const errors = $('topologyErrors');
+    errors.replaceChildren(...(record?.validation_errors || []).map((message) => {
+      const item = document.createElement('li');
+      item.textContent = message;
+      return item;
+    }));
+    errors.hidden = !errors.childElementCount;
+    $('topologyEntry').disabled = locked;
+    $('topologyRules').querySelectorAll('fieldset').forEach((field) => { field.disabled = locked; });
+    $('addTopologyRuleBtn').disabled = locked || !selected;
+    const orphanCount = orphanedRules().length;
+    const removeOrphans = $('removeOrphanTopologyRulesBtn');
+    removeOrphans.hidden = !orphanCount;
+    removeOrphans.disabled = locked;
+    removeOrphans.textContent = `移除 ${orphanCount} 条失效来源规则`;
+    $('reloadTopologyBtn').disabled = saving;
+    $('saveTopologyBtn').disabled = locked || !hasChanges();
+    $('approveTopologyBtn').disabled = locked || (available() && !hasChanges());
+    $('saveTopologyBtn').textContent = saving ? '正在保存…' : '保存草案';
+  }
+
+  function render() {
+    if (draft && nodes().length) {
+      const choices = nodes().map((item) => [item.question_id, nodeLabel(item)]);
+      replaceOptions($('topologyEntry'), choices, draft.entry_node_id);
+      replaceOptions($('topologyNode'), choices, selected);
+      renderGraph();
+      renderRules();
+    } else {
+      $('topologyGraph').replaceChildren();
+      $('topologyDiagram').replaceChildren();
+      $('topologyRules').replaceChildren();
+    }
+    updateControls();
+  }
+
+  async function load(force = false) {
+    const batch = getBatch();
+    if (!batch || saving) return;
+    const token = ++loadToken;
+    try {
+      const next = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop/topology`);
+      if (batch !== getBatch() || token !== loadToken) return;
+      error = '';
+      adopt(next, force);
+      render();
+      onAvailabilityChange();
+    } catch (err) {
+      if (batch !== getBatch() || token !== loadToken) return;
+      error = err.message;
+      if (!hasChanges()) reset();
+      error = err.message;
+      updateControls();
+    }
+  }
+
+  async function save(action) {
+    const batch = getBatch();
+    if (!draft || controlsLocked() || !batch) return;
+    const token = ++loadToken;
+    saving = true;
+    error = '';
+    updateControls();
+    try {
+      const next = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop/topology`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topology: draft, expected_revision: revision, action }),
+      });
+      if (batch !== getBatch() || token !== loadToken) return;
+      adopt(next, true);
+      render();
+      onAvailabilityChange();
+      toast(action === 'approve' ? '拓扑已批准，可用于新建模拟' : '拓扑草案已保存');
+    } catch (err) {
+      if (batch !== getBatch() || token !== loadToken) return;
+      error = err.message;
+      toast(error, true);
+    } finally {
+      if (batch === getBatch() && token === loadToken) {
+        saving = false;
+        updateControls();
+      }
+    }
+  }
+
+  function mayDiscard() {
+    return !saving && (!hasChanges() || window.confirm('放弃未保存的拓扑规则修改？'));
+  }
+
+  $('topologyEntry').addEventListener('change', (event) => {
+    draft.entry_node_id = event.target.value;
+    renderGraph();
+    updateControls();
+  });
+  $('topologyNode').addEventListener('change', (event) => chooseNode(event.target.value));
+  $('addTopologyRuleBtn').addEventListener('click', addRule);
+  $('removeOrphanTopologyRulesBtn').addEventListener('click', () => {
+    if (controlsLocked()) return;
+    const removed = new Set(orphanedRules());
+    draft.rules = draft.rules.filter((rule) => !removed.has(rule));
+    render();
+  });
+  $('reloadTopologyBtn').addEventListener('click', () => { if (mayDiscard()) load(true); });
+  $('saveTopologyBtn').addEventListener('click', () => save('save'));
+  $('approveTopologyBtn').addEventListener('click', () => save('approve'));
+
+  return { reset, load, available, mayDiscard, updateControls };
+}

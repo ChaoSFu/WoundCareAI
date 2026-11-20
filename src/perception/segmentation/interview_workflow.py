@@ -29,6 +29,7 @@ from .interview_simulation_state import (
 )
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_source_state
+from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
 
 from scripts.interviews.offline_sop_pipeline import (
     batch_root,
@@ -47,6 +48,8 @@ SIMULATION_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 CONCEPT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 SIMULATION_FACT_SCHEMA_ID = "woundcare.interview_fact"
 SIMULATION_FACT_SCHEMA_VERSION = "1.2.0"
+SOP_TOPOLOGY = Path("review/sop_topology.json")
+SOP_REVIEW_TEXT_FIELDS = ("question_intent", "candidate_question", "trigger_hypothesis", "next_step_hypothesis")
 ALLOWED_ROLES = {"unknown", "patient", "clinician", "caregiver", "other"}
 MAX_AUDIO_FILES = 50
 MAX_AUDIO_BYTES = 2 * 1024 * 1024 * 1024
@@ -122,9 +125,13 @@ def _sop_review_revision(candidate_bytes: bytes, review_bytes: bytes) -> str:
     return hashlib.sha256(candidate_digest + review_digest).hexdigest()
 
 
+def _json_revision(value: Any) -> str:
+    content = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def _sop_review_fields(node: dict[str, Any]) -> dict[str, Any]:
-    fields = ("question_intent", "candidate_question", "trigger_hypothesis", "next_step_hypothesis")
-    values = {key: node.get(key) if node.get(key) is not None else "" for key in fields}
+    values = {key: node.get(key) if node.get(key) is not None else "" for key in SOP_REVIEW_TEXT_FIELDS}
     concepts = node.get("concept_ids")
     if concepts is None:
         concepts = []
@@ -564,6 +571,103 @@ class InterviewWorkflowService:
         self._audit(batch_id, "observation_reviews_saved", details={"revision": result["revision"], "summary": result["summary"]})
         return result
 
+    def get_topology(self, batch_id: str) -> dict[str, Any]:
+        return self._topology_view(self._root(batch_id) / SOP_TOPOLOGY, self.get_sop(batch_id))
+
+    def _topology_view(self, path: Path, sop: dict[str, Any]) -> dict[str, Any]:
+        record = read_json(path) if path.is_file() else None
+        if record is not None and (not isinstance(record, dict) or record.get("schema_version") != 1):
+            raise ValueError("保存的 SOP 拓扑格式无效。")
+        concepts = sop.get("concepts", [])
+        candidate = sop.get("candidate")
+        nodes = []
+        if isinstance(candidate, dict):
+            try:
+                nodes = self._simulation_question_snapshot(candidate)["nodes"]
+            except ValueError:
+                pass
+        candidate_revision = _json_revision([sop.get("review_revision"), nodes, concepts]) if isinstance(candidate, dict) else None
+        default_topology = {
+            "entry_node_id": nodes[0]["question_id"] if nodes else None,
+            "rules": [
+                {"from_node_id": node["question_id"], "field": "default", "operator": "always",
+                 "concept_id": None, "value": None, "priority": None,
+                 "to_node_id": nodes[index + 1]["question_id"] if index + 1 < len(nodes) else None}
+                for index, node in enumerate(nodes)
+            ],
+        }
+        topology = record["topology"] if record else default_topology
+        errors = []
+        if nodes:
+            try:
+                topology = normalize_topology(topology, nodes, concepts)
+            except TopologyValidationError as exc:
+                errors = exc.errors
+        else:
+            errors = ["当前批次没有可用于拓扑配置的 SOP 节点。"]
+        stale_reason = ""
+        if sop.get("needs_rebuild"):
+            stale_reason = sop.get("stale_reason") or "SOP 草案来源已变化，请重新生成草案。"
+        if record and record["candidate_revision"] != candidate_revision and not stale_reason:
+            stale_reason = "SOP 草案、节点评审或概念定义已变化，请核对拓扑后重新审核。"
+        status = ("stale" if stale_reason else record["status"]) if record else "missing"
+        return {
+            "topology": topology,
+            "available": status == "approved" and not errors,
+            "status": status,
+            "validation_errors": errors,
+            "stale_reason": stale_reason,
+            "editing_revision": _json_revision([record and record["revision"], candidate_revision, stale_reason]),
+            "candidate_revision": candidate_revision,
+            "topology_revision": record["revision"] if record else None,
+            "reviewer": record.get("reviewer") if record else None,
+            "reviewed_at": record.get("reviewed_at") if record else None,
+            "nodes": nodes,
+            "concepts": concepts,
+        }
+
+    def save_topology(self, batch_id: str, topology: object, expected_revision: str | None, action: str) -> dict[str, Any]:
+        self._ensure_idle()
+        if action not in ("save", "approve"):
+            raise ValueError("请选择保存草稿或确认用于模拟。")
+        if not isinstance(topology, dict) or not isinstance(topology.get("rules"), list):
+            raise ValueError("SOP 拓扑格式无效。")
+        try:
+            if len(json.dumps(topology, ensure_ascii=False, allow_nan=False)) > 250_000:
+                raise ValueError
+        except (ValueError, TypeError) as exc:
+            raise ValueError("SOP 拓扑内容过大或格式无效。") from exc
+        path = self._root(batch_id) / SOP_TOPOLOGY
+        with session_write_lock(path):
+            sop = self.get_sop(batch_id)
+            current = self._topology_view(path, sop)
+            if not expected_revision or expected_revision != current["editing_revision"]:
+                raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后保存。")
+            if not current["nodes"] or sop.get("needs_rebuild"):
+                raise ValueError("请在当前批次生成来源有效的 SOP 草案后再编辑拓扑。")
+            try:
+                topology = normalize_topology(topology, current["nodes"], current["concepts"])
+            except TopologyValidationError:
+                if action == "approve":
+                    raise
+            record = {
+                "schema_version": 1,
+                "revision": uuid.uuid4().hex,
+                "candidate_revision": current["candidate_revision"],
+                "status": "approved" if action == "approve" else "draft",
+                "topology": topology,
+                "reviewer": self.reviewer if action == "approve" else None,
+                "reviewed_at": _now() if action == "approve" else None,
+            }
+            _atomic_private_write(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+            self._audit(batch_id, "sop_topology_saved", details={
+                "topology_revision": record["revision"],
+                "candidate_revision": record["candidate_revision"],
+                "status": record["status"],
+                "previous_revision": current["topology_revision"],
+            })
+            return self._topology_view(path, sop)
+
     def start_observation_extract(self, batch_id: str) -> dict[str, Any]:
         _, rows = self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         root = self._root(batch_id)
@@ -861,7 +965,9 @@ class InterviewWorkflowService:
             edit_text = review.get("clinician_edit", "")
             if review.get("decision") in {"edit", "approve"} and edit_text:
                 try:
-                    node.update(json.loads(edit_text))
+                    edited = json.loads(edit_text)
+                    if isinstance(edited, dict):
+                        node.update({key: edited[key] for key in (*SOP_REVIEW_TEXT_FIELDS, "concept_ids") if key in edited})
                 except json.JSONDecodeError:
                     node["clinician_edit"] = edit_text
             node["review"] = {
@@ -1047,11 +1153,34 @@ class InterviewWorkflowService:
         }
 
     @staticmethod
+    def _simulation_progress(session: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        nodes = session.get("protocol_snapshot", {}).get("nodes", [])
+        index = int(session.get("current_node_index", 0))
+        if session.get("routing_mode") != "topology":
+            states = concept_states(session)
+            return {"completed_nodes": min(index, len(nodes)), "total_nodes": len(nodes),
+                    **progress_fields(states)}, states
+        outcomes = session.get("node_outcomes", [])
+        visited = {item["question_id"] for item in outcomes}
+        completed = session.get("status") == "completed"
+        if not completed and 0 <= index < len(nodes):
+            visited.add(nodes[index]["question_id"])
+        states = concept_states(session, question_ids=visited)
+        return {
+            "completed_nodes": len(outcomes),
+            "total_nodes": len(nodes),
+            "visited_nodes": len(visited),
+            "unvisited_nodes": len(nodes) - len(visited),
+            "path_complete": completed,
+            **progress_fields(states),
+        }, states
+
+    @staticmethod
     def _simulation_view(session: dict[str, Any]) -> dict[str, Any]:
         nodes = session.get("protocol_snapshot", {}).get("nodes", [])
         index = int(session.get("current_node_index", 0))
         active = session.get("status") == "in_progress" and 0 <= index < len(nodes)
-        states = concept_states(session)
+        progress, states = InterviewWorkflowService._simulation_progress(session)
         return {
             "session_id": session.get("session_id"),
             "session_revision": int(session.get("session_revision", 0)),
@@ -1065,7 +1194,9 @@ class InterviewWorkflowService:
             "fact_schema_id": session.get("fact_schema_id"),
             "fact_schema_version": session.get("fact_schema_version"),
             "extractor_model": session.get("extractor_model"),
-            "progress": {"completed_nodes": min(index, len(nodes)), "total_nodes": len(nodes), **progress_fields(states)},
+            "routing_mode": session.get("routing_mode", "sequential"),
+            "topology_revision": session.get("protocol_snapshot", {}).get("topology_revision"),
+            "progress": progress,
             "current_question": nodes[index] if active else None,
             "turns": session.get("turns", []),
             "facts": session.get("facts", []),
@@ -1087,13 +1218,16 @@ class InterviewWorkflowService:
                         view = self._simulation_view(session)
                         sessions.append({key: view[key] for key in (
                             "session_id", "status", "created_at", "updated_at", "completed_at",
-                            "protocol_id", "protocol_version", "protocol_revision", "fact_schema_version", "progress",
+                            "protocol_id", "protocol_version", "protocol_revision", "fact_schema_version",
+                            "routing_mode", "topology_revision", "progress",
                         )})
                 except Exception:
                     continue
         return {"sessions": sessions}
 
-    def start_simulation(self, batch_id: str) -> dict[str, Any]:
+    def start_simulation(self, batch_id: str, routing_mode: str = "sequential") -> dict[str, Any]:
+        if routing_mode not in ("sequential", "topology"):
+            raise ValueError("问诊模拟方式无效。")
         sop = self.get_sop(batch_id)
         if sop.get("needs_rebuild"):
             raise ValueError(f"草案来源已变化，请重新生成 SOP 后开始新模拟。{sop['stale_reason']}")
@@ -1106,17 +1240,26 @@ class InterviewWorkflowService:
         catalog = load_concept_catalog(self.project_root)
         if candidate.get("concept_catalog_revision") and candidate["concept_catalog_revision"] != catalog["revision"]:
             raise ValueError("标准概念目录已更改，请重新生成 SOP 后开始新模拟。")
-        canonical_snapshot = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        protocol_revision = hashlib.sha256(canonical_snapshot.encode("utf-8")).hexdigest()
+        first_index = 0
+        if routing_mode == "topology":
+            view = self._topology_view(self._root(batch_id) / SOP_TOPOLOGY, sop)
+            if not view["available"]:
+                raise ValueError("请先完成当前 SOP 草案的拓扑审核。" + view["stale_reason"])
+            topology = normalize_topology(view["topology"], snapshot["nodes"], catalog["concepts"])
+            snapshot.update({"topology": topology, "topology_revision": view["topology_revision"]})
+            first_index = next(index for index, node in enumerate(snapshot["nodes"])
+                               if node["question_id"] == topology["entry_node_id"])
+        protocol_revision = _json_revision(snapshot)
         config = self.llm_config
         model_env = str(config.get("model_name_env") or "WOUNDCARE_LLM_MODEL")
         extractor_model = os.environ.get(model_env) or str(config.get("model_name") or "")
         session_id = uuid.uuid4().hex
         now = _now()
-        first_node = snapshot["nodes"][0]
+        first_node = snapshot["nodes"][first_index]
         session = {
             "session_id": session_id,
             "simulation_mode": "admin_sandbox",
+            "routing_mode": routing_mode,
             "status": "in_progress",
             "created_at": now,
             "updated_at": now,
@@ -1136,7 +1279,7 @@ class InterviewWorkflowService:
             "fact_reviews": [],
             "node_outcomes": [],
             "pending_request": None,
-            "current_node_index": 0,
+            "current_node_index": first_index,
             "current_question_clarifications": 0,
             "turns": [{
                 "turn_id": uuid.uuid4().hex,
@@ -1154,6 +1297,8 @@ class InterviewWorkflowService:
             "protocol_id": session["protocol_id"],
             "protocol_version": session["protocol_version"],
             "protocol_revision": protocol_revision,
+            "routing_mode": routing_mode,
+            "topology_revision": snapshot.get("topology_revision"),
             "fact_schema_id": SIMULATION_FACT_SCHEMA_ID,
             "fact_schema_version": SIMULATION_FACT_SCHEMA_VERSION,
         })
@@ -1251,15 +1396,25 @@ class InterviewWorkflowService:
         return added
 
     @staticmethod
-    def _advance_simulation(session: dict[str, Any]) -> None:
-        session["current_node_index"] = int(session.get("current_node_index", 0)) + 1
+    def _advance_simulation(session: dict[str, Any], states: list[dict[str, Any]]) -> None:
+        snapshot = session["protocol_snapshot"]
+        nodes = snapshot["nodes"]
+        index = int(session.get("current_node_index", 0))
+        next_index = index + 1
+        if session.get("routing_mode") == "topology":
+            transition = choose_transition(snapshot["topology"], nodes[index]["question_id"], states)
+            session["node_outcomes"][-1]["transition"] = transition
+            target = transition["to_node_id"]
+            next_index = len(nodes) if target is None else next(
+                i for i, node in enumerate(nodes) if node["question_id"] == target
+            )
+        session["current_node_index"] = next_index
         session["current_question_clarifications"] = 0
-        nodes = session["protocol_snapshot"]["nodes"]
         now = _now()
-        if session["current_node_index"] >= len(nodes):
+        if next_index >= len(nodes):
             session["status"] = "completed"
             session["completed_at"] = now
-            summary = progress_fields(concept_states(session))
+            summary, _ = InterviewWorkflowService._simulation_progress(session)
             session["turns"].append({
                 "turn_id": uuid.uuid4().hex, "role": "assistant", "kind": "completion",
                 "text": (f"模拟问题已处理完成。仍缺 {summary['missing_concepts']} 项信息，"
@@ -1267,7 +1422,7 @@ class InterviewWorkflowService:
                 "created_at": now,
             })
             return
-        node = nodes[session["current_node_index"]]
+        node = nodes[next_index]
         session["turns"].append({
             "turn_id": uuid.uuid4().hex, "role": "assistant", "kind": "sop_question",
             "question_id": node["question_id"], "text": node["candidate_question"], "created_at": now,
@@ -1411,7 +1566,7 @@ class InterviewWorkflowService:
                     "question_id": node["question_id"], "missing_concept_ids": missing,
                     "reason": "clarification_limit" if missing else "processed", "created_at": _now(),
                 })
-                self._advance_simulation(session)
+                self._advance_simulation(session, list(states.values()))
             previous.update({"status": "complete", "error": ""})
             session["pending_request"] = None
             self._commit_simulation(batch_id, session)

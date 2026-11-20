@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-review-consistency-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -160,6 +160,7 @@
           <div class="interview-sop-substeps" role="group" aria-label="SOP 处理子步骤">
             <button id="sopObservationsTab" type="button" class="active" aria-pressed="true">1 · 抽取观察复核</button>
             <button id="sopNodesTab" type="button" aria-pressed="false">2 · SOP 节点评审</button>
+            <button id="sopTopologyTab" type="button" aria-pressed="false">3 · 问诊拓扑</button>
           </div>
           <div id="sopObservationsWorkspace">
             <div class="interview-stage-toolbar">
@@ -184,6 +185,7 @@
               </label>
             </div>
             <p id="sopDraftNotice" class="interview-inline-note" role="status">生成草案后可评审并开始模拟。</p>
+            <p id="sopKnowledgeNotice" class="interview-inline-note" hidden></p>
             <div id="sopEditorEmpty" class="interview-empty">先完成观察复核，再生成候选 SOP。</div>
             <div id="sopCandidateList" class="interview-sop-list"></div>
             <div id="sopReviewActions" class="interview-review-actions" hidden>
@@ -193,27 +195,73 @@
             </div>
             <p id="sopReviewConflict" class="interview-inline-note" role="alert" hidden></p>
           </div>
+          <section id="sopTopologyWorkspace" aria-labelledby="sopTopologyTab" hidden>
+            <div class="interview-topology-head">
+              <div><h4>问诊拓扑</h4><p class="interview-inline-note">设定回答条件和下一问。每个节点需要一条兜底规则，未命中条件时按兜底前进。</p></div>
+              <span id="topologyStatus" class="status-chip" role="status">待配置</span>
+            </div>
+            <p id="topologyNotice" class="interview-inline-note" role="status"></p>
+            <div id="topologyEditor" hidden>
+              <div class="interview-topology-entry">
+                <label class="interview-topology-field">入口问题 <select id="topologyEntry"></select></label>
+                <label class="interview-topology-field">查看和编辑问题的分支 <select id="topologyNode"></select></label>
+              </div>
+              <div class="interview-topology-layout">
+                <section class="interview-topology-panel" aria-labelledby="topologyGraphTitle">
+                  <h5 id="topologyGraphTitle">流程图</h5>
+                  <div id="topologyDiagram" class="interview-topology-diagram" tabindex="0" aria-label="连接各问题和结束节点的流程图"></div>
+                  <p class="interview-inline-note">实线是条件分支，虚线是兜底。点击节点可编辑对应规则。</p>
+                  <details class="interview-sop-evidence">
+                    <summary>查看分支清单</summary>
+                    <div id="topologyGraph" class="interview-topology-graph"></div>
+                  </details>
+                </section>
+                <section class="interview-topology-panel" aria-labelledby="topologyRuleTitle">
+                  <div class="interview-topology-head">
+                    <h5 id="topologyRuleTitle">分支规则</h5>
+                    <button id="addTopologyRuleBtn" type="button">添加规则</button>
+                  </div>
+                  <div id="topologyRules" class="interview-topology-rules"></div>
+                </section>
+              </div>
+              <ul id="topologyErrors" class="interview-topology-errors" aria-label="规则校验提示" hidden></ul>
+              <div class="interview-review-actions">
+                <button id="removeOrphanTopologyRulesBtn" type="button" hidden>移除失效来源规则</button>
+                <button id="reloadTopologyBtn" type="button">重新加载</button>
+                <button id="saveTopologyBtn" type="button">保存草案</button>
+                <button id="approveTopologyBtn" class="primary" type="button">批准用于沙盒</button>
+              </div>
+            </div>
+          </section>
         </section>
 
         <section class="interview-stage-panel interview-stage-view" id="simulationStage" role="tabpanel" aria-labelledby="stageTabSimulation" hidden>
           <div class="interview-stage-title">
-            <div><span class="interview-stage-number">05</span><div><h3>SOP 问诊流程模拟</h3><p>按当前 SOP 快照逐题采集信息，结合此前回答追问未补齐的字段。</p></div></div>
+            <div><span class="interview-stage-number">05</span><div><h3>SOP 问诊流程模拟</h3><p>使用当前 SOP 快照，按顺序或已审核拓扑采集信息。</p></div></div>
             <span id="simulationStageBadge" class="status-chip">等待 SOP 候选</span>
           </div>
           <div class="interview-simulation-warning">
             管理员沙盒 · 请使用虚构测试回答，不要输入真实患者身份信息。生成事实均标记为“模拟候选 / 待医护复核”，不得写入患者病历。
           </div>
           <div class="interview-stage-toolbar">
+            <label class="interview-sop-version-picker" for="simulationRoutingMode">新会话方式
+              <select id="simulationRoutingMode">
+                <option value="sequential">按草案顺序</option>
+                <option value="topology" disabled>按已审核拓扑</option>
+              </select>
+            </label>
             <button id="startSimulationBtn" class="primary" type="button" disabled>开始新模拟</button>
             <select id="simulationSessionSelect" aria-label="选择已有模拟会话" disabled><option value="">暂无模拟会话</option></select>
             <button id="refreshSimulationsBtn" type="button" disabled>刷新会话</button>
           </div>
+          <p id="simulationRoutingNotice" class="interview-inline-note"></p>
           <div id="simulationEmpty" class="interview-empty">生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。</div>
           <div id="simulationWorkspace" class="interview-simulation-workspace" hidden>
             <div class="interview-simulation-progress" id="simulationProgress" aria-live="polite"></div>
             <details class="interview-simulation-details">
-              <summary>查看协议与处理版本</summary>
+              <summary>查看协议版本与走过的分支</summary>
               <div class="interview-simulation-meta" id="simulationMeta"></div>
+              <ol class="interview-routing-history" id="simulationRoutingHistory" aria-label="已执行的拓扑分支" hidden></ol>
             </details>
             <div class="interview-simulation-layout">
               <section class="interview-simulation-chat" aria-label="模拟问诊对话">
@@ -259,6 +307,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-review-consistency-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-topology-1"></script>
 </body>
 </html>
