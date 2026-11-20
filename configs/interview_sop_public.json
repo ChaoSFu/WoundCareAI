@@ -7,7 +7,8 @@
   "notes": [
     "片段为基于附件的中文改述，聚焦问诊信息采集和医护记录。定位中的 PDF 页以附件首张为第 1 页。",
     "每条片段的适用范围同时写入正文。医护核对资料、字段和场景后，再填写审核人和 ISO 审核日期并批准。",
-    "来源索引保留原文件名。索引项可用于追溯来源。"
+    "来源索引保留原文件名。索引项可用于追溯来源。",
+    "新华医院提供资料的摘要用于补充现有问诊与复核内容，各条目标注原文小节或 PDF 页码及适用场景。"
   ],
   "source_index": [
     {
@@ -176,6 +177,47 @@
       "chunk_count": 0,
       "source_url": "https://digital.nhs.uk/binaries/content/assets/website-assets/isce/4086/4086602022isn.pdf",
       "note": "同一 DAPB4086 的发布通知，提供适用机构、版本及实施日期；字段规范见要求规范及实施指南。"
+    },
+    {
+      "source_id": 17,
+      "source_file": "260205伤口治疗师临床思维.docx",
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "origin": "hospital_supplied",
+      "disposition": "selected_chunks",
+      "chunk_count": 5,
+      "note": "选取主诉及信息采集维度，适用范围以原文压力性损伤评估场景为主。"
+    },
+    {
+      "source_id": 18,
+      "source_file": "260225伤口评估.docx",
+      "title": "新华医院提供 · 伤口评估",
+      "source_version": "院方讨论整理稿（文件标识 260225）",
+      "origin": "hospital_supplied",
+      "disposition": "selected_chunks",
+      "chunk_count": 2,
+      "note": "片段依据讨论问题和主题汇总，保留复诊对照和既往护理经过。"
+    },
+    {
+      "source_id": 19,
+      "source_file": "创面资料.pdf",
+      "pdf_pages": 22,
+      "title": "新华医院提供 · 创面资料",
+      "source_version": "院方提供稿，文件未标明版本",
+      "origin": "hospital_supplied",
+      "disposition": "selected_chunks",
+      "chunk_count": 3,
+      "note": "选取创周皮肤、纵向观察和生活影响维度，PDF 页码按文件首页为第 1 页计。"
+    },
+    {
+      "source_id": 20,
+      "source_file": "伤口评估的整理.docx",
+      "title": "新华医院提供 · 伤口评估的整理",
+      "source_version": "院方提供稿，文件未标明版本",
+      "origin": "hospital_supplied",
+      "disposition": "selected_chunks",
+      "chunk_count": 2,
+      "note": "选入自述症状的比较条件和家庭换药环境。"
     }
   ],
   "chunks": [
@@ -982,6 +1024,192 @@
         "care.support"
       ],
       "scope": "英格兰 DAPB4086 记录设计参考：压力性损伤、下肢伤口、手术伤口并发症",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.presenting_timeline",
+      "source_id": 17,
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "locator": "初步输入数据 · 一、病历基础信息 · （二）病历核心诊疗信息 · 主诉、现病史",
+      "text": "适用于压力性损伤相关伤口的初访。分别记录患者何时首次发现皮肤改变、何时出现后续破损或加重，以及这次就诊最希望解决的问题。患者只记得大致先后时，保留原来的时间描述。",
+      "concept_ids": [
+        "wound.onset",
+        "visit.purpose",
+        "patient.goal"
+      ],
+      "scope": "压力性损伤相关伤口的初访",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.reaction_to_wound_products",
+      "source_id": 17,
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "locator": "初步输入数据 · 一、病历基础信息 · （二）病历核心诊疗信息 · 过敏史",
+      "text": "适用于伤口问诊中核对患者已知的过敏经历。分别询问患者是否曾对药物、敷料材质或消毒剂出现过反应。已知时记录实际对象、当时的反应和信息来源，区分明确否认、未询问和记不清。",
+      "concept_ids": [
+        "history.allergies"
+      ],
+      "scope": "伤口问诊中核对患者已知的过敏经历",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.current_medication_context",
+      "source_id": 17,
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "locator": "初步输入数据 · 一、病历基础信息 · （二）病历核心诊疗信息 · 现服用药物",
+      "text": "适用于伤口问诊中核对正在使用的药物。分别记录患者为基础疾病和本处伤口实际使用的药物。记录能确认的药名和用途，记不清的项目留待医护核对原始用药记录。",
+      "concept_ids": [
+        "medication.current"
+      ],
+      "scope": "伤口问诊中核对正在使用的药物",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.positioning_support",
+      "source_id": 17,
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "locator": "初步输入数据 · 二、患者全身状况评估 · 活动能力、社会支持",
+      "text": "适用于压力性损伤相关的居家照护评估。把患者能否自行翻身或改变体位、实际由谁协助、哪些操作需要帮忙分开记录。若有安排但执行困难，询问困难发生在哪个环节，以及能否获得家属、护工或社区护理支持。",
+      "concept_ids": [
+        "care.support"
+      ],
+      "scope": "压力性损伤相关的居家照护评估",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.position_related_pain",
+      "source_id": 17,
+      "title": "新华医院提供 · 伤口治疗师临床思维",
+      "source_version": "院方提供稿（文件标识 260205）",
+      "locator": "初步输入数据 · 二、患者全身状况评估 · 疼痛评估；初步输出 · 二、创面特征提取结果 · 疼痛与症状关联特征",
+      "text": "适用于伤口疼痛与体位或护理操作的问诊。先记录平时疼不疼，再询问特定体位、改变体位或护理操作时是否有变化。分别保留患者表达的部位、程度、持续或间歇等规律，以及使疼痛加重或减轻的情境。",
+      "concept_ids": [
+        "wound.pain"
+      ],
+      "scope": "伤口疼痛与体位或护理操作的问诊",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.post_care_followup_comparison",
+      "source_id": 18,
+      "title": "新华医院提供 · 伤口评估",
+      "source_version": "院方讨论整理稿（文件标识 260225）",
+      "locator": "讨论围绕的问题 · 第③问；六位伤口治疗师关注点汇总 · 三、伤口评估核心元素 · 愈合趋势与疗效监测；伤口处理与愈合相关 · 愈合相关",
+      "text": "适用于同一处伤口的院内复诊。以最近一次已记录的处理和时间为比较起点，询问之后哪些变化已经发生、哪些仍待确认。将前次医护记录的预期、本次患者或照护者描述的变化、医护本次所见分别保存，便于对照。",
+      "concept_ids": [
+        "wound.change",
+        "care.current_treatment"
+      ],
+      "scope": "同一处伤口的院内复诊",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.prior_treatment_and_dressing",
+      "source_id": 18,
+      "title": "新华医院提供 · 伤口评估",
+      "source_version": "院方讨论整理稿（文件标识 260225）",
+      "locator": "六位伤口治疗师关注点汇总 · 二、患者相关信息 · 治疗史；伤口护理与愈合情况及治疗史与患者反馈",
+      "text": "适用于转诊或复诊时核对本处伤口的护理经过。按时间梳理不同场所已经做过的处理、实际使用的敷料及换药经过。询问患者所说的变化或操作困难发生在哪一次处理之后，并分别保留已发生的事项与现有安排。",
+      "concept_ids": [
+        "care.current_treatment",
+        "care.dressing_change"
+      ],
+      "scope": "转诊或复诊时核对本处伤口的护理经过",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.periwound_observation",
+      "source_id": 19,
+      "title": "新华医院提供 · 创面资料",
+      "source_version": "院方提供稿，文件未标明版本",
+      "locator": "§1.1.5 创周皮肤，PDF 第 4–5 页",
+      "text": "适用于慢性伤口复诊中的创周皮肤记录。请患者或照护者描述亲眼看到的创周变化及其大致范围。记录时区分创周皮肤、创缘和伤口床，标明哪些是自述，哪些是医护本次检查所见。",
+      "concept_ids": [
+        "wound.change"
+      ],
+      "scope": "慢性伤口复诊中的创周皮肤记录",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.serial_comparison_domains",
+      "source_id": 19,
+      "title": "新华医院提供 · 创面资料",
+      "source_version": "院方提供稿，文件未标明版本",
+      "locator": "§1.2 通用创面记录模块及纵向比较维度，PDF 第 5–6 页",
+      "text": "适用于同一处慢性伤口的纵向比较。以同一伤口及相同观察项目对照历次记录。把客观面积、创床组织、创缘或创周所见，与患者报告的疼痛、渗液等变化分项保存，并保留时间和来源，供医护综合判断。",
+      "concept_ids": [
+        "wound.change"
+      ],
+      "scope": "同一处慢性伤口的纵向比较",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.recent_life_impact",
+      "source_id": 19,
+      "title": "新华医院提供 · 创面资料",
+      "source_version": "院方提供稿，文件未标明版本",
+      "locator": "§5.4 生活质量，PDF 第 21 页",
+      "text": "适用于慢性伤口复诊中了解生活影响与患者目标。可用过去一周作为回顾时段，分别询问伤口对身体感受、情绪、日常活动或经济负担的影响，再请患者说明目前最想优先改善哪项。将生活影响与患者表达的目标分开记录。",
+      "concept_ids": [
+        "patient.goal"
+      ],
+      "scope": "慢性伤口复诊中了解生活影响与患者目标",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.exudate_and_odor_over_time",
+      "source_id": 20,
+      "title": "新华医院提供 · 伤口评估的整理",
+      "source_version": "院方提供稿，文件未标明版本",
+      "locator": "伤口异常症状和评估 · 2.伤口渗液量、5恶臭",
+      "text": "适用于复诊中记录患者或照护者对渗液和气味的变化描述。与之前同一处伤口的情况相比，记录渗液量、颜色或黏稠度是否变化。气味可单独询问何时发现、清洁前后是否仍能闻到，并保留是谁观察到、何时观察到及原话。",
+      "concept_ids": [
+        "wound.exudate",
+        "wound.odor"
+      ],
+      "scope": "复诊中记录患者或照护者对渗液和气味的变化描述",
+      "review_status": "pending",
+      "reviewer": "",
+      "reviewed_at": ""
+    },
+    {
+      "chunk_id": "xinhua_wound.home_dressing_conditions",
+      "source_id": 20,
+      "title": "新华医院提供 · 伤口评估的整理",
+      "source_version": "院方提供稿，文件未标明版本",
+      "locator": "照护支持和社会因素",
+      "text": "适用于核对居家换药的实际环境与执行条件。询问家人或照护者有没有参与换药、换药在哪里进行、是否有合适的清洁条件。遇到卧床、失禁或环境影响换药的情况，记录当事人具体遇到的困难，供医护安排复核。",
+      "concept_ids": [
+        "care.support",
+        "care.dressing_change"
+      ],
+      "scope": "核对居家换药的实际环境与执行条件",
       "review_status": "pending",
       "reviewer": "",
       "reviewed_at": ""
