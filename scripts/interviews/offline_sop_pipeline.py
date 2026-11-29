@@ -321,53 +321,113 @@ def qwen_segments(result: Any, demo_id: str, asr_model: str, aligner_model: str)
     return segments
 
 
-def cmd_init(args: argparse.Namespace) -> None:
-    source = Path(args.input_dir).expanduser().resolve()
+AUDIO_ARTIFACT_DIRS = ("asr", "transcripts", "redaction", "annotations")
+DEMO_ARTIFACT_RE = re.compile(r"^demo_([0-9]{3})(?=[._]|$)")
+
+
+def _input_audio_files(source: Path, expected_count: int) -> list[Path]:
+    source = source.expanduser().resolve()
     if not source.is_dir():
         raise PipelineError(f"输入目录不存在：{source}")
     files = sorted(p for p in source.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO)
-    if len(files) != args.expected_count:
-        raise PipelineError(f"期望 {args.expected_count} 个音频，目录中找到 {len(files)} 个。请确认输入目录只放本批语音。")
+    if len(files) != expected_count:
+        raise PipelineError(f"期望 {expected_count} 个音频，目录中找到 {len(files)} 个。请确认输入目录只放本批语音。")
+    return files
+
+
+def _register_audio(project_root: Path, source: Path, destination: Path) -> dict[str, str]:
+    with destination.open("xb") as output:
+        try:
+            os.fchmod(output.fileno(), 0o600)
+            with source.open("rb") as stream:
+                shutil.copyfileobj(stream, output)
+            output.flush()
+            if output.tell() == 0:
+                raise PipelineError("不能登记空音频文件。")
+            os.fsync(output.fileno())
+            checksum = digest_file(destination)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+    return {
+        "demo_id": destination.stem,
+        "audio_path": str(destination.relative_to(project_root)),
+        "sha256": checksum,
+        "format": destination.suffix.lstrip("."),
+        "encounter_stage": "unknown",
+        "wound_type_hint": "unknown",
+        "speaker_roles": "unknown",
+        "authorization_status": "pending",
+        "asr_status": "pending",
+        "transcript_status": "pending",
+        "redaction_status": "pending",
+        "annotation_status": "pending",
+    }
+
+
+def append_batch_audio(project_root: Path, batch_id: str, input_dir: Path, count: int) -> list[dict[str, str]]:
+    """Append audio and commit the existing manifest under the caller's batch lock."""
+    root = batch_root(batch_id, project_root)
+    manifest_path, rows = manifest_for(root)
+    files = _input_audio_files(input_dir, count)
+    audio_dest = project_root / RAW_ROOT / batch_id
+    highest = 0
+    for row in rows:
+        match = DEMO_ARTIFACT_RE.fullmatch(row.get("demo_id", ""))
+        if match is None:
+            raise PipelineError("批次清单中存在无效的样本编号。")
+        highest = max(highest, int(match[1]))
+    for directory in (audio_dest, *(root / name for name in AUDIO_ARTIFACT_DIRS)):
+        if directory.is_dir():
+            for artifact in directory.iterdir():
+                if match := DEMO_ARTIFACT_RE.match(artifact.name):
+                    highest = max(highest, int(match[1]))
+    if highest + len(files) > 999:
+        raise PipelineError("这个批次的样本编号已达到上限，请新建批次。")
+    secure_mkdir(audio_dest)
+    existing_checksums = {row.get("sha256"): row["demo_id"] for row in rows if row.get("sha256")}
+    uploaded_checksums: set[str] = set()
+    added = []
+    copied = []
+    try:
+        for index, source in enumerate(files, highest + 1):
+            dest = audio_dest / f"demo_{index:03d}{source.suffix.lower()}"
+            row = _register_audio(project_root, source, dest)
+            copied.append(dest)
+            checksum = row["sha256"]
+            duplicate = existing_checksums.get(checksum)
+            if duplicate:
+                raise PipelineError(f"本次上传包含与 {duplicate} 相同的音频，请移除重复文件后再上传。")
+            if checksum in uploaded_checksums:
+                raise PipelineError("本次选择的文件中有重复音频，请移除重复文件后再上传。")
+            uploaded_checksums.add(checksum)
+            added.append(row)
+        save_manifest(manifest_path, rows + added)
+    except Exception:
+        for dest in copied:
+            dest.unlink(missing_ok=True)
+        raise
+    return added
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    files = _input_audio_files(Path(args.input_dir), args.expected_count)
     root = batch_root(args.batch_id, args.project_root)
     audio_dest = args.project_root / RAW_ROOT / args.batch_id
     if root.exists() or audio_dest.exists():
         raise PipelineError(f"批次已存在，不覆盖：{args.batch_id}")
-    secure_mkdir(audio_dest)
+    secure_mkdir(audio_dest.parent)
+    try:
+        audio_dest.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise PipelineError(f"批次已存在，不覆盖：{args.batch_id}") from exc
     rows = []
     try:
         for index, source_file in enumerate(files, 1):
-            demo_id = f"demo_{index:03d}"
-            dest = audio_dest / f"{demo_id}{source_file.suffix.lower()}"
-            shutil.copyfile(source_file, dest)
-            try:
-                dest.chmod(0o600)
-            except OSError:
-                pass
-            rows.append({
-                "demo_id": demo_id,
-                "audio_path": str(dest.relative_to(args.project_root)),
-                "sha256": digest_file(dest),
-                "format": source_file.suffix.lower().lstrip("."),
-                "duration_seconds": "",
-                "encounter_stage": "unknown",
-                "wound_type_hint": "unknown",
-                "speaker_roles": "unknown",
-                "authorization_status": "pending",
-                "authorization_reviewer": "",
-                "authorization_reviewed_at": "",
-                "authorization_note": "",
-                "asr_status": "pending",
-                "language": "",
-                "transcript_status": "pending",
-                "transcript_reviewer": "",
-                "transcript_reviewed_at": "",
-                "redaction_status": "pending",
-                "redaction_reviewer": "",
-                "redaction_reviewed_at": "",
-                "annotation_status": "pending",
-            })
+            dest = audio_dest / f"demo_{index:03d}{source_file.suffix.lower()}"
+            rows.append(_register_audio(args.project_root, source_file, dest))
         secure_mkdir(root)
-        for subdir in ("asr", "transcripts", "redaction", "annotations", "sop_candidates", "review"):
+        for subdir in (*AUDIO_ARTIFACT_DIRS, "sop_candidates", "review"):
             secure_mkdir(root / subdir)
         save_manifest(root / "corpus_manifest.csv", rows)
     except Exception:
@@ -1257,7 +1317,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        args.func(args)
+        if args.func in (cmd_authorize, cmd_transcribe, cmd_prepare_review, cmd_approve_transcript,
+                         cmd_redact, cmd_approve_redaction, cmd_extract):
+            root = batch_root(args.batch_id, args.project_root)
+            if not (root / "corpus_manifest.csv").is_file():
+                raise PipelineError(f"语料清单不存在：{root / 'corpus_manifest.csv'}")
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from src.perception.segmentation.interview_simulation_state import session_write_lock
+
+            with session_write_lock(root / "review" / "redaction_review.json"):
+                args.func(args)
+        else:
+            args.func(args)
     except PipelineError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2

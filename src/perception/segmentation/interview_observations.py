@@ -31,8 +31,31 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
 def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def _source_revisions(
+    sources: list[dict[str, Any]], catalog_revision: str, stored_revision: object,
+) -> tuple[str, bool]:
+    # Match the original canonical object hash. Incremental hashing also lets
+    # us verify a previously reviewed prefix without re-encoding its evidence.
+    digest = hashlib.sha256(b'{"catalog_revision":' + _canonical_json(catalog_revision) + b',"sources":[')
+    matches_prefix = False
+    for index, source in enumerate(sources):
+        if index:
+            digest.update(b",")
+        digest.update(_canonical_json(source))
+        if stored_revision and not matches_prefix:
+            prefix = digest.copy()
+            prefix.update(b"]}")
+            matches_prefix = prefix.hexdigest() == stored_revision
+    digest.update(b"]}")
+    return digest.hexdigest(), matches_prefix
 
 
 def _root(project_root: Path, batch_id: str) -> Path:
@@ -111,7 +134,7 @@ def stable_observation_id(demo_id: str, position: int, item: dict[str, Any]) -> 
     return "obs_" + _digest({"demo_id": demo_id, "position": position, "source": source})[:24]
 
 
-def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], str, dict[str, Any], bool]:
+def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], bool]:
     root = _root(project_root, batch_id)
     manifest = root / "corpus_manifest.csv"
     if not manifest.is_file():
@@ -119,7 +142,7 @@ def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], s
     with manifest.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     catalog = load_concept_catalog(project_root)
-    sources: list[Any] = []
+    sources: list[dict[str, Any]] = []
     observations: list[dict[str, Any]] = []
     extraction_complete = bool(rows)
     for row in rows:
@@ -165,16 +188,18 @@ def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], s
             )
             item["source_approved"] = all(row.get(key) == "approved" for key in ("authorization_status", "transcript_status", "redaction_status"))
             observations.append(item)
-    return observations, _digest({"sources": sources, "catalog_revision": catalog["revision"]}), catalog, extraction_complete
+    return observations, sources, catalog, extraction_complete
 
 
 def get_observations(project_root: Path, batch_id: str) -> dict[str, Any]:
-    observations, source_revision, catalog, extraction_complete = _collect(project_root, batch_id)
+    observations, sources, catalog, extraction_complete = _collect(project_root, batch_id)
     path = _root(project_root, batch_id) / "review" / "observation_reviews.json"
     stored = _read(path) if path.is_file() else {}
     if not isinstance(stored, dict):
         raise ValueError("观察审核文件格式无效。")
-    stale = bool(stored) and stored.get("source_revision") != source_revision
+    stored_revision = stored.get("source_revision")
+    source_revision, matches_prefix = _source_revisions(sources, catalog["revision"], stored_revision)
+    stale = bool(stored) and stored_revision != source_revision and not matches_prefix
     reviews = stored.get("reviews", {}) if not stale else {}
     if not isinstance(reviews, dict):
         raise ValueError("观察审核内容格式无效。")

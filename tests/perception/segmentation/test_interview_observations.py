@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -122,6 +123,50 @@ class ObservationReviewTests(unittest.TestCase):
         pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows + [{**self.rows[0], "demo_id": "demo_002", "annotation_status": "pending"}])
         self.assertFalse(self.state()["extraction_complete"])
         self.assertFalse(self.state()["ready_for_sop"])
+
+    def test_appended_extraction_preserves_existing_review_and_requires_new_review(self):
+        before = self.review("edit", reason="明确来源", source_type="patient_report")
+        old_review = before["items"][0]["review"]
+        old_sources = [{
+            "demo_id": "demo_001",
+            "annotation": pipeline.read_json(self.annotation_path),
+            "evidence": (self.root / "redaction" / "demo_001.jsonl").read_text(encoding="utf-8"),
+            "authorization_status": "approved", "redaction_status": "approved", "transcript_status": "approved",
+        }]
+        legacy_fingerprint = json.dumps(
+            {"sources": old_sources, "catalog_revision": before["catalog_revision"]},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode()
+        self.assertEqual(before["source_revision"], hashlib.sha256(legacy_fingerprint).hexdigest())
+
+        pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows + [{**self.rows[0], "demo_id": "demo_002"}])
+        new_item = {**self.item, "evidence": [{**self.item["evidence"][0], "demo_id": "demo_002"}]}
+        pipeline.write_json(self.root / "annotations" / "demo_002.json", {"items": [new_item]})
+        pipeline.write_jsonl(self.root / "redaction" / "demo_002.jsonl", [{"segment_id": "s01", "deidentified_text": "左脚"}])
+
+        after = self.state()
+        self.assertFalse(after["stale_reviews"])
+        self.assertNotEqual(before["source_revision"], after["source_revision"])
+        self.assertEqual(after["items"][0]["review"], old_review)
+        self.assertEqual(after["items"][0]["source_type"], "patient_report")
+        self.assertEqual(after["summary"]["pending"], 1)
+        self.assertFalse(after["ready_for_sop"])
+        new_review = [{"observation_id": after["items"][1]["observation_id"], "decision": "approve"}]
+        with self.assertRaisesRegex(ValueError, "来源或概念定义已经变化"):
+            save_observation_reviews(
+                self.project, self.batch_id, new_review, "tester", before["revision"], before["source_revision"],
+            )
+        saved = save_observation_reviews(
+            self.project, self.batch_id, new_review, "tester", after["revision"], after["source_revision"],
+        )
+        self.assertTrue(saved["ready_for_sop"])
+        self.assertEqual(saved["items"][0]["review"], old_review)
+        self.assertEqual(len(saved["history"]), 2)
+
+        pipeline.write_jsonl(self.root / "redaction" / "demo_001.jsonl", [{"segment_id": "s01", "deidentified_text": "左脚伤口"}])
+        changed = self.state()
+        self.assertTrue(changed["stale_reviews"])
+        self.assertEqual(changed["summary"]["pending"], 2)
 
     def test_boolean_concept_rejects_text_value(self):
         with self.assertRaisesRegex(ValueError, "值类型"):

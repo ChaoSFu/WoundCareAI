@@ -32,6 +32,7 @@ from .interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_
 from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
 
 from scripts.interviews.offline_sop_pipeline import (
+    append_batch_audio,
     batch_root,
     local_chat,
     read_json,
@@ -277,7 +278,25 @@ class InterviewWorkflowService:
             "--expected-count", str(count), "--project-root", str(self.project_root),
         ])
         self._audit(batch_id, "audio_batch_uploaded", details={"file_count": count})
-        return {"batch_id": batch_id, "file_count": count, "message": output}
+        return {"batch_id": batch_id, "file_count": count, "added_file_count": count, "message": output}
+
+    def append_batch(self, batch_id: str, input_dir: Path, count: int) -> dict[str, Any]:
+        root = self._root(batch_id)
+        if count < 1 or count > MAX_AUDIO_FILES:
+            raise ValueError(f"每次需上传 1 至 {MAX_AUDIO_FILES} 个音频文件。")
+        if not (root / "corpus_manifest.csv").is_file():
+            raise ValueError("批次清单不存在，请重新选择已有批次。")
+        with self._lock:
+            if self._active_batch == batch_id:
+                raise ValueError("该批次有语料任务运行中，请等待完成后再追加。")
+            with session_write_lock(root / "review" / "redaction_review.json"):
+                added = append_batch_audio(self.project_root, batch_id, input_dir, count)
+                file_count = len(self._manifest(batch_id)[1])
+                self._audit(batch_id, "audio_batch_appended", details={
+                    "added_file_count": len(added), "file_count": file_count,
+                    "demo_ids": [row["demo_id"] for row in added],
+                })
+        return {"batch_id": batch_id, "file_count": file_count, "added_file_count": len(added)}
 
     def generate_batch_id(self) -> str:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -373,7 +392,10 @@ class InterviewWorkflowService:
             raise ValueError(f"请先完成全部样本的{label}：{', '.join(pending)}")
         return path, rows
 
-    def _start_job(self, batch_id: str, stage: str, steps: list[tuple[str, list[str], str | None]]) -> dict[str, Any]:
+    def _start_job(
+        self, batch_id: str, stage: str, steps: list[tuple[str, list[str], str | None]], *,
+        expected_rows: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
         self._ensure_idle()
         job_id = uuid.uuid4().hex
         job = {
@@ -391,6 +413,8 @@ class InterviewWorkflowService:
         with self._lock:
             if self._active_batch:
                 raise ValueError("当前已有语料任务运行中，请等待完成后再操作。")
+            if expected_rows is not None and self._manifest(batch_id)[1] != expected_rows:
+                raise SimulationConflict("批次清单已更新，请刷新后再开始处理。")
             self._active_batch = batch_id
             self._save_job(batch_id, job)
             thread = threading.Thread(target=self._run_job, args=(batch_id, job, steps), daemon=True)
@@ -445,13 +469,27 @@ class InterviewWorkflowService:
                 if self._active_batch == batch_id:
                     self._active_batch = None
 
-    def start_transcription(self, batch_id: str, authorization_confirmed: bool) -> dict[str, Any]:
+    def start_transcription(
+        self, batch_id: str, authorization_confirmed: bool, *, expected_file_count: int | None = None,
+    ) -> dict[str, Any]:
         if not authorization_confirmed:
             raise ValueError("请先确认这批录音已获准用于本地处理。")
-        self._ensure_idle()
+        root = self._root(batch_id)
+        if not (root / "corpus_manifest.csv").is_file():
+            raise ValueError("批次清单不存在。")
+        with self._lock:
+            self._ensure_idle()
+            with session_write_lock(root / "review" / "redaction_review.json"):
+                return self._start_transcription(batch_id, expected_file_count)
+
+    def _start_transcription(self, batch_id: str, expected_file_count: int | None) -> dict[str, Any]:
         manifest_path, rows = self._manifest(batch_id)
         if not rows:
             raise ValueError("批次中没有音频样本。")
+        if expected_file_count is not None and (
+            type(expected_file_count) is not int or expected_file_count != len(rows)
+        ):
+            raise SimulationConflict("本批次的音频数量已更新，请刷新并核对样本后重新确认授权。")
         pending_rows = [row for row in rows if row.get("transcript_status") != "approved"]
         if any(row.get("asr_status", "pending") not in {"pending", "complete"} for row in pending_rows):
             raise ValueError("批次中存在异常转写状态，请先检查清单。")
@@ -523,7 +561,7 @@ class InterviewWorkflowService:
             )
             for row in pending_rows
         ]
-        return self._start_job(batch_id, "redaction", steps)
+        return self._start_job(batch_id, "redaction", steps, expected_rows=rows)
 
     def _sop_source_state(self, batch_id: str, root: Path, candidate: dict[str, Any]) -> dict[str, str]:
         return sop_source_state(self.project_root, batch_id, root, candidate, self._manifest(batch_id)[1])
@@ -544,7 +582,7 @@ class InterviewWorkflowService:
             else:
                 return self._start_job(batch_id, "sop", [
                     ("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python),
-                ])
+                ], expected_rows=rows)
         elif rebuild:
             raise ValueError("当前草案已变化，请刷新页面后再生成 SOP。")
         observations = self.get_observations(batch_id)
@@ -557,7 +595,7 @@ class InterviewWorkflowService:
             ("重新生成 SOP 候选" if rebuild else "生成 SOP 候选",
              ["build-sop", *base, *build_flags, "--llm-base-url", base_url, "--model", model], self.asr_python),
             ("生成临床评审表", ["review-pack", *base], self.asr_python),
-        ])
+        ], expected_rows=rows)
 
     def get_observations(self, batch_id: str) -> dict[str, Any]:
         self._manifest(batch_id)
@@ -681,7 +719,7 @@ class InterviewWorkflowService:
             (f"结构化抽取 {row['demo_id']}", ["extract", *base, "--demo-id", row["demo_id"],
              "--llm-base-url", base_url, "--model", model], self.asr_python)
             for row in pending
-        ])
+        ], expected_rows=rows)
 
     def _llm_settings(self) -> tuple[str, str]:
         config = self.llm_config

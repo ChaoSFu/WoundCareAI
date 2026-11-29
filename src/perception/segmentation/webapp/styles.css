@@ -3317,14 +3317,23 @@ code {
 .interview-upload-card .section-head { align-items: start; }
 .interview-batch-card > .section-head { align-items: center; }
 .interview-limit-chip { flex: 0 0 auto; padding: 8px 11px; border-radius: 999px; color: var(--muted); background: #f2f5f7; font-size: 12px; }
-.interview-upload-grid { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(280px, 1fr) auto; gap: 14px; align-items: end; }
+.interview-upload-grid { display: grid; grid-template-columns: minmax(260px, .8fr) minmax(260px, 1fr) auto; gap: 14px; align-items: end; }
+.interview-upload-destination { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.interview-upload-destination legend { margin-bottom: 8px; padding: 0; color: var(--ink-soft); font-weight: 700; }
+.interview-upload-modes { display: flex; flex-wrap: wrap; gap: 8px; }
+.interview-upload-modes label { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 9px; color: var(--ink-soft); font-size: 13px; cursor: pointer; }
+.interview-upload-modes label:has(input:checked) { border-color: rgba(44,109,242,.35); background: rgba(44,109,242,.06); color: #225dbb; }
+.interview-upload-modes label:has(input:disabled) { opacity: .55; cursor: not-allowed; }
+.interview-upload-modes input { margin: 0; accent-color: var(--blue); }
 .interview-field, .interview-file-picker { display: grid; gap: 8px; color: var(--ink-soft); font-weight: 700; }
-.interview-field input, .interview-batch-controls select { width: 100%; min-height: 42px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: white; color: var(--ink); font: inherit; }
+.interview-field input, .interview-field select, .interview-batch-controls select { width: 100%; min-width: 0; min-height: 42px; padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: white; color: var(--ink); font: inherit; }
 .interview-file-picker { min-height: 72px; padding: 11px 14px; border: 1px dashed rgba(44,109,242,.35); border-radius: 13px; background: rgba(44,109,242,.035); cursor: pointer; }
 .interview-file-picker input { width: 100%; max-width: 100%; color: var(--muted); font-size: 12px; font-weight: 500; }
 .interview-file-picker strong { color: var(--ink); }
 .interview-file-picker span { color: var(--muted); font-size: 12px; }
 .interview-upload-grid > button { min-height: 42px; white-space: nowrap; }
+.interview-upload-status { margin-top: 9px; padding: 0; white-space: normal; overflow-wrap: anywhere; }
+.interview-upload-status:empty { display: none; }
 .interview-privacy-note, .interview-inline-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 
 .interview-batch-controls { display: flex; align-items: center; gap: 8px; flex: 0 1 480px; min-width: min(360px, 42vw); }

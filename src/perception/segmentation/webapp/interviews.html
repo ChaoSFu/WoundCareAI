@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-batch-upload-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -50,23 +50,33 @@
       <div class="section-head">
         <div>
           <div class="step-kicker">Step 1 · Corpus Intake</div>
-          <h2>上传一批问诊音频</h2>
+          <h2>上传问诊音频</h2>
           <p class="hint">支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。服务器会将文件改为 demo 编号保存，不沿用原文件名。</p>
         </div>
-        <span class="interview-limit-chip">单文件 ≤ 750 MB · 每批 ≤ 2 GB</span>
+        <span class="interview-limit-chip">单文件 ≤ 750 MB · 每次上传 ≤ 2 GB</span>
       </div>
-      <div class="interview-upload-grid">
-        <label class="interview-field">批次编号（可留空自动生成）
-          <input id="interviewBatchInput" type="text" maxlength="64" placeholder="例如 demo_2026_12_batch01" autocomplete="off" />
-        </label>
+      <form id="interviewUploadForm" class="interview-upload-grid">
+        <fieldset class="interview-upload-destination">
+          <legend>上传方式</legend>
+          <div class="interview-upload-modes">
+            <label><input id="interviewAppendMode" type="radio" name="mode" value="append" disabled />追加到已有批次</label>
+            <label><input id="interviewCreateMode" type="radio" name="mode" value="create" disabled />新建批次</label>
+          </div>
+          <label id="interviewUploadBatchField" class="interview-field" hidden>目标批次
+            <select id="interviewUploadBatchSelect" disabled></select>
+          </label>
+          <label id="interviewNewBatchField" class="interview-field" hidden>批次编号（可留空自动生成）
+            <input id="interviewBatchInput" type="text" maxlength="64" placeholder="例如 demo_2026_12_batch01" autocomplete="off" disabled />
+          </label>
+        </fieldset>
         <label class="interview-file-picker" for="interviewAudioFiles">
           <input id="interviewAudioFiles" type="file" accept=".wav,.mp3,.m4a,.flac,.aac,.ogg,.opus,audio/*" multiple />
           <strong>选择音频文件</strong>
           <span id="interviewFileNames">尚未选择文件</span>
         </label>
-        <button id="interviewUploadBtn" class="primary" type="button">上传音频并建立批次</button>
-      </div>
-      <div id="interviewUploadStatus" class="status" aria-live="polite"></div>
+        <button id="interviewUploadBtn" class="primary" type="submit" disabled>上传音频</button>
+      </form>
+      <div id="interviewUploadStatus" class="status interview-upload-status" role="status"></div>
       <p class="interview-privacy-note">请只上传已获准用于本地处理的录音。音频和文本写入项目 data 目录，不会提交到 Git。只有当前管理员会话可以访问本工作台和复核内容。</p>
     </section>
 
@@ -92,7 +102,7 @@
             <span id="transcriptStageBadge" class="status-chip">等待转写</span>
           </div>
           <div class="interview-consent-row">
-            <label><input id="interviewAuthorizationConfirm" type="checkbox" /> 我已确认本批录音获准用于本地模型处理，并已按项目流程完成授权登记。</label>
+            <label><input id="interviewAuthorizationConfirm" type="checkbox" /> 我已确认本批待处理录音获准用于本地模型处理，并已按项目流程完成授权登记。</label>
             <button id="interviewTranscribeBtn" class="primary" type="button" disabled>开始音频转文字</button>
           </div>
           <p id="interviewAuthorizationRecord" class="interview-inline-note" hidden></p>
@@ -307,6 +317,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-topology-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-batch-upload-1"></script>
 </body>
 </html>

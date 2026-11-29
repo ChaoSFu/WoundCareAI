@@ -4,6 +4,9 @@ const $ = (id) => document.getElementById(id);
 
 let currentBatch = '';
 let batchState = null;
+let batchListReady = false;
+let uploadModeChoice = '';
+let uploadPending = false;
 let activeJobId = '';
 let selectedTranscriptDemo = '';
 let transcriptState = null;
@@ -214,34 +217,67 @@ function nextWorkflowStage(state) {
   return 'sop';
 }
 
-function renderBatches(batches, prefer = '') {
+function uploadMode() {
+  return uploadModeChoice || (currentBatch ? 'append' : 'create');
+}
+
+function updateUploadControls() {
+  const append = uploadMode() === 'append';
+  const controlsDisabled = uploadPending || !batchListReady;
+  $('interviewAppendMode').checked = append;
+  $('interviewAppendMode').disabled = controlsDisabled || !currentBatch;
+  $('interviewCreateMode').checked = !append;
+  $('interviewCreateMode').disabled = controlsDisabled;
+  $('interviewUploadBatchField').hidden = !batchListReady || !append;
+  $('interviewNewBatchField').hidden = !batchListReady || append;
+  $('interviewUploadBatchSelect').value = currentBatch;
+  $('interviewUploadBatchSelect').disabled = controlsDisabled || !append || !currentBatch;
+  $('interviewBatchInput').disabled = controlsDisabled || append;
+  $('interviewAudioFiles').disabled = uploadPending;
+  $('interviewBatchSelect').disabled = uploadPending || !currentBatch;
+  $('interviewRefreshBtn').disabled = uploadPending;
+  const button = $('interviewUploadBtn');
+  button.textContent = append ? '上传到此批次' : '上传并新建批次';
+  button.disabled = controlsDisabled || !$('interviewAudioFiles').files.length || (append && !currentBatch);
+}
+
+function renderBatches(batches, prefer = '', autoSelectStage = true) {
   const select = $('interviewBatchSelect');
+  const uploadSelect = $('interviewUploadBatchSelect');
   const previous = currentBatch;
+  batchListReady = true;
   select.replaceChildren();
+  uploadSelect.replaceChildren();
   if (!batches.length) {
-    const option = new Option('暂无批次', '');
-    select.add(option);
+    select.add(new Option('暂无批次', ''));
+    uploadSelect.add(new Option('暂无批次', ''));
     currentBatch = '';
+    updateUploadControls();
     clearReviewPanels();
     renderBatch(null);
     return;
   }
-  batches.forEach((batch) => select.add(new Option(`${batch.batch_id} · ${batch.file_count} 个音频`, batch.batch_id)));
+  for (const batch of batches) {
+    const label = `${batch.batch_id} · ${batch.file_count} 个音频`;
+    select.add(new Option(label, batch.batch_id));
+    uploadSelect.add(new Option(label, batch.batch_id));
+  }
   currentBatch = batches.some((b) => b.batch_id === prefer)
     ? prefer
     : batches.some((b) => b.batch_id === previous) ? previous : batches[0].batch_id;
   const changedBatch = currentBatch !== previous;
   select.value = currentBatch;
+  updateUploadControls();
   if (changedBatch) {
     clearReviewPanels();
     $('interviewAuthorizationConfirm').checked = false;
   }
-  loadBatch(currentBatch, changedBatch);
+  return loadBatch(currentBatch, autoSelectStage && changedBatch);
 }
 
-async function refreshBatches(prefer = '') {
+async function refreshBatches(prefer = '', autoSelectStage = true) {
   const { batches } = await api('/api/interviews/batches');
-  renderBatches(batches, prefer);
+  return renderBatches(batches, prefer, autoSelectStage);
 }
 
 function updateSummary() {
@@ -1729,6 +1765,60 @@ function pollJob(jobId) {
   }, 1400);
 }
 
+function selectProcessingBatch(event) {
+  const batch = event.target.value;
+  if (!batch || batch === currentBatch || uploadPending) return;
+  if (!mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) {
+    event.target.value = currentBatch;
+    return;
+  }
+  currentBatch = batch;
+  $('interviewBatchSelect').value = batch;
+  updateUploadControls();
+  clearReviewPanels();
+  $('interviewAuthorizationConfirm').checked = false;
+  loadBatch(batch, activeWorkflowStage !== 'upload');
+}
+
+async function uploadAudio(event) {
+  event.preventDefault();
+  if ($('interviewUploadBtn').disabled || !mayDiscardTranscript() || !mayDiscardRedaction()
+    || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) return;
+  const files = [...$('interviewAudioFiles').files];
+  const mode = uploadMode();
+  const batchId = mode === 'append' ? currentBatch : $('interviewBatchInput').value.trim();
+  const form = new FormData();
+  form.append('mode', mode);
+  if (batchId) form.append('batch_id', batchId);
+  files.forEach((file) => form.append('files', file, file.name));
+  uploadPending = true;
+  updateUploadControls();
+  const status = $('interviewUploadStatus');
+  status.textContent = mode === 'append' ? `正在上传到批次 ${batchId}…` : '正在上传并建立批次…';
+  try {
+    const result = await api('/api/interviews/upload', { method: 'POST', body: form });
+    status.textContent = mode === 'append'
+      ? `批次 ${result.batch_id} 已追加 ${result.added_file_count ?? files.length} 个音频，共 ${result.file_count} 个。`
+      : `已新建批次 ${result.batch_id}，登记 ${result.file_count} 个音频。`;
+    $('interviewAudioFiles').value = '';
+    $('interviewFileNames').textContent = '尚未选择文件';
+    $('interviewBatchInput').value = '';
+    try {
+      await refreshBatches(activeWorkflowStage === 'upload' ? result.batch_id : currentBatch, false);
+      uploadModeChoice = '';
+      toast('音频上传完成。请确认新增录音的授权后开始转写。');
+    } catch {
+      toast('音频已上传，批次列表刷新失败。可点击「刷新」重试。', true);
+    }
+  } catch (error) {
+    status.textContent = error.message;
+    toast(error.message, true);
+  } finally {
+    uploadPending = false;
+    updateUploadControls();
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll('.interview-step[data-stage]').forEach((button) => {
     button.addEventListener('click', () => selectWorkflowStage(button.dataset.stage));
@@ -1745,40 +1835,20 @@ function bindEvents() {
   $('interviewAudioFiles').addEventListener('change', (event) => {
     const files = [...(event.target.files || [])];
     $('interviewFileNames').textContent = files.length ? `${files.length} 个文件已选择` : '尚未选择文件';
-    $('interviewUploadBtn').disabled = !files.length;
+    updateUploadControls();
   });
-  $('interviewUploadBtn').addEventListener('click', async () => {
-    const files=[...$('interviewAudioFiles').files];
-    if (!files.length || !mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) return;
-    const form=new FormData();
-    const batchId=$('interviewBatchInput').value.trim();
-    if (batchId) form.append('batch_id',batchId);
-    files.forEach((file)=>form.append('files',file,file.name));
-    $('interviewUploadBtn').disabled=true;
-    $('interviewUploadStatus').textContent='正在上传并建立匿名批次…';
-    try {
-      const result=await api('/api/interviews/upload',{method:'POST',body:form});
-      $('interviewUploadStatus').textContent=`批次 ${result.batch_id} 已登记 ${result.file_count} 个音频。`;
-      $('interviewAudioFiles').value=''; $('interviewFileNames').textContent='尚未选择文件'; $('interviewBatchInput').value='';
-      clearReviewPanels();
-      $('interviewAuthorizationConfirm').checked = false;
-      await refreshBatches(result.batch_id);
-      toast('音频上传完成。请确认授权后开始转写。');
-    } catch(error) {
-      $('interviewUploadStatus').textContent=error.message;
-      toast(error.message,true);
-    } finally { $('interviewUploadBtn').disabled=false; }
-  });
-  $('interviewRefreshBtn').addEventListener('click',()=>refreshBatches(currentBatch));
-  $('interviewBatchSelect').addEventListener('change',(event)=>{
-    if (!mayDiscardTranscript() || !mayDiscardRedaction() || !mayDiscardSopReviews() || !topologyEditor.mayDiscard()) {
-      event.target.value = currentBatch;
-      return;
-    }
-    currentBatch=event.target.value;
-    clearReviewPanels();
-    $('interviewAuthorizationConfirm').checked = false;
-    loadBatch(currentBatch, true);
+  for (const id of ['interviewAppendMode', 'interviewCreateMode']) {
+    $(id).addEventListener('change', (event) => {
+      uploadModeChoice = event.target.value;
+      updateUploadControls();
+    });
+  }
+  $('interviewUploadForm').addEventListener('submit', uploadAudio);
+  $('interviewUploadBatchSelect').addEventListener('change', selectProcessingBatch);
+  $('interviewBatchSelect').addEventListener('change', selectProcessingBatch);
+  $('interviewRefreshBtn').addEventListener('click', async () => {
+    try { await refreshBatches(currentBatch); }
+    catch (error) { toast(error.message, true); }
   });
   $('interviewAuthorizationConfirm').addEventListener('change', updateSummary);
   $('interviewAudioPlayer').addEventListener('timeupdate', (event) => {
@@ -1787,7 +1857,11 @@ function bindEvents() {
     event.target.pause();
   });
   $('interviewTranscribeBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/transcribe`,{
-    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({authorization_confirmed:$('interviewAuthorizationConfirm').checked}),
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      authorization_confirmed: $('interviewAuthorizationConfirm').checked,
+      expected_file_count: batchState?.file_count,
+    }),
   }));
   $('saveTranscriptBtn').addEventListener('click',()=>saveTranscript(false));
   $('approveTranscriptBtn').addEventListener('click',()=>saveTranscript(true));
@@ -1849,7 +1923,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   syncInterviewHeaderHeight();
   window.addEventListener('resize', syncInterviewHeaderHeight);
   selectWorkflowStage('upload', false);
-  try { await refreshBatches(); } catch(error) { toast(error.message,true); }
+  try { await refreshBatches(); }
+  catch (error) {
+    batchListReady = true;
+    updateUploadControls();
+    toast(error.message, true);
+  }
 });
 
 function syncInterviewHeaderHeight() {

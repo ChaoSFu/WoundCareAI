@@ -40,6 +40,7 @@ from .interview_workflow import (
     InterviewWorkflowService,
 )
 from .interview_simulation_state import SimulationConflict
+from scripts.interviews.offline_sop_pipeline import SUPPORTED_AUDIO
 
 LOGGER = logging.getLogger(__name__)
 WEBAPP_DIR = Path(__file__).resolve().parent / "webapp"
@@ -1451,11 +1452,16 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def upload_interview_audio(
         files: list[UploadFile] = File(...),
         batch_id: str = Form(""),
+        mode: str = Form("create"),
     ) -> JSONResponse:
         service: InterviewWorkflowService = app.state.interview_workflow
         if not files or len(files) > MAX_AUDIO_FILES:
-            raise HTTPException(status_code=400, detail=f"每批需上传 1 至 {MAX_AUDIO_FILES} 个音频文件。")
-        selected_batch = batch_id.strip() or service.generate_batch_id()
+            raise HTTPException(status_code=400, detail=f"每次需上传 1 至 {MAX_AUDIO_FILES} 个音频文件。")
+        selected_batch = batch_id.strip()
+        if mode == "create":
+            selected_batch = selected_batch or service.generate_batch_id()
+        elif mode != "append" or not selected_batch:
+            raise HTTPException(status_code=400, detail="请选择上传方式及目标批次。")
         configured_temp_root = os.environ.get("WOUNDCARE_INTERVIEW_UPLOAD_TMP")
         temp_root = Path(configured_temp_root or tempfile.gettempdir())
         try:
@@ -1468,7 +1474,7 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             try:
                 for index, upload in enumerate(files, 1):
                     suffix = Path(upload.filename or "").suffix.lower()
-                    if suffix not in {f".{value}" for value in ("wav", "mp3", "m4a", "flac", "aac", "ogg", "opus")}:
+                    if suffix not in SUPPORTED_AUDIO:
                         raise HTTPException(status_code=400, detail="音频格式仅支持 WAV、MP3、M4A、FLAC、AAC、OGG、OPUS。")
                     destination = staging / f"upload_{index:03d}{suffix}"
                     size = 0
@@ -1485,7 +1491,8 @@ def create_app(state: AnnotationServerState) -> FastAPI:
                             handle.write(chunk)
                     if size == 0:
                         raise HTTPException(status_code=400, detail="不能上传空音频文件。")
-                result = service.create_batch(selected_batch, staging, len(files))
+                register = service.append_batch if mode == "append" else service.create_batch
+                result = await run_in_threadpool(register, selected_batch, staging, len(files))
                 return JSONResponse(result, status_code=201)
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
@@ -1508,8 +1515,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     async def transcribe_interview_batch(batch_id: str, request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            job = app.state.interview_workflow.start_transcription(
-                batch_id, bool(payload.get("authorization_confirmed"))
+            job = await run_in_threadpool(
+                app.state.interview_workflow.start_transcription,
+                batch_id, bool(payload.get("authorization_confirmed")),
+                expected_file_count=payload.get("expected_file_count"),
             )
             return JSONResponse({"job": job}, status_code=202)
         except Exception as exc:

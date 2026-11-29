@@ -125,6 +125,10 @@ def sop_source_state(
 ) -> dict[str, str]:
     if not rows or any(row.get("redaction_status") != "approved" for row in rows):
         return {"status": "stale", "reason": "批次仍有脱敏稿待确认。"}
+    source_demo_ids = candidate.get("source_demo_ids")
+    if isinstance(source_demo_ids, list) and all(isinstance(demo_id, str) for demo_id in source_demo_ids):
+        if set(source_demo_ids) != {row["demo_id"] for row in rows}:
+            return {"status": "stale", "reason": "批次样本已变化，请完成新增样本的观察复核后重建草案。"}
 
     from .interview_knowledge import knowledge_rebuild_reason
 
