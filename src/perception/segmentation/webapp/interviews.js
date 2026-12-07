@@ -91,6 +91,11 @@ function statusLabel(value) {
   return labels[value] || value || '待处理';
 }
 
+function encounterLabel(id) {
+  const match = typeof id === 'string' && /_e(\d{3,})$/.exec(id);
+  return match ? `第 ${Number(match[1])} 次问诊` : '';
+}
+
 function isJobRunning() {
   return ['queued', 'running'].includes(batchState?.job?.status) || Boolean(activeJobId);
 }
@@ -439,17 +444,21 @@ function isCurrentTranscript(state) {
   return Boolean(state && state === transcriptState && state.batch === currentBatch && state.demo === selectedTranscriptDemo);
 }
 
+function transcriptHasChanges(state) {
+  return collectTranscriptSegments().some((segment, index) => {
+    const original = state.data.segments[index];
+    return segment.segment_id !== original?.segment_id || segment.raw_text !== (original?.raw_text || '')
+      || segment.speaker_role !== (original?.speaker_role || 'unknown')
+      || segment.encounter_start !== (index > 0 && original?.encounter_start === true);
+  });
+}
+
 function mayDiscardTranscript() {
   const state = transcriptState;
   if (!isCurrentTranscript(state)) return true;
   if (state === transcriptSaving) return false;
   if (state.data.transcript_status === 'approved') return true;
-  const dirty = collectTranscriptSegments().some((segment, index) => {
-    const original = state.data.segments[index];
-    return segment.segment_id !== original?.segment_id || segment.raw_text !== (original?.raw_text || '')
-      || segment.speaker_role !== (original?.speaker_role || 'unknown');
-  });
-  return !dirty || window.confirm('放弃尚未保存的转写校对？');
+  return !transcriptHasChanges(state) || window.confirm('放弃尚未保存的转写校对和问诊分段？');
 }
 
 function updateTranscriptActions() {
@@ -460,7 +469,77 @@ function updateTranscriptActions() {
   $('saveTranscriptBtn').disabled = unavailable;
   $('approveTranscriptBtn').disabled = unavailable;
   $('saveTranscriptBtn').textContent = locked ? '转写已确认' : '保存校对稿';
-  for (const input of $('transcriptSegments').querySelectorAll('textarea, select')) input.disabled = locked || saving;
+  for (const input of $('transcriptSegments').querySelectorAll('textarea, select, input')) input.disabled = locked || saving;
+  $('interviewEncounterActions').hidden = locked;
+  $('interviewEncounterHint').hidden = locked;
+  $('suggestEncountersBtn').disabled = unavailable || !state || state.data.segments.length < 2 || state.encounterSuggestionPending;
+  $('suggestEncountersBtn').textContent = state?.encounterSuggestionPending ? '正在分析分段…' : '模型建议分段';
+  $('applyEncounterSuggestionsBtn').disabled = unavailable;
+  $('showEncounterSuggestionBtn').disabled = saving;
+}
+
+function pendingEncounterSuggestions(state) {
+  return [...$('transcriptSegments').querySelectorAll('[data-field="encounter_start"]')]
+    .filter((input) => !input.checked && state.encounterSuggestions.has(input.closest('article').dataset.segmentId));
+}
+
+function renderEncounterMarkers(state) {
+  if (!isCurrentTranscript(state)) return;
+  let count = 0;
+  $('transcriptSegments').querySelectorAll('.interview-segment-card').forEach((card, index) => {
+    const boundary = card.querySelector('[data-field="encounter_start"]');
+    const isStart = index === 0 || (boundary ? boundary.checked : state.data.segments[index].encounter_start === true);
+    const suggested = Boolean(boundary && !isStart && state.encounterSuggestions.has(card.dataset.segmentId));
+    const badge = card.querySelector('.interview-encounter-badge');
+    if (isStart) count += 1;
+    badge.hidden = !isStart;
+    if (isStart) badge.textContent = `第 ${count} 次问诊`;
+    card.classList.toggle('encounter-start', isStart);
+    card.querySelector('.interview-encounter-suggested').hidden = !suggested;
+    card.querySelector('.interview-encounter-row').hidden = !isStart && !boundary;
+  });
+  $('interviewEncounterCount').textContent = `问诊分段 · ${count} 次问诊`;
+  const pending = pendingEncounterSuggestions(state).length;
+  $('showEncounterSuggestionBtn').hidden = !pending;
+  $('applyEncounterSuggestionsBtn').hidden = !pending;
+  $('interviewEncounterSuggestionStatus').textContent = state.encounterSuggestionMessage
+    || (pending ? `发现 ${pending} 处候选边界。请回听核对，再勾选适用的分段。`
+      : state.encounterSuggestions.size ? '建议位置已勾选，保存校对稿后生效。' : '');
+}
+
+async function suggestEncounters() {
+  const state = transcriptState;
+  if (!isCurrentTranscript(state) || $('suggestEncountersBtn').disabled) return;
+  if (transcriptHasChanges(state)) {
+    state.encounterSuggestionMessage = '模型使用已保存的校对稿。请先保存当前修改，再重新获取建议。';
+    renderEncounterMarkers(state);
+    return;
+  }
+  const { batch, demo, data } = state;
+  state.encounterSuggestionPending = true;
+  state.encounterSuggestionMessage = '正在分析已保存的校对稿…';
+  renderEncounterMarkers(state);
+  updateTranscriptActions();
+  try {
+    const result = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/transcripts/${encodeURIComponent(demo)}/encounter-suggestions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected_revision: data.transcript_revision }),
+    });
+    if (!isCurrentTranscript(state) || transcriptSaving === state) return;
+    if (!Array.isArray(result.segment_ids)) throw new Error('分段建议格式异常。');
+    const eligible = new Set(data.segments.slice(1).map((segment) => segment.segment_id));
+    state.encounterSuggestions = new Set(result.segment_ids.filter((id) => eligible.has(id)));
+    state.encounterSuggestionMessage = state.encounterSuggestions.size ? '' : '模型未发现明确的新问诊边界。可回听后手动分段。';
+  } catch (error) {
+    if (isCurrentTranscript(state)) state.encounterSuggestionMessage = error.message;
+  } finally {
+    state.encounterSuggestionPending = false;
+    if (isCurrentTranscript(state)) {
+      if (transcriptSaving === state) state.encounterSuggestionMessage = '';
+      renderEncounterMarkers(state);
+      updateTranscriptActions();
+    }
+  }
 }
 
 function resetTranscriptEditor(message) {
@@ -497,7 +576,7 @@ async function loadTranscript(demoId) {
     const segments = $('transcriptSegments');
     segments.replaceChildren();
     const locked = data.transcript_status === 'approved';
-    data.segments.forEach((segment) => {
+    data.segments.forEach((segment, index) => {
       const card = document.createElement('article');
       card.className = 'interview-segment-card';
       card.dataset.segmentId = segment.segment_id;
@@ -531,10 +610,25 @@ async function loadTranscript(demoId) {
       text.value = segment.raw_text || '';
       text.disabled = locked;
       text.dataset.field = 'raw_text';
-      card.append(head, text);
+      const encounter = document.createElement('div'); encounter.className = 'interview-encounter-row';
+      const badge = document.createElement('strong'); badge.className = 'interview-encounter-badge';
+      const suggestion = document.createElement('span'); suggestion.className = 'interview-encounter-suggested';
+      suggestion.textContent = '模型建议';
+      encounter.append(badge, suggestion);
+      if (index > 0 && !locked) {
+        const choice = document.createElement('label'); choice.className = 'interview-encounter-choice';
+        const boundary = document.createElement('input'); boundary.type = 'checkbox';
+        boundary.dataset.field = 'encounter_start';
+        boundary.checked = segment.encounter_start === true;
+        boundary.setAttribute('aria-label', `从片段 ${segment.segment_id} 开始新问诊`);
+        choice.append(boundary, document.createTextNode('从本段开始新问诊'));
+        encounter.prepend(choice);
+      }
+      card.append(head, encounter, text);
       segments.append(card);
     });
-    transcriptState = { batch, demo: demoId, data };
+    transcriptState = { batch, demo: demoId, data, encounterSuggestions: new Set() };
+    renderEncounterMarkers(transcriptState);
     updateTranscriptActions();
     renderDemoLists();
   } catch (error) {
@@ -549,6 +643,7 @@ function collectTranscriptSegments() {
     segment_id: card.dataset.segmentId,
     raw_text: card.querySelector('[data-field="raw_text"]').value,
     speaker_role: card.querySelector('[data-field="speaker_role"]').value,
+    encounter_start: card.querySelector('[data-field="encounter_start"]')?.checked === true,
   }));
 }
 
@@ -664,7 +759,9 @@ function renderRedaction() {
     card.dataset.segmentId = segment.segment_id;
     const head = document.createElement('div');
     head.className = 'interview-comparison-head';
-    head.textContent = `${segment.segment_id} · ${formatTime(segment.start_ms)} – ${formatTime(segment.end_ms)} · ${roleLabels[segment.speaker_role] || '不确定'}`;
+    head.textContent = [segment.segment_id, encounterLabel(segment.encounter_id),
+      `${formatTime(segment.start_ms)} – ${formatTime(segment.end_ms)}`, roleLabels[segment.speaker_role] || '不确定',
+    ].filter(Boolean).join(' · ');
     const cols = document.createElement('div');
     cols.className = 'interview-comparison-columns';
     const original = document.createElement('div');
@@ -902,7 +999,9 @@ function renderObservations() {
     button.className = `interview-observation-button ${item.observation_id === selectedObservationId ? 'selected' : ''}`;
     const title = document.createElement('strong'); title.textContent = item.observation || item.question_intent || item.concept_id || '未命名观察';
     const meta = document.createElement('small');
-    meta.textContent = `${item.demo_id} · ${{ pending: '待复核', approve: '已接受', edit: '已修订', reject: '已排除' }[item.review?.decision || 'pending']}`;
+    meta.textContent = [item.demo_id, encounterLabel(item.encounter_id),
+      { pending: '待复核', approve: '已接受', edit: '已修订', reject: '已排除' }[item.review?.decision || 'pending'],
+    ].filter(Boolean).join(' · ');
     button.append(title, meta);
     button.disabled = observationSaving;
     button.addEventListener('click', () => { selectedObservationId = item.observation_id; renderObservations(); });
@@ -932,7 +1031,10 @@ function observationSelect(label, choices, value) {
 
 function renderObservationEditor(item) {
   const form = document.createElement('form'); form.className = 'interview-observation-form';
-  const title = document.createElement('h4'); title.textContent = `${item.demo_id} · ${item.kind || '观察'}${item.directness === 'inferred' ? ' · 含模型推断' : ''}`;
+  const title = document.createElement('h4');
+  title.textContent = [item.demo_id, encounterLabel(item.encounter_id), item.kind || '观察',
+    item.directness === 'inferred' ? '含模型推断' : '',
+  ].filter(Boolean).join(' · ');
   const concepts = observationsState.concepts || [];
   const concept = observationSelect('归并到标准概念', concepts.map((entry) => [entry.concept_id, `${entry.label || entry.concept_id} · ${entry.concept_id}`]), item.concept_id);
   const definition = document.createElement('p'); definition.className = 'interview-inline-note';
@@ -1105,7 +1207,7 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
     $('sopEditorEmpty').hidden = Boolean(data.candidate);
     const root = $('sopCandidateList'); root.replaceChildren();
     for (const node of data.candidate?.nodes || []) root.append(renderSopNode(node, data.concepts || []));
-    renderKnowledgeNotice(data.candidate?.knowledge_retrieval);
+    renderKnowledgeNotice(data.candidate?.knowledge_retrieval, data.candidate?.generation);
     sopState = { batch, data, originalNodes: new Map(collectSopReviews().map((node) => [node.question_id, JSON.stringify(node)])) };
     if (!data.archive_id && typeof data.needs_rebuild === 'boolean') {
       batchState.sop_needs_rebuild = data.needs_rebuild;
@@ -1171,7 +1273,9 @@ function renderSopNode(node, concepts) {
   const evidence=document.createElement('details'); evidence.className='interview-sop-evidence';
   const summary=document.createElement('summary'); summary.textContent=`查看证据（${(node.evidence || []).length} 条）`; evidence.append(summary);
   (node.evidence || []).forEach((item)=>{
-    const p=document.createElement('p'); p.textContent=`${item.demo_id} · ${item.segment_id}：“${item.quote}”`; evidence.append(p);
+    const p=document.createElement('p');
+    const location = [item.demo_id, encounterLabel(item.encounter_id), item.segment_id].filter(Boolean).join(' · ');
+    p.textContent=`${location}：“${item.quote}”`; evidence.append(p);
   });
   card.append(head,grid,reason,audit,evidence);
   if (node.knowledge_evidence?.length) {
@@ -1207,17 +1311,23 @@ function renderSopNode(node, concepts) {
   return card;
 }
 
-function renderKnowledgeNotice(retrieval) {
+function renderKnowledgeNotice(retrieval, generation) {
   const notice = $('sopKnowledgeNotice');
-  notice.hidden = !retrieval;
-  if (!retrieval) return;
-  const revision = retrieval.revision ? ` · 知识库修订 ${String(retrieval.revision).slice(0, 12)}` : '';
+  const details = [];
+  if (generation?.model) details.push(`生成模型 ${generation.model}`);
+  if (Number.isInteger(generation?.source_encounter_count)) details.push(`来源 ${generation.source_encounter_count} 次问诊`);
+  if (Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
+    details.push(`本次输入 ${generation.prompt_observation_count}/${generation.reviewed_observation_count} 条已纳入观察`);
+  }
   const labels = {
-    retrieved: `检索了 ${retrieval.retrieved_chunk_ids?.length || 0} 条专业知识片段，逐条引用请查看节点证据`,
+    retrieved: `检索了 ${retrieval?.retrieved_chunk_ids?.length || 0} 条专业知识片段，逐条引用请查看节点证据`,
     no_matches: '本次生成未检索到匹配的专业知识片段',
     not_configured: '本次生成使用已复核语料，暂无已审核的专业知识片段',
   };
-  notice.textContent = `${labels[retrieval.status] || '专业知识检索结果已记录'}${revision}`;
+  if (retrieval) details.push(labels[retrieval.status] || '专业知识检索结果已记录');
+  if (retrieval?.revision) details.push(`知识库修订 ${String(retrieval.revision).slice(0, 12)}`);
+  notice.textContent = details.join(' · ');
+  notice.hidden = !details.length;
 }
 
 function field(label, value, name, multiline=false) {
@@ -1865,6 +1975,24 @@ function bindEvents() {
   }));
   $('saveTranscriptBtn').addEventListener('click',()=>saveTranscript(false));
   $('approveTranscriptBtn').addEventListener('click',()=>saveTranscript(true));
+  $('suggestEncountersBtn').addEventListener('click', suggestEncounters);
+  $('transcriptSegments').addEventListener('change', (event) => {
+    if (event.target.dataset.field === 'encounter_start' && isCurrentTranscript(transcriptState)) {
+      if (!transcriptState.encounterSuggestionPending) transcriptState.encounterSuggestionMessage = '';
+      renderEncounterMarkers(transcriptState);
+    }
+  });
+  $('showEncounterSuggestionBtn').addEventListener('click', () => {
+    if (!isCurrentTranscript(transcriptState)) return;
+    const first = pendingEncounterSuggestions(transcriptState)[0];
+    first?.closest('article').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    first?.focus({ preventScroll: true });
+  });
+  $('applyEncounterSuggestionsBtn').addEventListener('click', () => {
+    if (!isCurrentTranscript(transcriptState)) return;
+    for (const boundary of pendingEncounterSuggestions(transcriptState)) boundary.checked = true;
+    renderEncounterMarkers(transcriptState);
+  });
   $('interviewRedactBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/redact`,{method:'POST'}));
   $('loadRedactionBtn').addEventListener('click',()=>{ if (mayDiscardRedaction()) loadRedaction(); });
   $('reviseRedactionBtn').addEventListener('click',()=>setRedactionRevision(true));

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from scripts.interviews import offline_sop_pipeline as pipeline
 from src.perception.segmentation.interview_knowledge import (
-    KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, knowledge_rebuild_reason, load_knowledge_base,
+    KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, MAX_MATCHES, knowledge_rebuild_reason, load_knowledge_base,
     retrieve_knowledge,
 )
 from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW
@@ -80,6 +80,30 @@ class InterviewKnowledgeTests(unittest.TestCase):
             {"concept_id": "wound.location", "label": "伤口部位"},
         ])
         self.assertEqual([item["chunk_id"] for item in result], ["z.tagged", "b.related"])
+
+    def test_retrieval_budget_covers_additional_concepts_before_repeating_matches(self):
+        common = ["wound.location", "wound.onset"]
+        self.write_corpus(
+            *(chunk(f"common.item_{i:02d}", concept_ids=common) for i in range(MAX_MATCHES + 1)),
+            chunk("extra.dressing", concept_ids=["care.dressing"]),
+            chunk("extra.medications", concept_ids=[], title="当前用药", text="核对当前用药。"),
+            chunk("extra.pending", concept_ids=["patient.preference"], review_status="pending"),
+        )
+        concepts = [
+            {"concept_id": "wound.location", "label": "伤口部位"},
+            {"concept_id": "wound.onset", "label": "发现时间"},
+            {"concept_id": "care.dressing", "label": "换药记录"},
+            {"concept_id": "medications.current", "label": "当前用药"},
+            {"concept_id": "patient.preference", "label": "患者偏好"},
+        ]
+        result = retrieve_knowledge(load_knowledge_base(self.project),
+                                    {concept["concept_id"] for concept in concepts}, concepts)
+        self.assertEqual([item["chunk_id"] for item in result], [
+            "common.item_00", "extra.dressing", "extra.medications",
+            *(f"common.item_{i:02d}" for i in range(1, MAX_MATCHES - 2)),
+        ])
+        self.assertEqual(result[1]["matched_concept_ids"], ["care.dressing"])
+        self.assertEqual(result[2]["matched_concept_ids"], ["medications.current"])
 
     def test_malformed_approval_is_rejected(self):
         for bad, message in (

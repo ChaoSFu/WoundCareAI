@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -22,17 +23,52 @@ _OBSERVATION_FIELDS = (
     "unit", "evidence",
 )
 _ACCEPTED_DECISIONS = {"approve", "edit"}
+SOP_OBSERVATION_CHAR_BUDGET = 48_000
 
 
 def accepted_sop_inputs(state: dict[str, Any]) -> list[dict[str, Any]]:
     """Use only reviewed source content, excluding mutable audit information."""
     accepted = [
-        {field: item.get(field) for field in _OBSERVATION_FIELDS}
+        {
+            **{field: item.get(field) for field in _OBSERVATION_FIELDS},
+            **({"encounter_id": item["encounter_id"]} if item.get("encounter_id") else {}),
+        }
         for item in state["items"]
         if item.get("review", {}).get("decision") in _ACCEPTED_DECISIONS
         and item.get("source_approved") and item.get("evidence_valid") and item.get("concept_registered")
     ]
     return sorted(accepted, key=lambda item: item["observation_id"])
+
+
+def observation_encounter(item: dict[str, Any]) -> str:
+    return item.get("encounter_id") or f'{item["demo_id"]}_e001'
+
+
+def select_sop_observations(
+    accepted: list[dict[str, Any]], *, char_budget: int = SOP_OBSERVATION_CHAR_BUDGET,
+) -> list[dict[str, Any]]:
+    """Select evidence across concepts and separate encounters before repeats."""
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for item in accepted:
+        by_encounter = groups.setdefault(item["concept_id"], {})
+        by_encounter.setdefault(observation_encounter(item), []).append(item)
+
+    concept_sequences = [
+        [item for encounter_round in zip_longest(*(encounters[key] for key in sorted(encounters, reverse=True)))
+         for item in encounter_round if item is not None]
+        for encounters in groups.values()
+    ]
+    selected = []
+    remaining = char_budget - 2
+    for concept_round in zip_longest(*concept_sequences):
+        for item in concept_round:
+            if item is None:
+                continue
+            size = len(json.dumps(item, ensure_ascii=False)) + 2
+            if size <= remaining:
+                selected.append(item)
+                remaining -= size
+    return selected
 
 
 def sop_input_revision(accepted: list[dict[str, Any]]) -> str:

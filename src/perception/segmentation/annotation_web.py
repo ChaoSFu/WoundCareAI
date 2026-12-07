@@ -1565,6 +1565,20 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
 
+    @app.post("/api/interviews/batches/{batch_id}/transcripts/{demo_id}/encounter-suggestions")
+    async def suggest_interview_encounters(batch_id: str, demo_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            revision = payload.get("expected_revision") if isinstance(payload, dict) else None
+            if not isinstance(revision, str) or not revision:
+                raise SimulationConflict("缺少校对稿版本，请重新加载当前样本。")
+            result = await run_in_threadpool(
+                app.state.interview_workflow.suggest_transcript_encounters, batch_id, demo_id, revision,
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
     @app.post("/api/interviews/batches/{batch_id}/redact")
     def redact_interview_batch(batch_id: str) -> JSONResponse:
         try:

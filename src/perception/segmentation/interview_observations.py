@@ -164,6 +164,8 @@ def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], l
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"{demo_id} 缺少有效的脱敏证据。") from exc
         source_index = {segment.get("segment_id"): segment.get("deidentified_text", "") for segment in segments}
+        encounter_index = {segment.get("segment_id"): segment.get("encounter_id", f"{demo_id}_e001")
+                           for segment in segments}
         sources.append({"demo_id": demo_id, "annotation": annotation, "evidence": evidence_text,
                         "authorization_status": row.get("authorization_status"), "redaction_status": row.get("redaction_status"),
                         "transcript_status": row.get("transcript_status")})
@@ -184,6 +186,7 @@ def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], l
                 isinstance(ref, dict) and ref.get("demo_id") == demo_id
                 and isinstance(ref.get("quote"), str) and bool(ref["quote"].strip())
                 and ref["quote"] in source_index.get(ref.get("segment_id"), "")
+                and item.get("encounter_id", f"{demo_id}_e001") == encounter_index.get(ref.get("segment_id"))
                 for ref in refs
             )
             item["source_approved"] = all(row.get(key) == "approved" for key in ("authorization_status", "transcript_status", "redaction_status"))

@@ -29,6 +29,7 @@ class TranscriptReviewTests(TestCase):
             root = self.service._root(batch)
             save_manifest(root / "corpus_manifest.csv", [{
                 "demo_id": self.demo, "audio_path": "data/synthetic.wav", "transcript_status": "pending",
+                "authorization_status": "approved",
             }])
             write_jsonl(root / "asr" / f"{self.demo}.jsonl", [self.segment])
             write_jsonl(root / "transcripts" / f"{self.demo}.jsonl", [self.segment])
@@ -91,6 +92,46 @@ class TranscriptReviewTests(TestCase):
     def test_legacy_service_call_can_save_existing_unapproved_draft(self) -> None:
         self.service.save_transcript("batch_a", self.demo, self.segments("兼容调用"), False)
         self.assertEqual(self.service.get_transcript("batch_a", self.demo)["segments"][0]["raw_text"], "兼容调用")
+
+    def two_transcript_segments(self) -> list[dict]:
+        root = self.service._root("batch_a")
+        segments = [
+            self.segment,
+            {**self.segment, "segment_id": f"{self.demo}_s0002", "start_ms": 700, "end_ms": 900,
+             "raw_text": "合成的下一次问诊"},
+        ]
+        for directory in ("asr", "transcripts"):
+            write_jsonl(root / directory / f"{self.demo}.jsonl", segments)
+        return segments
+
+    def test_manual_boundary_is_reviewed_with_text_and_preserves_timestamp(self) -> None:
+        segments = self.two_transcript_segments()
+        revision = self.service.get_transcript("batch_a", self.demo)["transcript_revision"]
+        segments[1] = {**segments[1], "encounter_start": True, "start_ms": 999, "raw_text": " "}
+        with self.assertRaisesRegex(ValueError, "非空转写"):
+            self.service.save_transcript("batch_a", self.demo, segments, True, expected_revision=revision)
+        segments[1]["raw_text"] = "回听后的下一次问诊"
+        saved = self.service.save_transcript("batch_a", self.demo, segments, False, expected_revision=revision)
+        del segments[1]["encounter_start"]
+        self.service.save_transcript("batch_a", self.demo, segments, True, expected_revision=saved["transcript_revision"])
+        approved = self.service.get_transcript("batch_a", self.demo)
+        self.assertTrue(approved["segments"][1]["encounter_start"])
+        self.assertEqual(approved["segments"][1]["start_ms"], 700)
+
+    def test_model_suggests_known_boundaries_without_persisting(self) -> None:
+        first, second = self.two_transcript_segments()
+        original = self.service.get_transcript("batch_a", self.demo)
+        self.service.llm_config = {"base_url": "http://127.0.0.1:8001/v1", "model_name": "synthetic"}
+        with patch("src.perception.segmentation.interview_workflow.local_chat",
+                   return_value={"segment_ids": [second["segment_id"]]}) as model:
+            result = self.service.suggest_transcript_encounters("batch_a", self.demo, original["transcript_revision"])
+        self.assertEqual(result["segment_ids"], [second["segment_id"]])
+        self.assertEqual(model.call_args.args[1], "synthetic")
+        self.assertEqual(self.service.get_transcript("batch_a", self.demo), original)
+        with patch("src.perception.segmentation.interview_workflow.local_chat",
+                   return_value={"segment_ids": [first["segment_id"]]}):
+            with self.assertRaisesRegex(ValueError, "无效片段"):
+                self.service.suggest_transcript_encounters("batch_a", self.demo, original["transcript_revision"])
 
     def test_resume_prepares_only_missing_unapproved_samples(self) -> None:
         batch = "batch_a"

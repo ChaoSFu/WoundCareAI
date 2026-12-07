@@ -27,6 +27,7 @@ from .interview_simulation_state import (
     ASSERTIONS, SimulationConflict, active_facts, check_revision, concept_states,
     evidence_for_item, progress_fields, request_fingerprint, session_write_lock, valid_fact_value,
 )
+from .interview_encounters import encounter_suggestion_messages, validate_suggestions, validate_transcript_encounters
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_source_state
 from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
@@ -92,6 +93,10 @@ def _get_row(rows: list[dict[str, str]], demo_id: str) -> dict[str, str]:
     if row is None:
         raise ValueError("样本不存在。")
     return row
+
+
+def _redaction_segment_keys(segments: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
+    return [(segment.get("segment_id"), segment.get("encounter_id")) for segment in segments]
 
 
 def _redaction_revision(row: dict[str, str], redacted: list[dict], restricted: list[dict]) -> str:
@@ -193,7 +198,7 @@ class InterviewWorkflowService:
         self.asr_gpu_memory_utilization = os.environ.get("WOUNDCARE_ASR_GPU_MEMORY_UTILIZATION", "0.7")
         self.reviewer = reviewer
         self._lock = threading.RLock()
-        self._simulation_llm_lock = threading.Lock()
+        self._llm_lock = threading.Lock()
         self._active_batch: str | None = None
         self._threads: dict[str, threading.Thread] = {}
 
@@ -518,9 +523,10 @@ class InterviewWorkflowService:
                 transcribe.extend(["--aligner-dir", self.aligner_model_dir])
             if len(missing_asr) == len(rows):
                 steps.append(("批量音频转写", transcribe, self.asr_python))
+            elif len(missing_asr) == 1:
+                steps.append((f"补转写 {missing_asr[0]}", [*transcribe, "--demo-id", missing_asr[0]], self.asr_python))
             else:
-                steps.extend((f"补转写 {demo_id}", [*transcribe, "--demo-id", demo_id], self.asr_python)
-                             for demo_id in missing_asr)
+                steps.append((f"补转写 {len(missing_asr)} 份音频", [*transcribe, "--demo-ids", *missing_asr], self.asr_python))
         for row in pending_rows:
             demo_id = row["demo_id"]
             transcript_path = root / "transcripts" / f"{demo_id}.jsonl"
@@ -761,6 +767,27 @@ class InterviewWorkflowService:
             raise ValueError("音频文件不存在。")
         return path
 
+    def suggest_transcript_encounters(self, batch_id: str, demo_id: str, expected_revision: str) -> dict[str, Any]:
+        self._ensure_idle()
+        transcript = self.get_transcript(batch_id, demo_id)
+        if expected_revision != transcript["transcript_revision"]:
+            raise SimulationConflict("校对稿已更新，请重新加载后再获取分段建议。")
+        if transcript["transcript_status"] == "approved":
+            raise ValueError("该样本已确认，分段建议只适用于待校对稿。")
+        _, rows = self._manifest(batch_id)
+        if _get_row(rows, demo_id).get("authorization_status") != "approved":
+            raise ValueError("请先完成这份录音的授权确认。")
+        segments = transcript["segments"]
+        if len(segments) < 2:
+            return {"segment_ids": []}
+        base_url, model = self._llm_settings()
+        messages = encounter_suggestion_messages(segments)
+        with self._llm_lock:
+            result = local_chat(base_url, model, messages, 90, 1200)
+        if self.get_transcript(batch_id, demo_id)["transcript_revision"] != expected_revision:
+            raise SimulationConflict("获取分段建议期间校对稿已更新，请重新加载后重试。")
+        return {"segment_ids": validate_suggestions(result, segments)}
+
     def save_transcript(
         self, batch_id: str, demo_id: str, segments: object, approve: bool, *,
         expected_revision: str | None = None,
@@ -780,8 +807,9 @@ class InterviewWorkflowService:
         row = _get_row(rows, demo_id)
         root = self._root(batch_id)
         transcript_path = root / "transcripts" / f"{demo_id}.jsonl"
+        current = read_jsonl(transcript_path) if transcript_path.is_file() else None
         if expected_revision is not None:
-            if not transcript_path.is_file() or expected_revision != _transcript_revision(batch_id, row, read_jsonl(transcript_path)):
+            if current is None or expected_revision != _transcript_revision(batch_id, row, current):
                 raise SimulationConflict("转写稿已更新或与当前样本不匹配，请重新打开该样本再操作，当前编辑未写入。")
         if row.get("transcript_status") == "approved":
             raise ValueError("该转写已确认；如需重新修改，请先创建新的语料批次以保留审核历史。")
@@ -789,6 +817,7 @@ class InterviewWorkflowService:
         if len(segments) != len(original):
             raise ValueError("片段数量发生变化，请保留所有原始片段。")
         expected = {item.get("segment_id"): item for item in original}
+        existing_markers = {item["segment_id"]: item.get("encounter_start", False) for item in current or []}
         normalized = []
         seen: set[str] = set()
         for item in segments:
@@ -808,19 +837,29 @@ class InterviewWorkflowService:
             saved["speaker_role"] = role
             saved["review_status"] = "reviewed" if approve else "pending"
             saved["speaker_review_status"] = "reviewed" if approve else "pending"
+            marker = item.get("encounter_start", existing_markers.get(segment_id, False))
+            if not isinstance(marker, bool):
+                raise ValueError("新问诊标记格式无效。")
+            if marker:
+                saved["encounter_start"] = True
             normalized.append(saved)
         if seen != set(expected):
             raise ValueError("转写片段编号不完整。")
-        if approve and not any(item["raw_text"] for item in normalized):
-            raise ValueError("校对稿为空，不能确认。")
         normalized.sort(key=lambda item: int(item["segment_id"].rsplit("s", 1)[-1]))
+        if normalized:
+            normalized[0].pop("encounter_start", None)
+        if approve:
+            validate_transcript_encounters(demo_id, normalized)
         write_jsonl(transcript_path, normalized)
         if approve:
             row["transcript_status"] = "approved"
             row["transcript_reviewer"] = self.reviewer
             row["transcript_reviewed_at"] = _now()
         save_manifest(manifest_path, rows)
-        self._audit(batch_id, "transcript_approved" if approve else "transcript_saved", demo_id, {"segment_count": len(normalized)})
+        self._audit(batch_id, "transcript_approved" if approve else "transcript_saved", demo_id, {
+            "segment_count": len(normalized),
+            "encounter_count": bool(normalized) + sum(item.get("encounter_start", False) for item in normalized),
+        })
         return {
             "demo_id": demo_id, "transcript_status": row.get("transcript_status"), "segment_count": len(normalized),
             "transcript_revision": _transcript_revision(batch_id, row, normalized),
@@ -838,8 +877,8 @@ class InterviewWorkflowService:
             raise ValueError("该样本尚无脱敏候选。")
         redacted = read_jsonl(redacted_path)
         restricted = read_jsonl(restricted_path)
-        if [x.get("segment_id") for x in redacted] != [x.get("segment_id") for x in restricted]:
-            raise ValueError("脱敏前后片段编号不一致，已阻止复核。")
+        if _redaction_segment_keys(redacted) != _redaction_segment_keys(restricted):
+            raise ValueError("脱敏前后的片段或问诊段编号不一致，无法复核。")
         return {
             "demo_id": demo_id,
             "redaction_status": row.get("redaction_status", "pending"),
@@ -852,6 +891,7 @@ class InterviewWorkflowService:
                     "start_ms": public.get("start_ms"),
                     "end_ms": public.get("end_ms"),
                     "speaker_role": public.get("speaker_role", "unknown"),
+                    "encounter_id": public.get("encounter_id"),
                     "original_text": restricted_item.get("restricted_raw_text", ""),
                     "deidentified_text": public.get("deidentified_text", ""),
                 }
@@ -893,8 +933,8 @@ class InterviewWorkflowService:
             raise SimulationConflict("脱敏稿已经更新，请重新加载对照后再修订。")
         if revise_approved and not was_approved:
             raise SimulationConflict("样本审核状态已经更新，请重新加载对照。")
-        if len(segments) != len(redacted) or [x.get("segment_id") for x in redacted] != [x.get("segment_id") for x in restricted]:
-            raise ValueError("片段数量或编号不一致。")
+        if len(segments) != len(redacted) or _redaction_segment_keys(redacted) != _redaction_segment_keys(restricted):
+            raise ValueError("脱敏前后的片段数量、编号或问诊段编号不一致。")
         changed_count = 0
         for public, audit, item in zip(redacted, restricted, segments):
             if not isinstance(item, dict) or item.get("segment_id") != public.get("segment_id"):
@@ -1351,7 +1391,7 @@ class InterviewWorkflowService:
         timeout = max(10, min(int(config.get("timeout_seconds", 90)), 300))
         max_tokens = max(256, min(int(config.get("max_tokens", 1200)), 1800))
         try:
-            with self._simulation_llm_lock:
+            with self._llm_lock:
                 result = local_chat(base_url, model, messages, timeout, max_tokens)
         except Exception as exc:
             raise RuntimeError(f"本机问诊模型调用失败：{exc}") from exc

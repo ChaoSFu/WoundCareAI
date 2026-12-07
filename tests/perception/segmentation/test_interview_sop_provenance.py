@@ -9,7 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.interviews import offline_sop_pipeline as pipeline
-from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW, SOP_REVISIONS
+from src.perception.segmentation.interview_sop import (
+    SOP_CANDIDATE, SOP_REVIEW, SOP_REVISIONS, select_sop_observations,
+)
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
 
 
@@ -61,6 +63,46 @@ class SOPProvenanceTests(unittest.TestCase):
     def approve_sources(self) -> None:
         self.review("wound.location", "approve")
         self.review("wound.onset", "reject", reason="不在该轮范围")
+
+    def test_new_draft_preserves_the_encounter_of_each_quote(self):
+        ids = ["demo_001_e001", "demo_001_e002"]
+        segments = pipeline.read_jsonl(self.redaction_path)
+        for segment, encounter_id in zip(segments, ids):
+            segment["encounter_id"] = encounter_id
+        pipeline.write_jsonl(self.redaction_path, segments)
+        annotation = self.root / "annotations" / "demo_001.json"
+        observations = pipeline.read_json(annotation)
+        for item, encounter_id in zip(observations["items"], ids):
+            item["encounter_id"] = encounter_id
+        pipeline.write_json(annotation, observations)
+        self.review("wound.location", "approve")
+        self.review("wound.onset", "approve")
+        model_nodes = [self.node, {
+            "question_id": "Q02", "candidate_question": "什么时候发现的？",
+            "concept_ids": ["wound.onset"], "evidence": self.extra_evidence,
+        }]
+        with patch.object(pipeline, "local_chat", return_value={"nodes": model_nodes}):
+            pipeline.cmd_build_sop(self.args())
+        draft = pipeline.read_json(self.root / SOP_CANDIDATE)
+        self.assertEqual([node["evidence"][0]["encounter_id"] for node in draft["nodes"]], ids)
+        self.assertEqual(draft["generation"], {
+            "model": "test", "reviewed_observation_count": 2, "prompt_observation_count": 2,
+            "source_encounter_count": 2,
+        })
+
+    def test_bounded_context_prioritizes_distinct_concepts_and_encounters(self):
+        items = [
+            {"concept_id": "wound.location", "demo_id": "demo_001", "encounter_id": "demo_001_e002",
+             "observation_id": "obs_a"},
+            {"concept_id": "wound.location", "demo_id": "demo_001", "encounter_id": "demo_001_e002",
+             "observation_id": "obs_b"},
+            {"concept_id": "wound.location", "demo_id": "demo_001", "encounter_id": "demo_001_e001",
+             "observation_id": "obs_c"},
+            {"concept_id": "wound.onset", "demo_id": "demo_001", "encounter_id": "demo_001_e001",
+             "observation_id": "obs_d"},
+        ]
+        self.assertEqual([item["observation_id"] for item in select_sop_observations(items, char_budget=400)],
+                         ["obs_a", "obs_d", "obs_c"])
 
     def test_changed_admitted_observation_blocks_new_simulations_but_keeps_old_session(self):
         self.approve_sources()

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-batch-upload-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-encounters-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -116,12 +116,24 @@
               <div id="transcriptEditorEmpty" class="interview-empty">转写任务完成后，选择一个 demo 复核。重要医学词、否定、日期和说话人请结合音频确认。</div>
               <div id="transcriptEditor" hidden>
                 <div class="interview-audio-row"><strong id="transcriptDemoTitle"></strong><audio id="interviewAudioPlayer" controls preload="none"></audio></div>
+                <div class="interview-encounter-tools">
+                  <div class="interview-encounter-toolbar">
+                    <strong id="interviewEncounterCount">问诊分段</strong>
+                    <div id="interviewEncounterActions">
+                      <button id="suggestEncountersBtn" type="button">模型建议分段</button>
+                      <button id="showEncounterSuggestionBtn" type="button" hidden>查看建议</button>
+                      <button id="applyEncounterSuggestionsBtn" type="button" hidden>勾选剩余建议</button>
+                    </div>
+                  </div>
+                  <p id="interviewEncounterHint" class="interview-inline-note">一份录音包含多次问诊时，请回听并在每次新问诊的首段勾选分段。</p>
+                  <div id="interviewEncounterSuggestionStatus" class="interview-inline-note" role="status"></div>
+                </div>
                 <div id="transcriptSegments" class="interview-segment-list"></div>
                 <div class="interview-review-actions">
                   <button id="saveTranscriptBtn" type="button">保存校对稿</button>
                   <button id="approveTranscriptBtn" class="primary" type="button">保存并确认此样本</button>
                 </div>
-                <p class="interview-inline-note">确认后该样本转写会锁定并记录当前管理员与时间；如需重新校对，请建立新批次以保留审核历史。</p>
+                <p class="interview-inline-note">确认后锁定转写和问诊分段，并记录当前管理员与时间。</p>
               </div>
             </div>
           </div>
@@ -317,6 +329,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-batch-upload-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-encounters-1"></script>
 </body>
 </html>

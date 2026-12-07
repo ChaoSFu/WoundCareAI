@@ -133,7 +133,7 @@ def _terms(value: str) -> set[str]:
 def retrieve_knowledge(
     corpus: dict[str, Any], concept_ids: set[str], concepts: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Rank by reviewed concept tags, then lexical matches to catalog labels."""
+    """Rank by relevance and prioritize coverage across the observed concepts."""
     queries = {
         concept["concept_id"]: _terms(
             f'{concept["concept_id"]} {concept.get("label") or ""}'
@@ -156,7 +156,19 @@ def retrieve_knowledge(
         if matched:
             ranked.append((score, {**chunk, "matched_concept_ids": sorted(matched)}))
     ranked.sort(key=lambda entry: (-entry[0], entry[1]["chunk_id"]))
-    return [chunk for _, chunk in ranked[:MAX_MATCHES]]
+    covered: set[str] = set()
+    selected = []
+    supplemental = []
+    for _, chunk in ranked:
+        matched = chunk["matched_concept_ids"]
+        if not covered.issuperset(matched):
+            selected.append(chunk)
+            covered.update(matched)
+            if len(selected) == MAX_MATCHES:
+                return selected
+        elif len(supplemental) < MAX_MATCHES:
+            supplemental.append(chunk)
+    return selected + supplemental[:MAX_MATCHES - len(selected)]
 
 
 def validate_knowledge_evidence(

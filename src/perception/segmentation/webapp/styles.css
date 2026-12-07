@@ -3367,9 +3367,22 @@ code {
 .interview-review-workspace { min-width: 0; }
 .interview-audio-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .interview-audio-row audio { width: min(480px, 70%); height: 36px; }
+.interview-encounter-tools { margin-bottom: 10px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 11px; background: #f7fafb; }
+.interview-encounter-toolbar, .interview-encounter-toolbar > div { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.interview-encounter-toolbar { justify-content: space-between; }
+.interview-encounter-tools .interview-inline-note { margin-top: 6px; }
+#interviewEncounterSuggestionStatus:empty { display: none; }
 .interview-segment-list, .interview-comparison-list, .interview-sop-list { display: grid; gap: 9px; }
 .interview-segment-card, .interview-comparison-card { padding: 11px; border: 1px solid var(--line); border-radius: 11px; background: white; }
+.interview-segment-card { scroll-margin-top: calc(var(--interview-header-height, 100px) + 78px); }
+.interview-segment-card.encounter-start { border-left: 3px solid var(--blue); }
 .interview-segment-head, .interview-comparison-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; color: var(--muted); font-size: 11px; }
+.interview-encounter-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 7px; }
+.interview-encounter-choice { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; color: var(--ink-soft); font-size: 12px; cursor: pointer; }
+.interview-encounter-choice input { margin: 0; accent-color: var(--blue); }
+.interview-encounter-badge, .interview-encounter-suggested { padding: 2px 7px; border-radius: 6px; font-size: 11px; }
+.interview-encounter-badge { color: #225dbb; background: #eaf1ff; }
+.interview-encounter-suggested { color: #835409; background: #fff3d7; }
 .interview-role-select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); }
 .interview-segment-card textarea, .interview-compare-pane textarea, .interview-sop-field input, .interview-sop-field textarea, .interview-sop-reason textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: #fcfdfd; font: inherit; line-height: 1.55; resize: vertical; }
 .interview-review-actions { display: flex; align-items: center; justify-content: flex-end; gap: 9px; flex-wrap: wrap; margin-top: 12px; }
