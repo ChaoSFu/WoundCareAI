@@ -3,6 +3,8 @@
 import json
 import urllib.error
 from argparse import Namespace
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -185,6 +187,48 @@ class InterviewEncounterPipelineTests(TestCase):
             with self.assertRaisesRegex(pipeline.PipelineError, "URLError"):
                 pipeline.redaction_spans(self.args(), f"{self.demo}_e001", segments)
         opener.open.assert_called_once()
+
+    def test_extract_retries_truncation_and_uses_each_actual_input_for_evidence(self):
+        self.save_status(transcript_status="approved", redaction_status="approved")
+        pipeline.write_jsonl(self.redacted, [
+            {"segment_id": self.segment_id(1), "deidentified_text": "合成信息一"},
+            {"segment_id": self.segment_id(2), "deidentified_text": "合成信息二"},
+        ])
+        first = self.evidence(1, "信息一")
+        second = self.evidence(2, "信息二")
+        results = [
+            pipeline.LLMOutputError("达到生成上限"),
+            {"items": [{"evidence": [first]}, {"evidence": [first, second]}]},
+            {"items": [{"evidence": [second]}]},
+        ]
+        log = StringIO()
+        with patch.object(pipeline, "local_chat", side_effect=results) as llm, redirect_stdout(log):
+            pipeline.cmd_extract(self.args(segments_per_chunk=2, max_tokens=5000))
+        inputs = [json.loads(call.args[2][1]["content"])["segments"] for call in llm.call_args_list]
+        self.assertEqual([[segment["segment_id"] for segment in chunk] for chunk in inputs], [
+            [self.segment_id(1), self.segment_id(2)], [self.segment_id(1)], [self.segment_id(2)],
+        ])
+        self.assertEqual([call.args[4] for call in llm.call_args_list], [5000, 5000, 5000])
+        self.assertEqual([item["evidence"] for item in pipeline.read_json(self.annotation)["items"]],
+                         [[first], [second]])
+        self.assertIn("观察抽取进度：1/2 段", log.getvalue())
+        self.assertIn("观察抽取进度：2/2 段", log.getvalue())
+        self.assertEqual(pipeline.read_manifest(self.manifest)[0]["annotation_status"], "complete")
+
+    def test_extract_does_not_publish_an_incomplete_sample(self):
+        self.save_status(transcript_status="approved", redaction_status="approved")
+        pipeline.write_jsonl(self.redacted, [
+            {"segment_id": self.segment_id(1), "deidentified_text": "合成信息一"},
+            {"segment_id": self.segment_id(2), "deidentified_text": "合成信息二"},
+        ])
+        with patch.object(pipeline, "local_chat", side_effect=[
+            {"items": [{"evidence": [self.evidence(1, "信息一")]}]}, {}, {},
+        ]) as llm:
+            with self.assertRaisesRegex(pipeline.PipelineError, f"{self.segment_id(2)} 观察抽取失败"):
+                pipeline.cmd_extract(self.args(segments_per_chunk=1))
+        self.assertEqual(llm.call_count, 3)
+        self.assertFalse(self.annotation.exists())
+        self.assertEqual(pipeline.read_manifest(self.manifest)[0]["annotation_status"], "pending")
 
     def test_transcribe_selected_samples_loads_model_once_and_saves_partial_progress(self):
         rows = []
