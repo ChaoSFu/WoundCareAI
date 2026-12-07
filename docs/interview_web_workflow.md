@@ -106,6 +106,7 @@ BATCH_ID=已完成脱敏复核且尚未生成SOP的批次ID
 - ASR Python：`/data/conda_envs/envs/wound-asr/bin/python`
 - Qwen3-ASR：`/data/models_home/asr/Qwen3-ASR-1.7B`
 - ForcedAligner：`/data/models_home/asr/Qwen3-ForcedAligner-0.6B`
+- FFmpeg：Qwen ASR 无法直接解码上传音频时，工作台从 ASR 环境的 `bin` 目录或系统 PATH 查找 FFmpeg，将录音解码为转写用的临时 16 kHz 单声道 WAV。录音原件和批次校验值保留，临时文件在转写后清理。
 - 用于脱敏和 SOP 归纳的本地 OpenAI-compatible LLM API，默认 `http://127.0.0.1:8001/v1`，模型名 `qwen-vl-wound`
 
 更新代码后，安装/刷新 systemd 环境配置：

@@ -452,17 +452,21 @@ class InterviewWorkflowService:
                         env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
                     )
                     last_line = ""
+                    pipeline_error = ""
                     assert process.stdout is not None
-                    for line in process.stdout:
-                        last_line = line.strip()
-                        log.write(line)
-                        log.flush()
-                        if last_line:
-                            job.update({"message": last_line[:240], "step": index - 1})
-                            self._save_job(batch_id, job)
+                    with process.stdout as output:
+                        for line in output:
+                            last_line = line.strip()
+                            log.write(line)
+                            log.flush()
+                            if last_line.startswith("错误："):
+                                pipeline_error = last_line
+                            if last_line:
+                                job.update({"message": last_line[:240], "step": index - 1})
+                                self._save_job(batch_id, job)
                     return_code = process.wait()
                     if return_code:
-                        raise RuntimeError(last_line[-500:] or f"{label}失败，退出码 {return_code}。")
+                        raise RuntimeError((pipeline_error or last_line)[:500] or f"{label}失败，退出码 {return_code}。")
                     job.update({"step": index, "message": f"{label}完成。"})
                     self._save_job(batch_id, job)
             job.update({"status": "complete", "message": "处理完成。", "finished_at": _now()})

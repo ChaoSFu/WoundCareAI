@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -269,6 +270,44 @@ def qwen_language(language: str) -> str | None:
     return aliases.get(value, language)
 
 
+def transcribe_qwen_audio(
+    model: Any, source: Path, work_dir: Path, demo_id: str, language: str | None,
+) -> list[Any]:
+    from soundfile import LibsndfileError, info
+
+    try:
+        from audioread import NoBackendError
+    except ImportError:
+        decode_errors = (LibsndfileError,)
+    else:
+        decode_errors = (LibsndfileError, NoBackendError)
+
+    try:
+        return model.transcribe(audio=str(source), language=language, return_time_stamps=True)
+    except decode_errors as exc:
+        ffmpeg = shutil.which(str(Path(sys.executable).parent / "ffmpeg")) or shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise PipelineError(f"{demo_id} 音频需要 FFmpeg 解码，请在 ASR 环境或系统 PATH 中安装 FFmpeg。") from exc
+        print(f"{demo_id} 原始格式解码失败，使用本机 FFmpeg 转为临时 WAV 后重试。")
+        secure_mkdir(work_dir)
+        with tempfile.TemporaryDirectory(prefix=".decode-", dir=work_dir) as directory:
+            wav_path = Path(directory) / "audio.wav"
+            converted = subprocess.run(
+                [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-xerror",
+                 "-protocol_whitelist", "file", "-i", str(source.resolve()),
+                 "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "16000",
+                 "-c:a", "pcm_s16le", str(wav_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+                check=False,
+            )
+            if converted.returncode != 0:
+                detail = " ".join(converted.stderr.split())[-400:]
+                raise PipelineError(f"{demo_id} FFmpeg 解码失败，请核对原始文件是否完整。{detail}") from exc
+            if not wav_path.is_file() or info(str(wav_path)).frames == 0:
+                raise PipelineError(f"{demo_id} 解码后没有可用音频，请核对原始文件。") from exc
+            return model.transcribe(audio=str(wav_path), language=language, return_time_stamps=True)
+
+
 def qwen_segments(result: Any, demo_id: str, asr_model: str, aligner_model: str) -> list[dict[str, Any]]:
     timestamps = getattr(result, "time_stamps", None)
     if not timestamps:
@@ -470,10 +509,8 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
             raise PipelineError(f"{row['demo_id']} 音频缺失或 SHA-256 与登记时不符")
         try:
             if args.asr_backend == "qwen3-asr":
-                results = model.transcribe(
-                    audio=str(audio_path),
-                    language=qwen_language(args.language),
-                    return_time_stamps=True,
+                results = transcribe_qwen_audio(
+                    model, audio_path, root / "asr", row["demo_id"], qwen_language(args.language),
                 )
                 if not results:
                     raise PipelineError(f"{row['demo_id']} 未识别出语音内容")
