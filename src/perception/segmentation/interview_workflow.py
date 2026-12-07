@@ -585,29 +585,29 @@ class InterviewWorkflowService:
         root = self._root(batch_id)
         candidate_path = root / SOP_CANDIDATE
         review_path = root / SOP_REVIEW
-        if candidate_path.exists():
+        if rebuild:
+            if not candidate_path.is_file():
+                raise ValueError("当前草案已变化，请刷新页面后再生成 SOP。")
+        elif candidate_path.is_file():
             candidate = read_json(candidate_path)
             source_state = sop_source_state(self.project_root, batch_id, root, candidate, rows)
             if source_state["status"] == "stale":
-                if not rebuild:
-                    raise ValueError("草案来源已变更，请选择“重新生成 SOP”以归档旧草案和评审。")
-            elif rebuild or review_path.exists():
-                raise ValueError("该批次已有来源有效的 SOP 候选。")
-            else:
-                return self._start_job(batch_id, "sop", [
-                    ("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python),
-                ], expected_rows=rows)
-        elif rebuild:
-            raise ValueError("当前草案已变化，请刷新页面后再生成 SOP。")
+                raise ValueError("草案来源已变更，请选择“重新生成 SOP”以归档旧草案和评审。")
+            if review_path.exists():
+                raise ValueError("该批次已有 SOP 候选，请使用重新生成入口创建新版。")
+            return self._start_job(batch_id, "sop", [
+                ("补齐 SOP 临床评审表", ["review-pack", "--batch-id", batch_id, "--project-root", str(self.project_root)], self.asr_python),
+            ], expected_rows=rows)
         sop_build_inputs(self.project_root, batch_id, include_pending=include_pending_observations)
         base_url, model = self._llm_settings()
         base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
         build_flags = ["--rebuild"] if rebuild else []
         if include_pending_observations:
             build_flags.append("--include-pending-observations")
-        job_label = "生成试审 SOP 草案" if include_pending_observations else (
-            "重新生成 SOP 候选" if rebuild else "生成 SOP 候选"
-        )
+        if include_pending_observations:
+            job_label = "重新生成全批试审草案" if rebuild else "生成全批试审草案"
+        else:
+            job_label = "重新生成 SOP 候选" if rebuild else "生成 SOP 候选"
         return self._start_job(batch_id, "sop", [
             (job_label,
              ["build-sop", *base, *build_flags, "--llm-base-url", base_url, "--model", model], self.asr_python),

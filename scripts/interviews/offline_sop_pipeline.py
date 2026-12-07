@@ -1202,10 +1202,8 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
     previous_candidate = None
     if previous_bytes is not None:
         if not rebuild:
-            raise PipelineError("已有 SOP 候选，不覆盖候选与审核来源；过期草案可使用 --rebuild 归档重建。")
+            raise PipelineError("已有 SOP 候选，不覆盖候选与审核来源。请使用 --rebuild 归档并生成新版。")
         previous_candidate = json.loads(previous_bytes)
-        if sop_source_state(args.project_root, args.batch_id, root, previous_candidate, rows)["status"] != "stale":
-            raise PipelineError("已有来源有效的 SOP，不需要重建。")
     elif rebuild:
         raise PipelineError("当前草案不存在，请刷新后再生成 SOP。")
     if any(row.get("annotation_status") != "complete" for row in rows):
@@ -1415,14 +1413,13 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
             write_json_once(out, result)
         else:
             state = sop_source_state(args.project_root, args.batch_id, root, previous_candidate, current_rows)
-            if state["status"] != "stale":
-                raise PipelineError("原草案的来源已恢复有效，已保留原评审。")
-            _replace_stale_sop(root, result, state["reason"], previous_bytes)
+            reason = state["reason"] or "管理员重新生成 SOP 草案。"
+            _archive_and_replace_sop(root, result, reason, previous_bytes)
     draft_label = "试审草案，待节点评审" if include_pending else "draft，未启用自动问诊"
     print(f"候选 SOP 已生成：{out}（{draft_label}）")
 
 
-def _replace_stale_sop(root: Path, candidate: dict[str, Any], reason: str, previous_bytes: bytes) -> None:
+def _archive_and_replace_sop(root: Path, candidate: dict[str, Any], reason: str, previous_bytes: bytes) -> None:
     """Archive prior files under the SOP lock before replacing the active draft."""
     from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW, SOP_REVISIONS
 
@@ -1780,7 +1777,7 @@ def build_parser() -> argparse.ArgumentParser:
     common_batch(p)
     p.add_argument("--llm-base-url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--rebuild", action="store_true", help="重新生成来源已变更的草案，并归档旧草案与评审")
+    p.add_argument("--rebuild", action="store_true", help="重新生成当前草案，成功后归档旧草案与评审")
     p.add_argument("--include-pending-observations", action="store_true",
                    help="把有有效脱敏证据的待复核观察用于试审草案，保留观察审核状态")
     p.add_argument("--max-tokens", type=positive_int, default=6000)

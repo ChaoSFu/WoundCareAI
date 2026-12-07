@@ -292,7 +292,9 @@ function updateSummary() {
   const sopExists = sopCandidateExists();
   const needsRebuild = Boolean(batchState.sop_needs_rebuild);
   const observationsReviewed = Boolean(observationsState?.ready_for_sop);
-  const canDraftFromCandidates = (!sopExists || needsRebuild) && Boolean(observationsState?.ready_for_candidate_sop);
+  const canDraftFromCandidates = Boolean(observationsState?.ready_for_candidate_sop);
+  const canBuildReviewedSop = (!sopExists || needsRebuild) && observationsReviewed;
+  const canPrepareReviewPack = sopExists && !needsRebuild && !batchState.sop_review_pack_ready;
   const cards = [
     ['音频', `${total} 份`],
     ['转写确认', `${batchState.transcript_approved}/${total}`],
@@ -342,13 +344,13 @@ function updateSummary() {
     ? '脱敏候选已全部生成'
     : batchState.redaction_ready > 0 ? `继续生成剩余 ${batchState.redaction_pending} 份` : '生成脱敏候选';
   updateRedactionActions();
-  $('buildSopBtn').disabled = isJobRunning()
-    || batchState.redaction_approved !== total
-    || ((!sopExists || needsRebuild) && !observationsReviewed)
-    || (sopExists && !needsRebuild && batchState.sop_review_pack_ready);
-  $('buildSopBtn').hidden = canDraftFromCandidates && !observationsReviewed;
-  $('buildCandidateSopBtn').hidden = !canDraftFromCandidates;
-  $('buildCandidateSopBtn').disabled = isJobRunning() || batchState.redaction_approved !== total || !canDraftFromCandidates;
+  const sopBuildLocked = isJobRunning() || batchState.redaction_approved !== total;
+  $('buildSopBtn').disabled = sopBuildLocked || !(canBuildReviewedSop || canPrepareReviewPack);
+  $('buildSopBtn').hidden = canDraftFromCandidates && !(canBuildReviewedSop || canPrepareReviewPack);
+  const candidateBuildButton = $('buildCandidateSopBtn');
+  candidateBuildButton.hidden = !canDraftFromCandidates;
+  candidateBuildButton.disabled = sopBuildLocked || !canDraftFromCandidates;
+  candidateBuildButton.textContent = sopExists ? '重新生成全批试审草案' : '用全批脱敏文本生成试审草案';
   $('extractObservationsBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
     || Boolean(observationsState?.extraction_complete);
@@ -2053,7 +2055,10 @@ function bindEvents() {
       if (sopReviewChanges().length) clearSopPanels();
       startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rebuild: Boolean(batchState?.sop_needs_rebuild), include_pending_observations: includePending }),
+        body: JSON.stringify({
+          rebuild: includePending ? sopCandidateExists() : Boolean(batchState?.sop_needs_rebuild),
+          include_pending_observations: includePending,
+        }),
       });
     });
   }

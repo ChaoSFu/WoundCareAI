@@ -288,10 +288,48 @@ class SOPProvenanceTests(unittest.TestCase):
         new = self.service.start_simulation(self.batch)
         self.assertNotEqual(old["protocol_revision"], new["protocol_revision"])
 
+    def test_can_regenerate_full_trial_from_current_draft_and_archive_its_review(self):
+        self.approve_sources()
+        self.build()
+        current = self.service.get_sop(self.batch)
+        self.assertEqual(current["provenance_status"], "current")
+        self.service.save_sop_reviews(self.batch, [
+            {"question_id": "Q01", "decision": "approve"},
+        ], expected_revision=current["review_revision"])
+        prior_candidate = (self.root / SOP_CANDIDATE).read_bytes()
+        prior_review = (self.root / SOP_REVIEW).read_bytes()
+        with self.assertRaisesRegex(ValueError, "请使用重新生成入口"):
+            self.service.start_sop_build(self.batch)
+        with patch.object(self.service, "_start_job") as start_job:
+            self.service.start_sop_build(self.batch, rebuild=True, include_pending_observations=True)
+        steps = start_job.call_args.args[2]
+        self.assertIn("--rebuild", steps[0][1])
+        self.assertIn("--include-pending-observations", steps[0][1])
+        self.assertEqual(steps[1][1][0], "review-pack")
+
+        def model_response(*call):
+            if "transcript_segments" in json.loads(call[2][1]["content"]):
+                return {"items": []}
+            return {"nodes": [self.node]}
+
+        with patch.object(pipeline, "local_chat", side_effect=model_response):
+            pipeline.cmd_build_sop(self.args(rebuild=True, include_pending_observations=True))
+        pipeline.cmd_review_pack(self.args())
+        rebuilt = self.service.get_sop(self.batch)
+        archive_id = rebuilt["candidate"]["previous_archive_id"]
+        archive = self.root / SOP_REVISIONS / archive_id
+        self.assertEqual(rebuilt["provenance_status"], "current")
+        self.assertTrue(rebuilt["candidate"]["generation"]["transcript_coverage"])
+        self.assertEqual(rebuilt["reviewed_count"], 0)
+        self.assertEqual((archive / SOP_CANDIDATE).read_bytes(), prior_candidate)
+        self.assertEqual((archive / SOP_REVIEW).read_bytes(), prior_review)
+        historical = self.service.get_sop(self.batch, archive_id=archive_id)
+        self.assertEqual(historical["candidate"]["nodes"][0]["review"]["decision"], "approve")
+
     def test_failed_rebuild_keeps_active_files_and_does_not_archive(self):
         self.approve_sources()
         self.build()
-        self.review("wound.location", "edit", observation="另一读法", reason="纠正说明")
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "current")
         prior_candidate = (self.root / SOP_CANDIDATE).read_bytes()
         prior_review = (self.root / SOP_REVIEW).read_bytes()
         with patch.object(pipeline, "local_chat", return_value={"nodes": []}):

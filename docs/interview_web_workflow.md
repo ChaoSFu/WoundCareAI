@@ -41,6 +41,8 @@ PIPELINE=/data/code/WoundCareAI/scripts/interviews/offline_sop_pipeline.py
 
 首次纳入已审核资料、修改已审核内容或撤下资料后，现有草案会提示待重建。在「SOP 优化」点击生成新版，重新核对节点和拓扑。系统记录本次检索使用的知识库修订及片段 ID，新旧草案可分别回看。
 
+已有草案时，可以在「SOP 节点评审」点击「重新生成全批试审草案」。新版生成成功后，原草案和评审归档，可从「SOP 版本」回看。
+
 ## 配置问诊拓扑
 
 在「SOP 优化 → 问诊拓扑」选择入口问题，为每个节点配置默认去向与可选条件。相同节点的条件按优先级数字从小到大检查，命中首条即进入目标节点。没有命中时走默认去向。目标可选另一问题或「结束问诊」。
@@ -101,7 +103,7 @@ BATCH_ID=已完成脱敏复核且尚未生成SOP的批次ID
 "$ASR_PY" "$PIPELINE" review-pack --batch-id "$BATCH_ID"
 ```
 
-导入时核对来源与审核版本。再次导出需通过 `--output` 指定新的受控文件路径。当前草案已标记来源变化时，可在 `build-sop` 增加 `--rebuild`，生成成功后将旧草案与评审归档至 `review/sop_revisions/`。修订脱敏稿触发的归档仍位于 `review/redaction_revisions/`。这两类归档都可以在页面查看。
+导入时核对来源与审核版本。再次导出需通过 `--output` 指定新的受控文件路径。已有草案时，可在 `build-sop` 增加 `--rebuild`。生成成功后，旧草案与评审归档至 `review/sop_revisions/`。修订脱敏稿触发的归档仍位于 `review/redaction_revisions/`。这两类归档都可以在页面查看。
 
 先生成全批试审草案时，在 `build-sop` 增加 `--include-pending-observations`，完成后照常执行 `review-pack`。旧版抽样试审草案可通过 `--rebuild` 归档重建。
 
