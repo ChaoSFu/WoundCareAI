@@ -202,7 +202,7 @@
           <div id="sopNodesWorkspace" hidden>
             <div class="interview-stage-toolbar">
               <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
-              <button id="buildCandidateSopBtn" class="primary" type="button" hidden disabled>用候选观察生成试审草案</button>
+              <button id="buildCandidateSopBtn" class="primary" type="button" hidden disabled>用全批脱敏文本生成试审草案</button>
               <label id="sopVersionPicker" class="interview-sop-version-picker" hidden>
                 SOP 版本 <select id="sopVersionSelect"></select>
               </label>
@@ -330,6 +330,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-candidate-sop-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-full-corpus-sop-1"></script>
 </body>
 </html>

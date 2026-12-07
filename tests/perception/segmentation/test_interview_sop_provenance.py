@@ -132,7 +132,12 @@ class SOPProvenanceTests(unittest.TestCase):
             {**duration_node, "question_id": "Q04", "evidence": rejected_quote},
             {**duration_node, "question_id": "Q05", "evidence": self.evidence},
         ]
-        with patch.object(pipeline, "local_chat", return_value={"nodes": model_nodes}) as llm:
+        def model_response(*call):
+            if "transcript_segments" in json.loads(call[2][1]["content"]):
+                return {"items": [{"concept_id": "visit.purpose", "observation": "待排除", "evidence": rejected_quote}]}
+            return {"nodes": model_nodes}
+
+        with patch.object(pipeline, "local_chat", side_effect=model_response) as llm:
             pipeline.cmd_build_sop(args)
         inputs = json.loads(llm.call_args.args[2][1]["content"])["candidate_observations"]
         self.assertEqual([item["concept_id"] for item in inputs], ["wound.location", None])
@@ -157,7 +162,13 @@ class SOPProvenanceTests(unittest.TestCase):
         self.assertTrue(self.service.get_sop(self.batch)["needs_rebuild"])
 
     def test_start_candidate_draft_rebuild_with_pending_observations(self):
-        pipeline.write_json(self.root / SOP_CANDIDATE, {"source_demo_ids": ["demo_002"], "nodes": [self.node]})
+        observations = self.service.get_observations(self.batch)
+        pipeline.write_json(self.root / SOP_CANDIDATE, {
+            "source_demo_ids": ["demo_001"], "nodes": [self.node], "candidate_input_revision": "sampled",
+            "concept_catalog_revision": observations["catalog_revision"],
+            "generation": {"prompt_observation_count": 1},
+        })
+        self.assertIn("抽样", self.service.get_sop(self.batch)["stale_reason"])
         with patch.object(self.service, "_start_job", return_value={"job_id": "test"}) as job:
             self.service.start_sop_build(self.batch, rebuild=True, include_pending_observations=True)
         steps = job.call_args.args[2]
@@ -169,6 +180,61 @@ class SOPProvenanceTests(unittest.TestCase):
         pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows)
         with self.assertRaisesRegex(ValueError, "完成结构化观察抽取"):
             self.service.start_sop_build(self.batch, rebuild=True, include_pending_observations=True)
+
+    def test_full_corpus_reads_last_recording_and_retrieves_knowledge_for_new_topic(self):
+        long_text = "合成长片段。" * (pipeline.SOP_TRANSCRIPT_CHAR_BUDGET // 5)
+        for index in range(2, 43):
+            demo_id = f"demo_{index:03d}"
+            self.rows.append({**self.rows[0], "demo_id": demo_id})
+            segments = [{"segment_id": "s01", "deidentified_text": "合成问诊", "encounter_id": f"{demo_id}_e001"}]
+            if index == 42:
+                segments[0]["deidentified_text"] = long_text
+                segments.append({"segment_id": "s02", "deidentified_text": "合成渗液提问",
+                                 "encounter_id": f"{demo_id}_e002"})
+            pipeline.write_jsonl(self.root / "redaction" / f"{demo_id}.jsonl", segments)
+            pipeline.write_json(self.root / "annotations" / f"{demo_id}.json", {"items": []})
+        pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows)
+        reference = {"chunk_id": "reference.exudate", "title": "合成专业资料", "source_version": "1",
+                     "locator": "示例", "text": "合成参考内容", "concept_ids": ["wound.exudate"],
+                     "review_status": "approved", "reviewer": "tester", "reviewed_at": "2026-12-07"}
+        pipeline.write_json(self.project / "data/knowledge/interview_sop.json", {"schema_version": 1, "chunks": [
+            reference, {**reference, "chunk_id": "reference.pending", "review_status": "pending"},
+        ]})
+        last_evidence = [{"demo_id": "demo_042", "segment_id": "s02", "quote": "合成渗液提问"}]
+        last_node = {**self.node, "question_id": "Q02", "concept_ids": ["wound.exudate"], "evidence": last_evidence,
+                     "knowledge_evidence": [{"chunk_id": "reference.exudate", "quote": "合成参考内容"}]}
+        seen = {}
+
+        def model_response(*call):
+            inputs = json.loads(call[2][1]["content"])
+            if "transcript_segments" not in inputs:
+                self.assertEqual(inputs["concept_encounter_counts"]["wound.exudate"], 1)
+                self.assertEqual([chunk["chunk_id"] for chunk in inputs["reviewed_knowledge_chunks"]], ["reference.exudate"])
+                return {"nodes": [self.node, last_node]}
+            for segment in inputs["transcript_segments"]:
+                seen.setdefault((inputs["demo_id"], inputs["encounter_id"], segment["segment_id"]), []).append(segment["text"])
+            if inputs["encounter_id"] == "demo_042_e002":
+                return {"items": [{"concept_id": "wound.exudate", "observation": "合成渗液线索", "evidence": last_evidence}]}
+            return {"items": []}
+
+        with patch.object(pipeline, "local_chat", side_effect=model_response):
+            pipeline.cmd_build_sop(self.args(include_pending_observations=True))
+        draft = pipeline.read_json(self.root / SOP_CANDIDATE)
+        self.assertEqual(draft["generation"]["transcript_coverage"], {
+            "recording_count": 42, "covered_recording_count": 42, "encounter_count": 43, "segment_count": 44,
+        })
+        self.assertEqual({demo for demo, _, _ in seen}, {row["demo_id"] for row in self.rows})
+        self.assertEqual("".join(seen["demo_042", "demo_042_e001", "s01"]), long_text)
+        self.assertEqual(draft["nodes"][1]["evidence"][0]["encounter_id"], "demo_042_e002")
+        self.assertEqual(draft["nodes"][1]["source_observation_ids"], [])
+        self.assertEqual(draft["nodes"][1]["knowledge_evidence"][0]["chunk_id"], "reference.exudate")
+        self.assertEqual(draft["knowledge_retrieval"]["cited_chunk_count"], 1)
+
+        raw_only_source = self.root / "redaction" / "demo_042.jsonl"
+        segments = pipeline.read_jsonl(raw_only_source)
+        segments[0]["deidentified_text"] += "转写已修订。"
+        pipeline.write_jsonl(raw_only_source, segments)
+        self.assertIn("脱敏文本", self.service.get_sop(self.batch)["stale_reason"])
 
     def test_changed_admitted_observation_blocks_new_simulations_but_keeps_old_session(self):
         self.approve_sources()

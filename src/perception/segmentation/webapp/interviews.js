@@ -292,8 +292,7 @@ function updateSummary() {
   const sopExists = sopCandidateExists();
   const needsRebuild = Boolean(batchState.sop_needs_rebuild);
   const observationsReviewed = Boolean(observationsState?.ready_for_sop);
-  const canDraftFromCandidates = (!sopExists || needsRebuild) && !observationsReviewed
-    && Boolean(observationsState?.ready_for_candidate_sop);
+  const canDraftFromCandidates = (!sopExists || needsRebuild) && Boolean(observationsState?.ready_for_candidate_sop);
   const cards = [
     ['音频', `${total} 份`],
     ['转写确认', `${batchState.transcript_approved}/${total}`],
@@ -347,7 +346,7 @@ function updateSummary() {
     || batchState.redaction_approved !== total
     || ((!sopExists || needsRebuild) && !observationsReviewed)
     || (sopExists && !needsRebuild && batchState.sop_review_pack_ready);
-  $('buildSopBtn').hidden = canDraftFromCandidates;
+  $('buildSopBtn').hidden = canDraftFromCandidates && !observationsReviewed;
   $('buildCandidateSopBtn').hidden = !canDraftFromCandidates;
   $('buildCandidateSopBtn').disabled = isJobRunning() || batchState.redaction_approved !== total || !canDraftFromCandidates;
   $('extractObservationsBtn').disabled = isJobRunning()
@@ -1344,16 +1343,28 @@ function renderKnowledgeNotice(retrieval, generation) {
   const notice = $('sopKnowledgeNotice');
   const details = [];
   if (generation?.model) details.push(`生成模型 ${generation.model}`);
-  if (Number.isInteger(generation?.source_encounter_count)) details.push(`来源 ${generation.source_encounter_count} 次问诊`);
-  if (Number.isInteger(generation?.candidate_observation_count)) {
+  const coverage = generation?.transcript_coverage;
+  if (coverage) {
+    details.push(`研读 ${coverage.covered_recording_count}/${coverage.recording_count} 份录音的脱敏文本`,
+      `${coverage.encounter_count} 次问诊 · ${coverage.segment_count} 段文本`,
+      `${generation.candidate_observation_count} 条可用观察 · ${generation.prompt_observation_count} 条归并输入线索`);
+  } else if (Number.isInteger(generation?.source_encounter_count)) {
+    details.push(`抽样来源 ${generation.source_encounter_count} 次问诊`);
+  }
+  if (!coverage && Number.isInteger(generation?.candidate_observation_count)) {
     details.push(`本次输入 ${generation.prompt_observation_count}/${generation.candidate_observation_count} 条可用观察`);
-  } else if (Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
+  } else if (!coverage && Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
     details.push(`本次输入 ${generation.prompt_observation_count}/${generation.reviewed_observation_count} 条已纳入观察`);
   }
+  const retrievedCount = retrieval?.retrieved_chunk_ids?.length || 0;
   const labels = {
-    retrieved: `检索了 ${retrieval?.retrieved_chunk_ids?.length || 0} 条专业知识片段，逐条引用请查看节点证据`,
-    no_matches: '本次生成未检索到匹配的专业知识片段',
-    not_configured: '暂无已审核的专业知识片段',
+    retrieved: Number.isInteger(retrieval?.cited_chunk_count)
+      ? `RAG 检索 ${retrievedCount} 条，节点引用 ${retrieval.cited_chunk_count} 条`
+      : `检索了 ${retrievedCount} 条专业知识片段，逐条引用请查看节点证据`,
+    no_matches: Number.isInteger(retrieval?.approved_chunk_count)
+      ? `RAG 已审核 ${retrieval.approved_chunk_count} 条，本批主题未匹配`
+      : '本次生成未检索到匹配的专业知识片段',
+    not_configured: 'RAG 可检索 0 条（暂无已审核片段）',
   };
   if (retrieval) details.push(labels[retrieval.status] || '专业知识检索结果已记录');
   if (retrieval?.revision) details.push(`知识库修订 ${String(retrieval.revision).slice(0, 12)}`);

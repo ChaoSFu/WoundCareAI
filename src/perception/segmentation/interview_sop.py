@@ -206,8 +206,14 @@ def sop_source_state(
         return {"status": "stale", "reason": "标准概念目录已更改。"}
     includes_pending = bool(candidate.get("candidate_input_revision"))
     input_revision = candidate.get("candidate_input_revision") or candidate.get("accepted_input_revision")
-    if includes_pending and not state["extraction_complete"]:
-        return {"status": "stale", "reason": "试审草案的观察来源尚未完成抽取。"}
+    if includes_pending:
+        generation = candidate.get("generation") or {}
+        if not isinstance(generation, dict) or not generation.get("transcript_coverage"):
+            return {"status": "stale", "reason": "这版试审草案基于抽样观察。可用全批脱敏文本重新生成。"}
+        if not state["extraction_complete"]:
+            return {"status": "stale", "reason": "试审草案的观察来源尚未完成抽取。"}
+        if candidate.get("observation_source_revision") != state["source_revision"]:
+            return {"status": "stale", "reason": "全批研读使用的脱敏文本或抽取稿已变化。"}
     if input_revision:
         observations = sop_input_observations(state, include_pending=includes_pending)
         if input_revision != sop_input_revision(observations):
