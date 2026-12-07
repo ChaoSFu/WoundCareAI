@@ -1,6 +1,7 @@
 """Synthetic checks for keeping separately reviewed encounters apart."""
 
 import json
+import urllib.error
 from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -131,6 +132,59 @@ class InterviewEncounterPipelineTests(TestCase):
         pipeline.write_jsonl(self.restricted, [{**public, "encounter_id": f"{self.demo}_e002"}])
         with self.assertRaisesRegex(pipeline.PipelineError, "问诊编号不一致"):
             pipeline.cmd_approve_redaction(self.args())
+
+    def test_redaction_retries_with_smaller_chunks_and_keeps_exact_spans(self):
+        pipeline.write_jsonl(self.transcript, [
+            self.segment(1, "测试甲来换药"), self.segment(2, "已经两天"),
+        ])
+        pipeline.cmd_approve_transcript(self.args())
+        replacement = {"segment_id": self.segment_id(1), "type": "PERSON", "text": "测试甲"}
+        calls = [pipeline.LLMOutputError("模型输出被截断"), {"spans": [replacement]}, {"spans": []}]
+        with patch.object(pipeline, "local_chat", side_effect=calls) as llm:
+            pipeline.cmd_redact(self.args(segments_per_chunk=2))
+        inputs = [json.loads(call.args[2][1]["content"].split("\n", 1)[1]) for call in llm.call_args_list]
+        self.assertEqual([[item["segment_id"] for item in chunk] for chunk in inputs], [
+            [self.segment_id(1), self.segment_id(2)], [self.segment_id(1)], [self.segment_id(2)],
+        ])
+        self.assertEqual([item["deidentified_text"] for item in pipeline.read_jsonl(self.redacted)],
+                         ["[PERSON]来换药", "已经两天"])
+        self.assertEqual(pipeline.read_manifest(self.manifest)[0]["redaction_status"], "review_pending")
+
+    def test_invalid_redaction_response_leaves_sample_pending(self):
+        pipeline.write_jsonl(self.transcript, [self.segment(1, "合成问诊")])
+        pipeline.cmd_approve_transcript(self.args())
+        with patch.object(pipeline, "local_chat", return_value={}) as llm:
+            with self.assertRaisesRegex(pipeline.PipelineError, f"{self.segment_id(1)} 脱敏失败"):
+                pipeline.cmd_redact(self.args())
+        self.assertEqual([call.args[4] for call in llm.call_args_list], [1500, 3000])
+        self.assertEqual(pipeline.read_manifest(self.manifest)[0]["redaction_status"], "pending")
+        self.assertFalse(self.redacted.exists())
+        self.assertFalse(self.restricted.exists())
+
+    def test_chat_rejects_truncated_json_without_exposing_content(self):
+        response = {"choices": [{"finish_reason": "length", "message": {"content": '{"spans":[]}'}}]}
+        opener = Mock()
+        opener.open.return_value.__enter__ = Mock(return_value=Mock(read=Mock(
+            return_value=json.dumps(response).encode(),
+        )))
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        with patch.object(pipeline.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(pipeline.LLMOutputError, "达到生成上限"):
+                pipeline.local_chat("http://127.0.0.1:8001/v1", "synthetic", [], 1, 1500)
+            response["choices"][0] = {"finish_reason": "stop", "message": {"content": '{"name":"synthetic-secret'}}
+            opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(response).encode()
+            with self.assertRaises(pipeline.LLMOutputError) as error:
+                pipeline.local_chat("http://127.0.0.1:8001/v1", "synthetic", [], 1, 1500)
+        self.assertNotIn("synthetic-secret", str(error.exception))
+
+    def test_redaction_transport_error_is_reported_without_chunk_retry(self):
+        segments = [{"segment_id": self.segment_id(index), "text": "合成"} for index in (1, 2)]
+        opener = Mock()
+        opener.open.side_effect = urllib.error.URLError("connection refused")
+        with patch.object(pipeline.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(pipeline.PipelineError, "URLError"):
+                pipeline.redaction_spans(self.args(), f"{self.demo}_e001", segments)
+        opener.open.assert_called_once()
 
     def test_transcribe_selected_samples_loads_model_once_and_saves_partial_progress(self):
         rows = []
