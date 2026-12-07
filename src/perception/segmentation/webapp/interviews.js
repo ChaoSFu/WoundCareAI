@@ -993,10 +993,15 @@ function renderObservations() {
     const decision = item.review?.decision || 'pending';
     return filter === 'all' || (filter === 'accepted' ? ['approve', 'edit'].includes(decision) : decision === filter);
   });
-  if (!visible.some((item) => item.observation_id === selectedObservationId)) selectedObservationId = visible[0]?.observation_id || '';
+  const selected = visible.find((item) => item.observation_id === selectedObservationId) || visible[0];
+  selectedObservationId = selected?.observation_id || '';
   visible.forEach((item) => {
     const button = document.createElement('button'); button.type = 'button';
-    button.className = `interview-observation-button ${item.observation_id === selectedObservationId ? 'selected' : ''}`;
+    button.className = 'interview-observation-button';
+    if (item === selected) {
+      button.classList.add('selected');
+      button.setAttribute('aria-current', 'true');
+    }
     const title = document.createElement('strong'); title.textContent = item.observation || item.question_intent || item.concept_id || '未命名观察';
     const meta = document.createElement('small');
     meta.textContent = [item.demo_id, encounterLabel(item.encounter_id),
@@ -1004,18 +1009,31 @@ function renderObservations() {
     ].filter(Boolean).join(' · ');
     button.append(title, meta);
     button.disabled = observationSaving;
-    button.addEventListener('click', () => { selectedObservationId = item.observation_id; renderObservations(); });
+    button.addEventListener('click', () => {
+      if (item.observation_id === selectedObservationId) return;
+      const previous = root.querySelector('.interview-observation-button.selected');
+      previous?.classList.remove('selected');
+      previous?.removeAttribute('aria-current');
+      button.classList.add('selected');
+      button.setAttribute('aria-current', 'true');
+      selectedObservationId = item.observation_id;
+      renderObservationDetail(item);
+    });
     root.append(button);
   });
-  const item = visible.find((entry) => entry.observation_id === selectedObservationId);
-  $('observationDetail').replaceChildren();
-  if (item) $('observationDetail').append(renderObservationEditor(item));
-  else $('observationDetail').textContent = '当前筛选下没有观察。可切换查看已复核记录。';
-  if (data.ready_for_sop && !sopCanStartSimulation()) {
+  renderObservationDetail(selected);
+}
+
+function renderObservationDetail(item) {
+  const detail = $('observationDetail');
+  detail.replaceChildren();
+  if (item) detail.append(renderObservationEditor(item));
+  else detail.textContent = '当前筛选下没有观察。可切换查看已复核记录。';
+  if (observationsState.ready_for_sop && !sopCanStartSimulation()) {
     const next = document.createElement('button'); next.type = 'button'; next.className = 'primary';
     next.textContent = batchState?.sop_needs_rebuild ? '前往生成新版 SOP' : '前往生成 SOP';
     next.addEventListener('click', () => selectSopSubstage('nodes'));
-    $('observationDetail').append(next);
+    detail.append(next);
   }
 }
 
