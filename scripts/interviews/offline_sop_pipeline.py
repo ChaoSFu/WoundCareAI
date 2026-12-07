@@ -1332,6 +1332,74 @@ def _write_sop_review_pack(out: Path, candidate: dict[str, Any]) -> None:
     print(f"已生成临床评审表：{out}；请医护填写 decision（approve/edit/reject）、修改内容与依据。")
 
 
+def cmd_knowledge(args: argparse.Namespace) -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from src.perception.segmentation.interview_knowledge import (
+        MAX_SOURCE_BYTES, knowledge_base_path, merge_pending_knowledge,
+        read_knowledge_document, reviewed_knowledge_snapshot,
+    )
+    from src.perception.segmentation.interview_simulation_state import session_write_lock
+
+    path = knowledge_base_path(args.project_root).resolve()
+    print(f"知识库路径：{path}")
+    try:
+        if args.command == "knowledge-status":
+            if not path.is_file():
+                print("知识库文件尚未导入。")
+                return
+            document, snapshot = read_knowledge_document(path)
+            chunks = {chunk["chunk_id"].strip(): chunk for chunk in document["chunks"]}
+            if args.list_pending:
+                for chunk_id, chunk in chunks.items():
+                    if chunk["review_status"] == "pending":
+                        tags = json.dumps(chunk.get("concept_ids", []), ensure_ascii=False)
+                        print(f"{chunk_id} · {chunk.get('title', '')} · {tags}")
+            for chunk_id in args.chunk_id:
+                if chunk_id not in chunks:
+                    raise PipelineError(f"知识库中没有片段 {chunk_id}。")
+                print(json.dumps(chunks[chunk_id], ensure_ascii=False, indent=2))
+        else:
+            with session_write_lock(path):
+                if args.command == "knowledge-import":
+                    incoming, _ = read_knowledge_document(args.input)
+                    if path.exists():
+                        document, _ = read_knowledge_document(path)
+                    else:
+                        document = {**incoming, "chunks": [], "source_index": []}
+                    changed = merge_pending_knowledge(document, incoming)
+                    message = f"新增 {changed} 条待审片段。"
+                else:
+                    document, _ = read_knowledge_document(path)
+                    reviewer = args.reviewer.strip()
+                    if not reviewer or len(reviewer) > 120:
+                        raise PipelineError("审核人须为 1 至 120 字。")
+                    chunks = {chunk["chunk_id"].strip(): chunk for chunk in document["chunks"]}
+                    selected = list(dict.fromkeys(args.chunk_id))
+                    missing = [chunk_id for chunk_id in selected if chunk_id not in chunks]
+                    if missing:
+                        raise PipelineError(f"知识库中没有片段：{', '.join(missing)}。")
+                    changed = 0
+                    reviewed_at = now_iso()
+                    for chunk_id in selected:
+                        chunk = chunks[chunk_id]
+                        if chunk["review_status"] != args.status:
+                            chunk.update(review_status=args.status, reviewer=reviewer, reviewed_at=reviewed_at)
+                            changed += 1
+                    message = f"已登记 {changed} 条片段的审核状态为 {args.status}。"
+                snapshot = reviewed_knowledge_snapshot(document)
+                if changed:
+                    serialized = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+                    if len(serialized.encode("utf-8")) > MAX_SOURCE_BYTES:
+                        raise PipelineError("更新后的知识库超过 4 MiB。")
+                    secure_write(path, serialized)
+            print(message)
+        statuses = [chunk["review_status"] for chunk in document["chunks"]]
+        print(f"共 {len(statuses)} 条 · 待审 {statuses.count('pending')} · 可检索 {len(snapshot['chunks'])} · 已排除 {statuses.count('rejected')}")
+    except (ValueError, OSError) as exc:
+        raise PipelineError(str(exc)) from exc
+
+
 def common_batch(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--batch-id", required=True)
     parser.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
@@ -1451,6 +1519,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--input", required=True)
     p.add_argument("--reviewer", required=True)
     p.set_defaults(func=cmd_observation_review_import)
+
+    p = sub.add_parser("knowledge-status", help="查看专业知识库路径、审核统计或指定片段")
+    p.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+    p.add_argument("--list-pending", action="store_true", help="列出待审片段")
+    p.add_argument("--chunk-id", nargs="+", default=[], help="查看指定片段的出处与正文")
+    p.set_defaults(func=cmd_knowledge)
+
+    p = sub.add_parser("knowledge-import", help="将资料包中的缺失片段作为待审资料导入")
+    p.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+    p.add_argument("--input", type=Path, default=ROOT / "configs" / "interview_sop_public.json")
+    p.set_defaults(func=cmd_knowledge)
+
+    p = sub.add_parser("knowledge-review", help="按片段编号登记已完成的资料审核决定")
+    p.add_argument("--project-root", type=Path, default=ROOT, help=argparse.SUPPRESS)
+    p.add_argument("--chunk-id", nargs="+", required=True)
+    p.add_argument("--status", choices=("approved", "rejected", "pending"), required=True)
+    p.add_argument("--reviewer", required=True)
+    p.set_defaults(func=cmd_knowledge)
 
     p = sub.add_parser("build-sop", help="从结构化观察构建 draft SOP，并检索已配置的本地专业资料")
     common_batch(p)

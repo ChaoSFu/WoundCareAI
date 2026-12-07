@@ -22,16 +22,20 @@
 
 ## 接入专业知识库
 
-在项目根目录创建本地知识库，默认路径为 `data/knowledge/interview_sop.json`。也可在 Web 服务与 CLI 的启动环境中统一设置 `WOUNDCARE_SOP_KNOWLEDGE_BASE`。请使用经项目医护确认适用于当前场景的公开指南摘要或院内规范，按段记录原始出处。
+本地知识库的默认路径为 `data/knowledge/interview_sop.json`。如 Web 服务设置了 `WOUNDCARE_SOP_KNOWLEDGE_BASE`，在 CLI 使用同一个值。专业资料审核需要核对来源、摘要和适用场景。
 
 ```bash
 cd /data/code/WoundCareAI
-install -d -m 700 data/knowledge
-cp -n configs/interview_knowledge.example.json data/knowledge/interview_sop.json
-chmod 600 data/knowledge/interview_sop.json
+ASR_PY=/data/conda_envs/envs/wound-asr/bin/python
+PIPELINE=/data/code/WoundCareAI/scripts/interviews/offline_sop_pipeline.py
+"$ASR_PY" "$PIPELINE" knowledge-status
+"$ASR_PY" "$PIPELINE" knowledge-import
+"$ASR_PY" "$PIPELINE" knowledge-status --list-pending
 ```
 
-示例包含四段带出处的中文摘要，默认状态为 `pending`。医护核对出处、摘要和场景后，可将适用片段改为 `approved`，填写真实的 `reviewer` 和 ISO 日期 `reviewed_at`。片段用 `concept_ids` 关联 [标准字段目录](../configs/interview_concepts.json)，并记录 `chunk_id`、标题、版本、章节定位及正文。需要替换知识库文件时，先在同目录准备并检查完整 JSON，再替换当前文件。模板出处见 [国际压力性损伤指南皮肤及组织评估](https://www.internationalguideline.com/assessment) 和 [IWGDF 实践指南第 4.1 节](https://iwgdfguidelines.org/wp-content/uploads/2023/07/IWGDF-2023-01-Practical-Guidelines.pdf)。
+默认导入项目内的公开资料与医院资料包 `configs/interview_sop_public.json`，补入的片段进入待审。已有编号继续使用原片段和审核记录。可用 `--input` 选择其他同结构资料包。
+
+用 `knowledge-status --chunk-id <片段ID>` 查看出处与正文。医护复核后，用 `knowledge-review --chunk-id <已复核ID> --status approved --reviewer "<实际审核人>"` 登记结果。支持一次输入多个明确的片段 ID。系统自动登记 ISO 时间，并在重新生成 SOP 时读取审核后的知识库。片段以 `concept_ids` 关联 [标准字段目录](../configs/interview_concepts.json)。
 
 生成 SOP 时，服务按已复核纳入观察的标准字段检索已审核资料，优先覆盖不同字段，再补充同主题资料。大批次使用有上限的观察输入，优先覆盖不同概念和问诊段，并在草案中显示所用模型和纳入数量。节点分别显示脱敏语料引文与专业资料引文。每个节点仍须带已纳入观察的逐字证据。无可用知识片段时仍可按原流程生成草案。
 

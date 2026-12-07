@@ -117,6 +117,47 @@ class InterviewKnowledgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     load_knowledge_base(self.project)
 
+    def test_cli_import_adds_pending_content_and_preserves_existing_reviews(self):
+        active = self.project / "custom.json"
+        incoming = self.project / "incoming.json"
+        original = chunk(source_id=1)
+        pipeline.write_json(active, {
+            "schema_version": 1, "chunks": [original],
+            "source_index": [{"source_id": 1, "title": "第一份资料"}],
+        })
+        pipeline.write_json(incoming, {
+            "schema_version": 1,
+            "chunks": [chunk(text="不同的候选摘要"), chunk("new.source", source_id=1)],
+            "source_index": [{"source_id": 1, "title": "第二份资料"}],
+        })
+        command = ["knowledge-import", "--project-root", str(self.project), "--input", str(incoming)]
+        with patch.dict(os.environ, {KNOWLEDGE_BASE_ENV: str(active)}):
+            before = load_knowledge_base(self.project)
+            self.assertEqual(pipeline.main(command), 0)
+            self.assertEqual(load_knowledge_base(self.project), before)
+            imported = pipeline.read_json(active)
+            self.assertEqual(imported["chunks"][0], original)
+            new_chunk = imported["chunks"][1]
+            self.assertEqual((new_chunk["review_status"], new_chunk["reviewer"]), ("pending", ""))
+            self.assertNotEqual(new_chunk["source_id"], original["source_id"])
+            self.assertEqual(imported["source_index"][1]["source_id"], new_chunk["source_id"])
+            content = active.read_bytes()
+            self.assertEqual(pipeline.main(command), 0)
+            self.assertEqual(active.read_bytes(), content)
+
+    def test_cli_review_changes_only_explicit_existing_chunks(self):
+        self.write_corpus(chunk("pending.a", review_status="pending"), chunk("pending.b", review_status="pending"))
+        command = ["knowledge-review", "--project-root", str(self.project), "--status", "approved",
+                   "--reviewer", "synthetic reviewer", "--chunk-id"]
+        previous = self.corpus_file.read_bytes()
+        self.assertEqual(pipeline.main([*command, "pending.a", "missing.chunk"]), 2)
+        self.assertEqual(self.corpus_file.read_bytes(), previous)
+        self.assertEqual(pipeline.main([*command, "pending.a"]), 0)
+        approved = load_knowledge_base(self.project)["chunks"]
+        self.assertEqual([record["chunk_id"] for record in approved], ["pending.a"])
+        self.assertEqual(approved[0]["reviewer"], "synthetic reviewer")
+        self.assertTrue(approved[0]["reviewed_at"])
+
     def ready_batch(self) -> tuple[Path, argparse.Namespace, dict]:
         batch = "knowledge_demo"
         root = pipeline.batch_root(batch, self.project)

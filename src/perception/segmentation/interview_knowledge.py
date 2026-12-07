@@ -63,17 +63,17 @@ def _normalize_chunk(chunk: dict[str, Any], chunk_id: str) -> dict[str, Any]:
     return cleaned
 
 
-def load_knowledge_base(project_root: Path) -> dict[str, Any]:
-    """Load the same optional corpus for Web workers and the offline CLI."""
+def knowledge_base_path(project_root: Path) -> Path:
     configured = os.environ.get(KNOWLEDGE_BASE_ENV, "").strip()
-    path = project_root / (Path(configured).expanduser() if configured else KNOWLEDGE_BASE_PATH)
+    return project_root / (Path(configured).expanduser() if configured else KNOWLEDGE_BASE_PATH)
+
+
+def read_knowledge_document(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
         with path.open("rb") as handle:
             raw = handle.read(MAX_SOURCE_BYTES + 1)
-    except FileNotFoundError as exc:
-        if not configured:
-            return {"revision": None, "chunks": []}
-        raise ValueError(f"{KNOWLEDGE_BASE_ENV} 指向的知识库文件不存在。") from exc
+    except FileNotFoundError:
+        raise
     except OSError as exc:
         raise ValueError("无法读取本地专业知识库。") from exc
     if len(raw) > MAX_SOURCE_BYTES:
@@ -82,6 +82,10 @@ def load_knowledge_base(project_root: Path) -> dict[str, Any]:
         payload = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("本地专业知识库必须是有效的 UTF-8 JSON。") from exc
+    return payload, reviewed_knowledge_snapshot(payload)
+
+
+def reviewed_knowledge_snapshot(payload: Any) -> dict[str, Any]:
     if (
         not isinstance(payload, dict) or type(payload.get("schema_version")) is not int
         or payload["schema_version"] != 1 or not isinstance(payload.get("chunks"), list)
@@ -106,6 +110,65 @@ def load_knowledge_base(project_root: Path) -> dict[str, Any]:
     approved.sort(key=lambda chunk: chunk["chunk_id"])
     serialized = json.dumps(approved, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {"revision": hashlib.sha256(serialized.encode("utf-8")).hexdigest(), "chunks": approved}
+
+
+def load_knowledge_base(project_root: Path) -> dict[str, Any]:
+    """Load the same optional corpus for Web workers and the offline CLI."""
+    try:
+        _, snapshot = read_knowledge_document(knowledge_base_path(project_root))
+    except FileNotFoundError as exc:
+        if os.environ.get(KNOWLEDGE_BASE_ENV, "").strip():
+            raise ValueError(f"{KNOWLEDGE_BASE_ENV} 指向的知识库文件不存在。") from exc
+        return {"revision": None, "chunks": []}
+    return snapshot
+
+
+def merge_pending_knowledge(current: dict[str, Any], incoming: dict[str, Any]) -> int:
+    """Add new source candidates while keeping reviewed entries intact."""
+    existing = {chunk["chunk_id"].strip() for chunk in current["chunks"]}
+    additions = [
+        {**chunk, "review_status": "pending", "reviewer": "", "reviewed_at": ""}
+        for chunk in incoming["chunks"] if chunk["chunk_id"].strip() not in existing
+    ]
+    if not additions:
+        return 0
+    # Preserve the source index and resolve IDs when different packs use
+    # overlapping numbers for different source documents.
+    current_records = current.get("source_index", [])
+    incoming_records = incoming.get("source_index", [])
+    for index in (current_records, incoming_records):
+        if not isinstance(index, list) or any(
+            not isinstance(record, dict) or type(record.get("source_id")) not in (int, str)
+            for record in index
+        ):
+            raise ValueError("知识库来源索引格式无效。")
+    records = list(current_records)
+    used_ids = {record["source_id"] for record in records}
+    next_id = max((value for value in used_ids if type(value) is int), default=0) + 1
+    source_ids = {}
+    for record in incoming_records:
+        source_id = record["source_id"]
+        key = ("title", "source_version", "archive_member")
+        same = next((item for item in records if all(item.get(name) == record.get(name) for name in key)), None)
+        if same:
+            source_ids[source_id] = same["source_id"]
+            continue
+        if source_id in used_ids:
+            destination_id = next_id
+        else:
+            destination_id = source_id
+        records.append({**record, "source_id": destination_id})
+        used_ids.add(destination_id)
+        if type(destination_id) is int:
+            next_id = max(next_id, destination_id + 1)
+        source_ids[source_id] = destination_id
+    for chunk in additions:
+        if chunk.get("source_id") in source_ids:
+            chunk["source_id"] = source_ids[chunk["source_id"]]
+    if records:
+        current["source_index"] = records
+    current["chunks"].extend(additions)
+    return len(additions)
 
 
 def knowledge_rebuild_reason(project_root: Path, candidate: dict[str, Any]) -> str:
