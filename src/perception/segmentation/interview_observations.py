@@ -1,4 +1,4 @@
-"""Review candidate observations before they can become SOP source material.
+"""Track candidate observations, their evidence, and human review decisions.
 
 Annotation files remain immutable inputs. Review decisions live in a separate,
 versioned file and are bound to the annotation, evidence and catalog hashes.
@@ -194,6 +194,15 @@ def _collect(project_root: Path, batch_id: str) -> tuple[list[dict[str, Any]], l
     return observations, sources, catalog, extraction_complete
 
 
+def observation_eligible_for_sop(item: dict[str, Any], *, include_pending: bool = False) -> bool:
+    if not item["evidence_valid"] or not item["source_approved"]:
+        return False
+    decision = item["review"]["decision"]
+    if include_pending:
+        return decision in {"pending", "approve", "edit"}
+    return item["concept_registered"] and decision in {"approve", "edit"}
+
+
 def get_observations(project_root: Path, batch_id: str) -> dict[str, Any]:
     observations, sources, catalog, extraction_complete = _collect(project_root, batch_id)
     path = _root(project_root, batch_id) / "review" / "observation_reviews.json"
@@ -218,7 +227,7 @@ def get_observations(project_root: Path, batch_id: str) -> dict[str, Any]:
     accepted = sum(item["review"]["decision"] in {"approve", "edit"} for item in observations)
     rejected = sum(item["review"]["decision"] == "reject" for item in observations)
     pending = total - accepted - rejected
-    valid = all(item["evidence_valid"] and item["source_approved"] and item["concept_registered"]
+    valid = all(observation_eligible_for_sop(item)
                 for item in observations if item["review"]["decision"] in {"approve", "edit"})
     return {
         "batch_id": batch_id, "revision": int(stored.get("revision", 0)), "source_revision": source_revision,
@@ -228,6 +237,9 @@ def get_observations(project_root: Path, batch_id: str) -> dict[str, Any]:
                     "unregistered": sum(not item["concept_registered"] for item in observations)},
         "extraction_complete": extraction_complete,
         "ready_for_sop": bool(extraction_complete and total and accepted and pending == 0 and valid),
+        "ready_for_candidate_sop": extraction_complete and any(
+            observation_eligible_for_sop(item, include_pending=True) for item in observations
+        ),
         "history": stored.get("history", []),
     }
 

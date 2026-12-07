@@ -1614,6 +1614,7 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             payload = await request.json() if await request.body() else {}
             job = await run_in_threadpool(
                 app.state.interview_workflow.start_sop_build, batch_id, rebuild=payload.get("rebuild") is True,
+                include_pending_observations=payload.get("include_pending_observations") is True,
             )
             return JSONResponse({"job": job}, status_code=202)
         except Exception as exc:

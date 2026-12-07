@@ -10,7 +10,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
-from .interview_observations import get_observations
+from .interview_observations import accepted_observations, get_observations, observation_eligible_for_sop
 
 
 SOP_CANDIDATE = Path("sop_candidates/sop_candidate_v0.1.json")
@@ -22,22 +22,38 @@ _OBSERVATION_FIELDS = (
     "answer_type", "directness", "source_type", "assertion_status", "effective_time", "value",
     "unit", "evidence",
 )
-_ACCEPTED_DECISIONS = {"approve", "edit"}
 SOP_OBSERVATION_CHAR_BUDGET = 48_000
 
 
-def accepted_sop_inputs(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Use only reviewed source content, excluding mutable audit information."""
-    accepted = [
-        {
+def sop_input_observations(state: dict[str, Any], *, include_pending: bool = False) -> list[dict[str, Any]]:
+    """Keep source content separate from mutable review metadata."""
+    observations = []
+    for item in state["items"]:
+        if not observation_eligible_for_sop(item, include_pending=include_pending):
+            continue
+        observation = {
             **{field: item.get(field) for field in _OBSERVATION_FIELDS},
             **({"encounter_id": item["encounter_id"]} if item.get("encounter_id") else {}),
         }
-        for item in state["items"]
-        if item.get("review", {}).get("decision") in _ACCEPTED_DECISIONS
-        and item.get("source_approved") and item.get("evidence_valid") and item.get("concept_registered")
-    ]
-    return sorted(accepted, key=lambda item: item["observation_id"])
+        if not item["concept_registered"]:
+            suggested = observation["concept_id"]
+            observation["concept_id"] = None
+            if isinstance(suggested, str) and suggested:
+                observation["suggested_concept_id"] = suggested
+        observations.append(observation)
+    return sorted(observations, key=lambda item: (item["concept_id"] is None, item["observation_id"]))
+
+
+def sop_build_inputs(
+    project_root: Path, batch_id: str, *, include_pending: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if include_pending:
+        state = get_observations(project_root, batch_id)
+        if not state["ready_for_candidate_sop"]:
+            raise ValueError("请先完成结构化观察抽取，并保留至少一条有可核验脱敏证据的候选观察。")
+    else:
+        state = accepted_observations(project_root, batch_id)
+    return state, sop_input_observations(state, include_pending=include_pending)
 
 
 def observation_encounter(item: dict[str, Any]) -> str:
@@ -48,9 +64,10 @@ def select_sop_observations(
     accepted: list[dict[str, Any]], *, char_budget: int = SOP_OBSERVATION_CHAR_BUDGET,
 ) -> list[dict[str, Any]]:
     """Select evidence across concepts and separate encounters before repeats."""
-    groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    groups: dict[str | None, dict[str, list[dict[str, Any]]]] = {}
     for item in accepted:
-        by_encounter = groups.setdefault(item["concept_id"], {})
+        concept = item["concept_id"] or item.get("suggested_concept_id")
+        by_encounter = groups.setdefault(concept, {})
         by_encounter.setdefault(observation_encounter(item), []).append(item)
 
     concept_sequences = [
@@ -164,7 +181,7 @@ def sop_source_state(
     source_demo_ids = candidate.get("source_demo_ids")
     if isinstance(source_demo_ids, list) and all(isinstance(demo_id, str) for demo_id in source_demo_ids):
         if set(source_demo_ids) != {row["demo_id"] for row in rows}:
-            return {"status": "stale", "reason": "批次样本已变化，请完成新增样本的观察复核后重建草案。"}
+            return {"status": "stale", "reason": "批次样本已变化，请完成新增样本的观察抽取后重建草案。"}
 
     from .interview_knowledge import knowledge_rebuild_reason
 
@@ -173,7 +190,7 @@ def sop_source_state(
         return {"status": "stale", "reason": knowledge_reason}
 
     fields = ("observation_review_revision", "observation_source_revision", "concept_catalog_revision")
-    if not any(key in candidate for key in (*fields, "accepted_input_revision")):
+    if not any(key in candidate for key in (*fields, "accepted_input_revision", "candidate_input_revision")):
         try:
             reason = _find_legacy_source_change(project_root, batch_id, root, candidate,
                                                 {row["demo_id"] for row in rows})
@@ -187,8 +204,13 @@ def sop_source_state(
         return {"status": "stale", "reason": "暂时无法核对草案的观察来源。"}
     if candidate.get("concept_catalog_revision") != state["catalog_revision"]:
         return {"status": "stale", "reason": "标准概念目录已更改。"}
-    if candidate.get("accepted_input_revision"):
-        if candidate["accepted_input_revision"] != sop_input_revision(accepted_sop_inputs(state)):
+    includes_pending = bool(candidate.get("candidate_input_revision"))
+    input_revision = candidate.get("candidate_input_revision") or candidate.get("accepted_input_revision")
+    if includes_pending and not state["extraction_complete"]:
+        return {"status": "stale", "reason": "试审草案的观察来源尚未完成抽取。"}
+    if input_revision:
+        observations = sop_input_observations(state, include_pending=includes_pending)
+        if input_revision != sop_input_revision(observations):
             return {"status": "stale", "reason": "草案纳入的观察内容或来源已更改。"}
     elif (candidate.get("observation_source_revision") != state["source_revision"]
           or candidate.get("observation_review_revision") != state["revision"]

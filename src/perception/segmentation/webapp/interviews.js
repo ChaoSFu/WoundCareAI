@@ -140,6 +140,7 @@ function clearSopPanels() {
   $('observationReviewLayout').hidden = true;
   $('observationsEmpty').hidden = false;
   $('observationSummary').textContent = '先抽取观察并复核，再生成 SOP。';
+  $('buildCandidateSopBtn').hidden = true;
   $('sopCandidateList').replaceChildren();
   $('sopEditorEmpty').hidden = false;
   $('sopReviewActions').hidden = true;
@@ -290,6 +291,9 @@ function updateSummary() {
   const total = batchState.file_count;
   const sopExists = sopCandidateExists();
   const needsRebuild = Boolean(batchState.sop_needs_rebuild);
+  const observationsReviewed = Boolean(observationsState?.ready_for_sop);
+  const canDraftFromCandidates = (!sopExists || needsRebuild) && !observationsReviewed
+    && Boolean(observationsState?.ready_for_candidate_sop);
   const cards = [
     ['音频', `${total} 份`],
     ['转写确认', `${batchState.transcript_approved}/${total}`],
@@ -308,11 +312,13 @@ function updateSummary() {
   const sopBadge = $('sopStageBadge');
   sopBadge.textContent = needsRebuild ? '来源已变化 · 待重建' : sopExists ? '草案 · 节点评审'
     : batchState.redaction_approved !== total ? '等待脱敏复核'
-      : observationsState?.ready_for_sop ? '观察已复核 · 可生成 SOP' : '等待观察抽取与复核';
+      : observationsReviewed ? '观察已复核 · 可生成 SOP'
+        : canDraftFromCandidates ? '可生成试审草案' : '等待观察抽取与复核';
   sopBadge.className = `status-chip ${sopExists ? 'progress' : ''}`;
   if (!sopExists) {
-    $('sopEditorEmpty').textContent = observationsState?.ready_for_sop
-      ? '观察复核已完成，可以生成 SOP 候选。' : '先完成观察复核，再生成候选 SOP。';
+    $('sopEditorEmpty').textContent = observationsReviewed
+      ? '观察复核已完成，可以生成 SOP 候选。'
+      : canDraftFromCandidates ? '生成试审草案后，可逐节点复核问题、字段和引文。' : '先完成观察抽取与复核。';
   }
 
   $('interviewTranscribeBtn').disabled = isJobRunning()
@@ -339,8 +345,11 @@ function updateSummary() {
   updateRedactionActions();
   $('buildSopBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
-    || ((!sopExists || needsRebuild) && !observationsState?.ready_for_sop)
+    || ((!sopExists || needsRebuild) && !observationsReviewed)
     || (sopExists && !needsRebuild && batchState.sop_review_pack_ready);
+  $('buildSopBtn').hidden = canDraftFromCandidates;
+  $('buildCandidateSopBtn').hidden = !canDraftFromCandidates;
+  $('buildCandidateSopBtn').disabled = isJobRunning() || batchState.redaction_approved !== total || !canDraftFromCandidates;
   $('extractObservationsBtn').disabled = isJobRunning()
     || batchState.redaction_approved !== total
     || Boolean(observationsState?.extraction_complete);
@@ -1196,6 +1205,8 @@ function updateSopReviewActions() {
     $('sopDraftNotice').textContent = `${reason || '观察来源或结论已变化。'} 生成新版后可开启新模拟。`;
   } else if (data.provenance_status === 'legacy') {
     $('sopDraftNotice').textContent = `历史草案 · ${data.reviewed_count || 0}/${nodeCount} 已评审 · 当时尚未保存完整来源版本。`;
+  } else if (data.candidate?.candidate_input_revision) {
+    $('sopDraftNotice').textContent = `试审草案 · ${data.reviewed_count || 0}/${nodeCount} 已评审。请核对节点问法、字段与引文，驳回不适合的节点。`;
   } else if (data.candidate) {
     $('sopDraftNotice').textContent = `${data.candidate.version || '草案'} · ${data.reviewed_count || 0}/${nodeCount} 已评审。触发和下一步假设用于评审参考。`;
   } else {
@@ -1334,13 +1345,15 @@ function renderKnowledgeNotice(retrieval, generation) {
   const details = [];
   if (generation?.model) details.push(`生成模型 ${generation.model}`);
   if (Number.isInteger(generation?.source_encounter_count)) details.push(`来源 ${generation.source_encounter_count} 次问诊`);
-  if (Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
+  if (Number.isInteger(generation?.candidate_observation_count)) {
+    details.push(`本次输入 ${generation.prompt_observation_count}/${generation.candidate_observation_count} 条可用观察`);
+  } else if (Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
     details.push(`本次输入 ${generation.prompt_observation_count}/${generation.reviewed_observation_count} 条已纳入观察`);
   }
   const labels = {
     retrieved: `检索了 ${retrieval?.retrieved_chunk_ids?.length || 0} 条专业知识片段，逐条引用请查看节点证据`,
     no_matches: '本次生成未检索到匹配的专业知识片段',
-    not_configured: '本次生成使用已复核语料，暂无已审核的专业知识片段',
+    not_configured: '暂无已审核的专业知识片段',
   };
   if (retrieval) details.push(labels[retrieval.status] || '专业知识检索结果已记录');
   if (retrieval?.revision) details.push(`知识库修订 ${String(retrieval.revision).slice(0, 12)}`);
@@ -2023,14 +2036,16 @@ function bindEvents() {
   });
   $('saveRedactionBtn').addEventListener('click',()=>saveRedaction(false));
   $('approveRedactionBtn').addEventListener('click',()=>saveRedaction(true));
-  $('buildSopBtn').addEventListener('click', () => {
-    if (!mayDiscardSopReviews()) return;
-    if (sopReviewChanges().length) clearSopPanels();
-    startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rebuild: Boolean(batchState?.sop_needs_rebuild) }),
+  for (const [id, includePending] of [['buildSopBtn', false], ['buildCandidateSopBtn', true]]) {
+    $(id).addEventListener('click', () => {
+      if (!mayDiscardSopReviews()) return;
+      if (sopReviewChanges().length) clearSopPanels();
+      startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/build-sop`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rebuild: Boolean(batchState?.sop_needs_rebuild), include_pending_observations: includePending }),
+      });
     });
-  });
+  }
   $('extractObservationsBtn').addEventListener('click',()=>startJob(`/api/interviews/batches/${encodeURIComponent(currentBatch)}/extract-observations`,{method:'POST'}));
   $('sopObservationsTab').addEventListener('click',()=>selectSopSubstage('observations'));
   $('sopNodesTab').addEventListener('click',()=>selectSopSubstage('nodes'));

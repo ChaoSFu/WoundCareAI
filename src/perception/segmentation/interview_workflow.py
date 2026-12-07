@@ -29,7 +29,9 @@ from .interview_simulation_state import (
 )
 from .interview_encounters import encounter_suggestion_messages, validate_suggestions, validate_transcript_encounters
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
-from .interview_sop import SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_source_state
+from .interview_sop import (
+    SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs, sop_source_state,
+)
 from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
 
 from scripts.interviews.offline_sop_pipeline import (
@@ -576,7 +578,9 @@ class InterviewWorkflowService:
     def _sop_source_state(self, batch_id: str, root: Path, candidate: dict[str, Any]) -> dict[str, str]:
         return sop_source_state(self.project_root, batch_id, root, candidate, self._manifest(batch_id)[1])
 
-    def start_sop_build(self, batch_id: str, *, rebuild: bool = False) -> dict[str, Any]:
+    def start_sop_build(
+        self, batch_id: str, *, rebuild: bool = False, include_pending_observations: bool = False,
+    ) -> dict[str, Any]:
         _, rows = self._ensure_all(batch_id, "redaction_status", "approved", "脱敏复核")
         root = self._root(batch_id)
         candidate_path = root / SOP_CANDIDATE
@@ -595,14 +599,17 @@ class InterviewWorkflowService:
                 ], expected_rows=rows)
         elif rebuild:
             raise ValueError("当前草案已变化，请刷新页面后再生成 SOP。")
-        observations = self.get_observations(batch_id)
-        if not observations["ready_for_sop"]:
-            raise ValueError("请先抽取并完成观察复核，映射概念后再生成 SOP；至少保留一条已接受观察。")
+        sop_build_inputs(self.project_root, batch_id, include_pending=include_pending_observations)
         base_url, model = self._llm_settings()
         base = ["--batch-id", batch_id, "--project-root", str(self.project_root)]
         build_flags = ["--rebuild"] if rebuild else []
+        if include_pending_observations:
+            build_flags.append("--include-pending-observations")
+        job_label = "生成试审 SOP 草案" if include_pending_observations else (
+            "重新生成 SOP 候选" if rebuild else "生成 SOP 候选"
+        )
         return self._start_job(batch_id, "sop", [
-            ("重新生成 SOP 候选" if rebuild else "生成 SOP 候选",
+            (job_label,
              ["build-sop", *base, *build_flags, "--llm-base-url", base_url, "--model", model], self.asr_python),
             ("生成临床评审表", ["review-pack", *base], self.asr_python),
         ], expected_rows=rows)

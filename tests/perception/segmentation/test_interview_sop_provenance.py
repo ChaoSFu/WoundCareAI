@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,8 +52,9 @@ class SOPProvenanceTests(unittest.TestCase):
             {"observation_id": item["observation_id"], "decision": decision, **fields},
         ], state["revision"], state["source_revision"])
 
-    def args(self, *, rebuild: bool = False) -> argparse.Namespace:
+    def args(self, *, rebuild: bool = False, include_pending_observations: bool = False) -> argparse.Namespace:
         return argparse.Namespace(project_root=self.project, batch_id=self.batch, rebuild=rebuild,
+                                  include_pending_observations=include_pending_observations,
                                   llm_base_url="http://127.0.0.1:8001/v1", model="test", timeout=1, max_tokens=1000)
 
     def build(self, *, rebuild: bool = False) -> None:
@@ -103,6 +105,70 @@ class SOPProvenanceTests(unittest.TestCase):
         ]
         self.assertEqual([item["observation_id"] for item in select_sop_observations(items, char_budget=400)],
                          ["obs_a", "obs_d", "obs_c"])
+
+    def test_candidate_draft_preserves_observation_review_and_supports_node_rejection(self):
+        annotation_path = self.root / "annotations" / "demo_001.json"
+        annotation = pipeline.read_json(annotation_path)
+        annotation["items"][1]["concept_id"] = "suggested.duration"
+        rejected_quote = [{"demo_id": "demo_001", "segment_id": "s01", "quote": "患者说"}]
+        annotation["items"].extend([
+            {"concept_id": "visit.purpose", "observation": "待排除", "evidence": rejected_quote},
+            {"concept_id": "wound.onset", "observation": "引文不匹配", "evidence": [
+                {"demo_id": "demo_001", "segment_id": "s02", "quote": "不存在"},
+            ]},
+        ])
+        pipeline.write_json(annotation_path, annotation)
+        self.review("visit.purpose", "reject", reason="与问诊无关")
+        before = self.service.get_observations(self.batch)
+        pipeline.write_json(self.root / SOP_CANDIDATE, {
+            "version": "old-draft", "source_demo_ids": ["demo_002"], "nodes": [self.node],
+        })
+        args = self.args(rebuild=True, include_pending_observations=True)
+        duration_node = {**self.node, "question_id": "Q02", "candidate_question": "什么时候发现的？",
+                         "concept_ids": ["wound.onset"], "evidence": self.extra_evidence}
+        model_nodes = [
+            self.node, duration_node,
+            {**duration_node, "question_id": "Q03", "concept_ids": ["suggested.duration"]},
+            {**duration_node, "question_id": "Q04", "evidence": rejected_quote},
+            {**duration_node, "question_id": "Q05", "evidence": self.evidence},
+        ]
+        with patch.object(pipeline, "local_chat", return_value={"nodes": model_nodes}) as llm:
+            pipeline.cmd_build_sop(args)
+        inputs = json.loads(llm.call_args.args[2][1]["content"])["candidate_observations"]
+        self.assertEqual([item["concept_id"] for item in inputs], ["wound.location", None])
+        self.assertEqual(inputs[1]["suggested_concept_id"], "suggested.duration")
+        pipeline.cmd_review_pack(args)
+        sop = self.service.get_sop(self.batch)
+        self.assertEqual(sop["provenance_status"], "current")
+        self.assertEqual([archive["version"] for archive in sop["archives"]], ["old-draft"])
+        self.assertTrue(sop["candidate"]["candidate_input_revision"])
+        self.assertEqual(sop["candidate"]["generation"]["candidate_observation_count"], 2)
+        self.assertEqual([node["question_id"] for node in sop["candidate"]["nodes"]], ["Q01", "Q02"])
+        self.assertEqual(sop["candidate"]["nodes"][1]["source_observation_ids"], [inputs[1]["observation_id"]])
+        self.service.save_sop_reviews(self.batch, [
+            {"question_id": "Q01", "decision": "approve"},
+            {"question_id": "Q02", "decision": "reject", "reason": "本轮优先核对位置"},
+        ], expected_revision=sop["review_revision"])
+        self.assertEqual(self.service.start_simulation(self.batch)["progress"]["total_nodes"], 1)
+        self.assertEqual(self.service.get_observations(self.batch), before)
+        self.review("wound.location", "approve")
+        self.assertEqual(self.service.get_sop(self.batch)["provenance_status"], "current")
+        self.review("wound.location", "reject", reason="后续复核排除")
+        self.assertTrue(self.service.get_sop(self.batch)["needs_rebuild"])
+
+    def test_start_candidate_draft_rebuild_with_pending_observations(self):
+        pipeline.write_json(self.root / SOP_CANDIDATE, {"source_demo_ids": ["demo_002"], "nodes": [self.node]})
+        with patch.object(self.service, "_start_job", return_value={"job_id": "test"}) as job:
+            self.service.start_sop_build(self.batch, rebuild=True, include_pending_observations=True)
+        steps = job.call_args.args[2]
+        build = pipeline.build_parser().parse_args(steps[0][1])
+        self.assertTrue(build.rebuild)
+        self.assertTrue(build.include_pending_observations)
+        self.assertEqual(steps[1][1][0], "review-pack")
+        self.rows[0]["annotation_status"] = "pending"
+        pipeline.save_manifest(self.root / "corpus_manifest.csv", self.rows)
+        with self.assertRaisesRegex(ValueError, "完成结构化观察抽取"):
+            self.service.start_sop_build(self.batch, rebuild=True, include_pending_observations=True)
 
     def test_changed_admitted_observation_blocks_new_simulations_but_keeps_old_session(self):
         self.approve_sources()
