@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict, deque
 from math import isfinite
 from typing import Any, Sequence
@@ -47,6 +48,18 @@ def _nodes_by_id(nodes: Sequence[dict[str, Any]]) -> dict[str, set[str]]:
     return index
 
 
+def sequential_topology(nodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    question_ids = [node["question_id"] for node in nodes]
+    return {
+        "entry_node_id": question_ids[0] if question_ids else None,
+        "rules": [
+            {"from_node_id": source, "to_node_id": target, "field": "default", "operator": "always",
+             "concept_id": None, "priority": None, "value": None}
+            for source, target in zip(question_ids, [*question_ids[1:], None])
+        ],
+    }
+
+
 def _rule_errors(
     rule: Any, nodes: dict[str, set[str]], catalog: dict[str, dict[str, Any]], label: str,
 ) -> list[str]:
@@ -64,8 +77,14 @@ def _rule_errors(
     source_valid = isinstance(source, str) and source in nodes
     if not source_valid:
         errors.append(f"{label}引用了无效或已驳回的起点。")
-    if "to_node_id" not in rule or (target is not None and (not isinstance(target, str) or target not in nodes)):
-        errors.append(f"{label}须指定可用的目标节点或明确结束。")
+    if "to_node_id" not in rule:
+        errors.append(f"{label}须指定可用的目标节点或明确结束。缺少 to_node_id。")
+    elif target is not None and (not isinstance(target, str) or target not in nodes):
+        actual = type(target).__name__
+        if isinstance(target, str) and re.fullmatch(r"(?:Q[0-9]{1,6}|null|none|end|next|finish|default)?", target, re.IGNORECASE):
+            actual = repr(target)
+        location = f"（起点 {source}）" if source_valid else ""
+        errors.append(f"{label}{location}须指定可用的目标节点或明确结束。收到 to_node_id={actual}，结束用 JSON null。")
 
     if field == "default":
         if operator != "always" or any(item is not None for item in (concept, priority, value)):

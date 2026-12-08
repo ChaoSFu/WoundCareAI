@@ -226,7 +226,7 @@ class InterviewTopologyWorkflowTests(TestCase):
         with patch.object(topology_comparison, "local_chat", return_value=serial) as model:
             baseline_path = run("baseline", "--packet", str(packet_path))
         self.assertEqual(model.call_count, 2)
-        prompt = model.call_args.args[2]
+        prompt = model.call_args_list[0].args[2]
         self.assertEqual(prompt[0]["content"], packet["system_prompt"])
         self.assertEqual(json.loads(prompt[1]["content"]), packet["inputs"])
         self.assertEqual(json.loads(baseline_path.read_text(encoding="utf-8"))["status"], "invalid")
@@ -266,6 +266,9 @@ class InterviewTopologyWorkflowTests(TestCase):
 
     def test_baseline_retries_invalid_result_on_same_frozen_packet(self) -> None:
         corrected = self.routing_candidate(self.service.get_topology(self.batch))
+        for rule in corrected["rules"]:
+            if rule["field"] == "default":
+                rule["to_node_id"] = "Q12"
         condition = next(rule for rule in corrected["rules"] if rule["field"] != "default")
         condition["field"] = "state"
         invalid = deepcopy(corrected)
@@ -295,10 +298,12 @@ class InterviewTopologyWorkflowTests(TestCase):
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 self.assertEqual(topology_comparison.main([*baseline_args, "--retry-invalid"]), 0)
             self.assertEqual(model.call_count, 1)
+            self.assertIn('"branches"', model.call_args.args[2][0]["content"])
         self.assertEqual(packet_path.read_bytes(), original)
         saved = json.loads(baseline_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["input_revision"], failed["input_revision"])
         self.assertEqual(saved["status"], "valid")
+        self.assertEqual(saved["default_route_source"], "sop_order")
         self.assertEqual(saved["adjusted_conditions"][0]["value"], "present")
         self.assertEqual(saved["topology"]["rules"][0]["field"], "assertion_status")
         archives = list(packet_path.parent.glob("qwen_topology_failed_*.json"))
@@ -308,3 +313,39 @@ class InterviewTopologyWorkflowTests(TestCase):
             self.assertEqual(topology_comparison.main([*cli, "inspect", "--packet", str(packet_path)]), 0)
         self.assertIn("候选 3 个 · 拓扑纳入 3 个", output.getvalue())
         self.assertIn("模型输入 0 组脱敏摘录", output.getvalue())
+
+    def test_target_error_recovers_using_existing_sop_ids_and_generated_defaults(self) -> None:
+        question_ids = [f"Q{i:02d}" for i in range(1, 15) if i != 12]
+        self.draft["nodes"] = [
+            {"question_id": question_id, "candidate_question": f"合成问题 {question_id}", "concept_ids": ["history.diabetes"]}
+            for question_id in question_ids
+        ]
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        rejected = deepcopy(current["topology"])
+        rules = []
+        for rule in rejected["rules"]:
+            for priority, state in enumerate(("known", "unknown", "uncertain"), 1):
+                rules.append({"from_node_id": rule["from_node_id"], "field": "state", "operator": "eq",
+                              "concept_id": "history.diabetes", "value": state, "priority": priority, "to_node_id": None})
+            rules.append({**rule, "to_node_id": "Q12"})
+        rejected["rules"] = rules
+        branch = {"from_node_id": "Q11", "to_node_id": "Q14", "concept_id": "history.diabetes",
+                  "field": "state", "operator": "eq", "value": "unknown", "priority": 1}
+        with patch("src.perception.segmentation.interview_workflow.local_chat",
+                   side_effect=[rejected, {"branches": [branch]}]) as model:
+            suggestion = self.service.suggest_topology(self.batch, current["editing_revision"])
+        repair = model.call_args.args[2]
+        self.assertIn("Q11 → Q13 → Q14 → 结束", repair[0]["content"])
+        self.assertIn("第 4 条规则", repair[-1]["content"])
+        self.assertIn("to_node_id='Q12'", repair[-1]["content"])
+        self.assertEqual(suggestion["model_suggestion"]["default_route_source"], "sop_order")
+        self.assertEqual(suggestion["branch_node_ids"], ["Q11"])
+        topology = suggestion["topology"]
+        self.assertEqual(topology_comparison.replay_path(topology, []), question_ids)
+        answer = {"concept_id": "history.diabetes", "state": "unknown"}
+        self.assertEqual(topology_comparison.replay_path(topology, [answer]), question_ids[:-2] + ["Q14"])
+        with patch("src.perception.segmentation.interview_workflow.local_chat",
+                   return_value={"branches": [{**branch, "to_node_id": "Q12"}]}):
+            with self.assertRaisesRegex(ValueError, "to_node_id='Q12'"):
+                self.service.suggest_topology(self.batch, current["editing_revision"])

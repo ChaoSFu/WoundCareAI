@@ -22,7 +22,7 @@ from scripts.interviews.offline_sop_pipeline import (
 )
 from src.perception.segmentation.interview_simulation_state import session_write_lock, valid_fact_value
 from src.perception.segmentation.interview_topology import (
-    FIELD_STATES, KNOWN_ASSERTIONS, TopologyValidationError, branching_nodes, choose_transition, normalize_topology,
+    FIELD_STATES, KNOWN_ASSERTIONS, TopologyValidationError, choose_transition, normalize_topology,
 )
 from src.perception.segmentation.interview_topology_suggestion import (
     TopologySuggestionError, normalize_topology_suggestion, request_topology_suggestion, topology_suggestion_messages,
@@ -103,13 +103,14 @@ def inspect_packet(args: argparse.Namespace) -> None:
     if baseline_path.is_file():
         baseline = read_json(baseline_path)
         if baseline.get("status") == "valid":
+            route = " · 兜底按 SOP 顺序生成" if baseline.get("default_route_source") == "sop_order" else ""
             print(f"Qwen 草案 · {len(baseline['branch_node_ids'])} 个可分流节点 · "
-                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范")
+                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范{route}")
         else:
             print(f"Qwen 草案未通过校验 · {baseline.get('error', '无详细原因')}")
 
 
-def generate_baseline(packet: dict[str, Any], model: str, base_url: str) -> dict[str, Any]:
+def generate_baseline(packet: dict[str, Any], model: str, base_url: str, *, retry: bool = False) -> dict[str, Any]:
     inputs = packet["inputs"]
     messages = [
         {"role": "system", "content": packet["system_prompt"]},
@@ -117,23 +118,27 @@ def generate_baseline(packet: dict[str, Any], model: str, base_url: str) -> dict
     ]
     baseline = {"input_revision": packet["input_revision"], "model": model, "generated_at": now_iso()}
     try:
-        topology, notes, branches, adjusted, attempts = request_topology_suggestion(
+        topology, notes, branches, generation = request_topology_suggestion(
             messages, inputs["sop_nodes"], inputs["fields"], inputs["sources"],
             lambda prompt: local_chat(base_url, model, prompt, 120, 5000),
+            condition_only_first=retry,
         )
     except TopologySuggestionError as exc:
         baseline.update(status="invalid", attempts=2, error=str(exc))
         try:
-            topology = normalize_topology(exc.last_result, inputs["sop_nodes"], inputs["fields"])
+            topology, notes, branches, generation = normalize_topology_suggestion(
+                exc.last_result, inputs["sop_nodes"], inputs["fields"], inputs["sources"], require_branches=False,
+            )
         except TopologyValidationError:
             pass
         else:
-            baseline.update(topology=topology, branch_node_ids=branching_nodes(topology, inputs["fields"]))
+            baseline.update(topology=topology, notes=notes, branch_node_ids=branches, **generation)
         print(str(exc), file=sys.stderr)
     else:
-        baseline.update(status="valid", attempts=attempts, topology=topology, notes=notes,
-                        branch_node_ids=branches, adjusted_conditions=adjusted)
-        print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点 · {len(adjusted)} 条条件字段已规范", file=sys.stderr)
+        baseline.update(status="valid", topology=topology, notes=notes, branch_node_ids=branches, **generation)
+        route = " · 兜底按 SOP 顺序生成" if generation["default_route_source"] == "sop_order" else ""
+        print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点 · "
+              f"{len(generation['adjusted_conditions'])} 条条件字段已规范{route}", file=sys.stderr)
     return baseline
 
 
@@ -149,7 +154,7 @@ def run_baseline(args: argparse.Namespace) -> None:
                 print("复用本轮已记录的 Qwen 结果。", file=sys.stderr)
                 print(path)
                 return
-        baseline = generate_baseline(packet, args.model, args.llm_base_url)
+        baseline = generate_baseline(packet, args.model, args.llm_base_url, retry=previous is not None)
         if previous is None:
             write_json_once(path, baseline)
         else:
@@ -207,7 +212,7 @@ def import_comparison(args: argparse.Namespace) -> None:
     if any(not isinstance(result, dict) or result.get("input_revision") != packet["input_revision"]
            for result in (baseline, candidate)):
         raise PipelineError("两份草案须对应同一份导出的材料。")
-    topology, notes, branches, adjusted = normalize_topology_suggestion(
+    topology, notes, branches, generation = normalize_topology_suggestion(
         candidate.get("topology"), inputs["sop_nodes"], inputs["fields"], inputs["sources"],
     )
     reference = baseline.get("topology")
@@ -220,7 +225,7 @@ def import_comparison(args: argparse.Namespace) -> None:
     result = {
         "schema_version": 1, "batch_id": packet["batch_id"], "sop_version": packet["sop_version"],
         "input_revision": packet["input_revision"], "compared_at": now_iso(), "qwen": baseline,
-        "codex": {"topology": topology, "notes": notes, "branch_node_ids": branches, "adjusted_conditions": adjusted},
+        "codex": {"topology": topology, "notes": notes, "branch_node_ids": branches, **generation},
         "cases": cases,
     }
     path = args.packet.with_name("topology_comparison.json")

@@ -34,7 +34,9 @@ from .interview_sop import (
     SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
     sop_input_observations, sop_source_state,
 )
-from .interview_topology import TopologyValidationError, branching_nodes, choose_transition, normalize_topology
+from .interview_topology import (
+    TopologyValidationError, branching_nodes, choose_transition, normalize_topology, sequential_topology,
+)
 from .interview_topology_suggestion import (
     request_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
 )
@@ -647,16 +649,7 @@ class InterviewWorkflowService:
         if isinstance(candidate, dict):
             nodes, excluded_nodes = self._select_sop_nodes(candidate)
         candidate_revision = _json_revision([sop.get("review_revision"), nodes, concepts]) if isinstance(candidate, dict) else None
-        default_topology = {
-            "entry_node_id": nodes[0]["question_id"] if nodes else None,
-            "rules": [
-                {"from_node_id": node["question_id"], "field": "default", "operator": "always",
-                 "concept_id": None, "value": None, "priority": None,
-                 "to_node_id": nodes[index + 1]["question_id"] if index + 1 < len(nodes) else None}
-                for index, node in enumerate(nodes)
-            ],
-        }
-        topology = record["topology"] if record else default_topology
+        topology = record["topology"] if record else sequential_topology(nodes)
         errors = []
         branch_node_ids = None
         if nodes:
@@ -739,13 +732,12 @@ class InterviewWorkflowService:
         path = root / SOP_TOPOLOGY
         base_url, model = self._llm_settings()
         with self._llm_lock:
-            topology, notes, branch_node_ids, adjusted, attempts = request_topology_suggestion(
+            topology, notes, branch_node_ids, generation = request_topology_suggestion(
                 topology_suggestion_messages(inputs), current["nodes"], current["concepts"], inputs["sources"],
                 lambda messages: local_chat(base_url, model, messages, 120, 5000),
             )
         proposal = {"suggestion_id": uuid.uuid4().hex, "model": model, "generated_at": _now(),
-                    "candidate_revision": current["candidate_revision"], "notes": notes, "attempts": attempts,
-                    "adjusted_conditions": adjusted, **counts}
+                    "candidate_revision": current["candidate_revision"], "notes": notes, **generation, **counts}
         with session_write_lock(path):
             latest = self.get_topology(batch_id)
             if latest["editing_revision"] != expected_revision:

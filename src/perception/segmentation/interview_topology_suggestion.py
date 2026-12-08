@@ -17,6 +17,7 @@ from .interview_topology import (
     TopologyValidationError,
     branching_nodes,
     normalize_topology,
+    sequential_topology,
 )
 
 
@@ -211,7 +212,8 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
             "至少有一个从入口可达的节点在实际匹配优先级后，根据回答通向两个不同的下一步。"
             "只有兜底、条件与兜底都去同一处、条件始终被高优先级覆盖，都不能形成分流。"
             "分支只依据起点节点采集的字段。不要为满足分流而添加无关跳转、诊断、治疗、风险阈值或转诊决定。"
-            "每个节点恰有一条兜底，且入口可达所有节点。任何路径均须无环，并可用 null 结束模拟。"
+            "每个节点恰有一条兜底，且入口可达所有节点。任何路径均须无环。"
+            "起点和目标逐字使用 sop_nodes 中的 question_id，编号可能跳号。结束模拟时 to_node_id 写 JSON null。"
             "兜底用 field=default、operator=always，concept_id、value、priority 均为 null。"
             "条件用 operator=eq，priority 为同节点内互异的正整数。field=state 的值可用 "
             f"{', '.join(FIELD_STATES)}。fields.allowed_states 列出各字段可记录的事实断言。"
@@ -236,7 +238,18 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
 
 def normalize_topology_suggestion(
     result: Any, nodes: list[dict[str, Any]], concepts: list[dict[str, Any]], sources: list[dict[str, Any]],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    *, require_branches: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], dict[str, Any]]:
+    default_route_source = "model"
+    if isinstance(result, dict) and "branches" in result:
+        branches = result["branches"]
+        if not isinstance(branches, list) or "rules" in result:
+            raise TopologyValidationError(["使用程序生成兜底时，须返回单独的 branches 条件分支数组。"])
+        if any(isinstance(rule, dict) and rule.get("field") == "default" for rule in branches):
+            raise TopologyValidationError(["branches 只填写按回答分流的条件，程序会添加兜底。"])
+        default = sequential_topology(nodes)
+        result = {**default, "rules": [*branches, *default["rules"]]}
+        default_route_source = "sop_order"
     adjusted_conditions = []
     if isinstance(result, dict) and isinstance(result.get("rules"), list):
         if len(result["rules"]) > 500:
@@ -258,7 +271,7 @@ def normalize_topology_suggestion(
         result = {**result, "rules": rules}
     topology = normalize_topology(result, nodes, concepts)
     branch_node_ids = branching_nodes(topology, concepts)
-    if not branch_node_ids:
+    if require_branches and not branch_node_ids:
         raise TopologyValidationError([
             "模型草案没有可生效的回答分流。请为同一个可达节点配置条件和兜底，让不同回答走向不同节点。",
         ])
@@ -285,23 +298,52 @@ def normalize_topology_suggestion(
             notes[key] = {"rule": {field: rule.get(field) for field in RULE_KEYS},
                           "reason": reason.strip()[:300] if isinstance(reason, str) else "",
                           "sources": evidence}
-    return topology, list(notes.values()), branch_node_ids, adjusted_conditions
+    return topology, list(notes.values()), branch_node_ids, {
+        "default_route_source": default_route_source, "adjusted_conditions": adjusted_conditions,
+    }
+
+
+def _condition_only_messages(
+    messages: list[dict[str, str]], nodes: list[dict[str, Any]], previous_error: str = "",
+) -> list[dict[str, str]]:
+    order = " → ".join(node["question_id"] for node in nodes)
+    instruction = (
+        "\n\n本轮以这里的输出格式为准。程序建立入口和兜底，默认问序为 "
+        f"{order} → 结束。仅返回 JSON 对象 {{\"branches\": [...]}}，数组内填写基于回答的条件分支。"
+        "每项提供 from_node_id、to_node_id、concept_id、field、operator、value、priority、reason 和 evidence_ids。"
+        "源和目标沿用上面列出的真实编号，跳号保留。条件目标可用更靠后的节点，明确结束时用 JSON null。"
+        "每个条件应改变下一步，优先处理有证据的可选补问。保留通用采集。"
+        "明确肯定和否定分别用 assertion_status=present 和 assertion_status=absent。"
+        f"采集状态用 state，其值为 {', '.join(FIELD_STATES)} 中的一项。"
+        "按前文的证据和问询边界提议少量有实际用途的分支。"
+    )
+    system = {**messages[0], "content": messages[0]["content"] + instruction}
+    updated = [system, *messages[1:]]
+    if previous_error:
+        updated.append({"role": "user", "content": f"上次生成的校验反馈。{previous_error[:500]}"})
+    return updated
 
 
 def request_topology_suggestion(
     messages: list[dict[str, str]], nodes: list[dict[str, Any]], concepts: list[dict[str, Any]],
     sources: list[dict[str, Any]], request: Callable[[list[dict[str, str]]], Any],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[dict[str, Any]], int]:
-    messages = list(messages)
-    result = None
+    *, condition_only_first: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], dict[str, Any]]:
+    prompt = _condition_only_messages(messages, nodes) if condition_only_first else list(messages)
+    proposal = None
     for attempt in (1, 2):
         try:
-            result = request(messages)
-            topology, notes, branch_nodes, adjusted = normalize_topology_suggestion(result, nodes, concepts, sources)
+            result = request(prompt)
+            proposal = result
+            if ((condition_only_first or attempt > 1) and isinstance(result, dict)
+                    and "branches" not in result and isinstance(result.get("rules"), list)):
+                # Some models keep the original envelope after the format changes.
+                proposal = {"branches": [rule for rule in result["rules"]
+                                         if not isinstance(rule, dict) or rule.get("field") != "default"]}
+            topology, notes, branch_nodes, generation = normalize_topology_suggestion(proposal, nodes, concepts, sources)
         except (LLMOutputError, TopologyValidationError) as exc:
             if attempt == 2:
-                raise TopologySuggestionError(f"模型未生成可校验的拓扑草案。{exc}", result) from exc
-            guidance = "明确肯定/否定用 assertion_status 的 present/absent。采集状态用 state。"
-            messages.append({"role": "user", "content": f"请重新返回完整 JSON。{guidance}{str(exc)[:500]}"})
+                raise TopologySuggestionError(f"模型未生成可校验的拓扑草案。{exc}", proposal) from exc
+            prompt = _condition_only_messages(messages, nodes, str(exc))
         else:
-            return topology, notes, branch_nodes, adjusted, attempt
+            return topology, notes, branch_nodes, {**generation, "attempts": attempt}

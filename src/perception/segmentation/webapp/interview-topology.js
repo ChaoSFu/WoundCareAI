@@ -401,6 +401,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       `匹配 ${modelSuggestion.observed_encounter_count} 次问诊`,
       `模型输入 ${modelSuggestion.transcript_excerpt_count} 组脱敏摘录${sourceScope}`,
       `RAG 纳入 ${modelSuggestion.knowledge_chunk_count} 条`,
+      ...(modelSuggestion.default_route_source === 'sop_order' ? ['兜底按 SOP 顺序生成'] : []),
       ...(adjusted ? [`生成时规范 ${adjusted} 条肯否条件`] : []),
     ].join(' · ') : '';
     const errors = $('topologyErrors');
