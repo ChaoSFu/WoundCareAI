@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict, deque
+from itertools import combinations, groupby
 from math import isfinite
 from typing import Any, Sequence
 
@@ -145,6 +146,7 @@ def normalize_topology(
     topology: Any,
     nodes: Sequence[dict[str, Any]],
     concept_catalog: Sequence[dict[str, Any]] | None = None,
+    *, resolve_priority_ties: bool = False,
 ) -> dict[str, Any]:
     """Return a validated, canonical graph bound to the supplied SOP nodes.
 
@@ -176,17 +178,23 @@ def normalize_topology(
     normalized = []
     for node_id, rules in grouped.items():
         defaults = [rule for rule in rules if rule["field"] == "default"]
-        conditions = [rule for rule in rules if rule["field"] != "default"]
+        conditions = sorted((rule for rule in rules if rule["field"] != "default"), key=lambda rule: rule["priority"])
         if len(defaults) != 1:
             errors.append(f"节点 {node_id} 须有且仅有一个默认去向。")
         priorities = {rule["priority"] for rule in conditions}
         if len(priorities) != len(conditions):
-            errors.append(f"节点 {node_id} 的条件优先级须各不相同。")
+            if resolve_priority_ties:
+                try:
+                    conditions = _resolve_priority_ties(node_id, conditions, catalog)
+                except TopologyValidationError as exc:
+                    errors.extend(exc.errors)
+            else:
+                errors.append(f"节点 {node_id} 的条件优先级须各不相同。")
         predicates = {(rule["concept_id"], rule["field"], _scalar_kind(rule["value"]), rule["value"])
                       for rule in conditions}
         if len(predicates) != len(conditions):
             errors.append(f"节点 {node_id} 存在重复条件。")
-        normalized.extend(sorted(conditions, key=lambda rule: rule["priority"]) + defaults)
+        normalized.extend(conditions + defaults)
     if errors:
         raise TopologyValidationError(errors)
     errors = _graph_errors(entry, index, grouped)
@@ -238,6 +246,38 @@ def _condition_examples(conditions: list[dict[str, Any]], definition: dict[str, 
     states.extend({"state": "known", "assertion_status": assertion, "value": value}
                   for assertion, values in known.items() if assertion in allowed for value in values)
     return states
+
+
+def _resolve_priority_ties(
+    node_id: str, conditions: list[dict[str, Any]], catalog: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reorder equal priorities only when all their possible orders route identically."""
+    by_concept = defaultdict(list)
+    for rule in conditions:
+        by_concept[rule["concept_id"]].append(rule)
+    examples = {concept: _condition_examples(rules, catalog.get(concept, {})) for concept, rules in by_concept.items()}
+    remaining = {concept: set(range(len(states))) for concept, states in examples.items()}
+    for priority, tier in groupby(conditions, key=lambda rule: rule["priority"]):
+        matches = []
+        for rule in tier:
+            concept = rule["concept_id"]
+            hits = {index for index in remaining[concept] if _condition_matches(rule, examples[concept][index])}
+            if hits:
+                matches.append((rule, concept, hits))
+        for (first, first_concept, left), (second, second_concept, right) in combinations(matches, 2):
+            if first["to_node_id"] == second["to_node_id"]:
+                continue
+            if first_concept != second_concept or left & right:
+                targets = "、".join(rule["to_node_id"] or "结束模拟" for rule in (first, second))
+                raise TopologyValidationError([
+                    f"节点 {node_id} 的优先级 {priority} 有条件可同时匹配，去向为 {targets}。请明确先匹配哪条条件。",
+                ])
+        # An answer reaches the next tier only when it misses every rule in this one.
+        for _, concept, hits in matches:
+            remaining[concept].difference_update(hits)
+        if any(not states for states in remaining.values()):
+            break
+    return [{**rule, "priority": position} for position, rule in enumerate(conditions, 1)]
 
 
 def branch_examples(topology: dict[str, Any], concept_catalog: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:

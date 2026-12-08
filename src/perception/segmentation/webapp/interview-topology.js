@@ -414,6 +414,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     const sourceScope = typeof excerpts === 'number'
       ? `（来自 ${excerpts} 份录音、${modelSuggestion.excerpt_encounter_count} 次问诊）` : '';
     const adjusted = modelSuggestion?.adjusted_conditions?.length || 0;
+    const adjustedPriorities = modelSuggestion?.adjusted_priorities?.length || 0;
     suggestionSummary.textContent = modelSuggestion ? [
       modelSuggestion.model,
       `匹配 ${modelSuggestion.observed_encounter_count} 次问诊`,
@@ -422,6 +423,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       ...(modelSuggestion.default_route_source === 'sop_order' ? ['兜底按 SOP 顺序生成'] : []),
       ...(modelSuggestion.branch_method === 'followup_selection' ? ['模型从补问候选中筛选分支'] : []),
       ...(adjusted ? [`生成时规范 ${adjusted} 条肯否条件`] : []),
+      ...(adjustedPriorities ? [`${adjustedPriorities} 条规则的优先级已重排`] : []),
     ].join(' · ') : '';
     const errors = $('topologyErrors');
     errors.replaceChildren(...(preview ? [] : (record?.validation_errors || [])).map((message) => {

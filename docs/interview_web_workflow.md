@@ -80,6 +80,8 @@ printf '材料文件 %s\n' "$PACKET"
 
 Qwen 基线未通过校验时，可运行 `baseline --packet "$PACKET" --retry-invalid`，沿用原材料并归档先前的失败结果。重试请模型只提议回答条件，程序沿 SOP 节点顺序生成兜底，最后一个节点的兜底为 `null`。条件分支继续按同一套规则校验目标节点、字段和可达性。对照结果会标明兜底来源。如果模型把 `present` 或 `absent` 填进 `state`，系统将字段目录支持的明确肯否条件规范到 `assertion_status` 并记录调整。
 
+模型草案出现同优先级条件时，系统先检查较早规则筛选后剩下的回答。能安全排序的条件保留原有优先顺序并重新编号，调整记录随草案保存。同一个回答可能同时命中条件且去向不同，则要求模型明确先后。
+
 对照方交回的 JSON 须包含 `input_revision` 和 `topology`。`topology` 使用工作台的入口和规则格式。可在 `test_cases` 中给出虚构场景，每项包含 `case_id` 和 `states`。`states` 是标准字段状态列表，每项填写 `concept_id` 和 `state`。已知字段同时填写 `assertion_status` 和 `value`。
 
 ```bash

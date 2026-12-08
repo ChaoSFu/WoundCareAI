@@ -146,6 +146,25 @@ class InterviewTopologyTests(unittest.TestCase):
         with self.assertRaisesRegex(TopologyValidationError, "重复条件"):
             self.validate()
 
+    def test_priority_ties_can_be_resolved_when_they_have_the_same_destination(self) -> None:
+        rules = [fallback("Q01", "Q02"), fallback("Q02", "Q03"), fallback("Q03", None),
+                 condition("state", "known", "Q03", 2), condition("value", True, "Q03", 2)]
+        topology = normalize_topology({"entry_node_id": "Q01", "rules": rules}, NODES, CATALOG, resolve_priority_ties=True)
+        self.assertEqual([rule["priority"] for rule in topology["rules"][:2]], [1, 2])
+
+    def test_priority_tie_checks_only_states_that_missed_earlier_rules(self) -> None:
+        rules = [fallback("Q01", "Q02"), fallback("Q02", "Q03"), fallback("Q03", None),
+                 condition("state", "known", "Q02", 2), condition("assertion_status", "present", "Q03", 2)]
+        topology = {"entry_node_id": "Q01", "rules": rules}
+        with self.assertRaisesRegex(TopologyValidationError, "优先级 2 有条件可同时匹配"):
+            normalize_topology(topology, NODES, CATALOG, resolve_priority_ties=True)
+        rules.append(condition("value", True, "Q03", 1))
+        normalized = normalize_topology(topology, NODES, CATALOG, resolve_priority_ties=True)
+        self.assertEqual([rule["priority"] for rule in normalized["rules"][:3]], [1, 2, 3])
+        self.assertEqual("Q03", choose_transition(normalized, "Q01", [{
+            "concept_id": "demo.reported", "state": "known", "assertion_status": "present", "value": True,
+        }])["to_node_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

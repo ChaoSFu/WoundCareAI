@@ -274,6 +274,8 @@ class InterviewTopologyWorkflowTests(TestCase):
                 rule["to_node_id"] = "Q12"
         condition = next(rule for rule in corrected["rules"] if rule["field"] != "default")
         condition["field"] = "state"
+        corrected["rules"].append({**condition, "field": "assertion_status", "value": "absent", "to_node_id": "Q02",
+                                   "reason": "合成对照的明确否定分支"})
         invalid = deepcopy(corrected)
         next(rule for rule in invalid["rules"] if rule["field"] != "default")["value"] = "affirmative"
         cli = ["--project-root", str(self.project)]
@@ -309,6 +311,10 @@ class InterviewTopologyWorkflowTests(TestCase):
         self.assertEqual(saved["default_route_source"], "sop_order")
         self.assertEqual(saved["adjusted_conditions"][0]["value"], "present")
         self.assertEqual(saved["topology"]["rules"][0]["field"], "assertion_status")
+        self.assertEqual(saved["adjusted_priorities"], [{
+            "rule_number": 2, "from_node_id": "Q01", "original_priority": 1, "normalized_priority": 2,
+        }])
+        self.assertEqual(saved["notes"][0]["rule"]["priority"], 2)
         archives = list(packet_path.parent.glob("qwen_topology_failed_*.json"))
         self.assertEqual(len(archives), 1)
         self.assertEqual(json.loads(archives[0].read_text(encoding="utf-8")), failed)
@@ -316,11 +322,32 @@ class InterviewTopologyWorkflowTests(TestCase):
         preview = self.service.preview_topology_baseline(self.batch, current["editing_revision"])
         self.assertEqual(preview["topology"], saved["topology"])
         self.assertEqual(preview["model_suggestion"]["source"], "qwen_baseline")
+        self.assertEqual(preview["model_suggestion"]["adjusted_priorities"], saved["adjusted_priorities"])
         self.assertEqual(self.service.get_topology(self.batch), current)
         with redirect_stdout(StringIO()) as output:
             self.assertEqual(topology_comparison.main([*cli, "inspect", "--packet", str(packet_path)]), 0)
         self.assertIn("候选 3 个 · 拓扑纳入 3 个", output.getvalue())
         self.assertIn("模型输入 0 组脱敏摘录", output.getvalue())
+
+    def test_q07_overlapping_priorities_require_model_to_choose_order(self) -> None:
+        for number, node in enumerate(self.draft["nodes"], 7):
+            node["question_id"] = f"Q{number:02d}"
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        broad = {"from_node_id": "Q07", "field": "state", "operator": "eq", "concept_id": "history.diabetes",
+                 "value": "known", "priority": 1, "to_node_id": "Q08"}
+        narrow = {**broad, "field": "assertion_status", "value": "absent", "to_node_id": "Q09"}
+        first = {"branches": [broad, narrow]}
+        repaired = {"branches": [{**broad, "priority": 2}, narrow]}
+        with patch("src.perception.segmentation.interview_workflow.local_chat", side_effect=[first, repaired]) as model:
+            suggestion = self.service.suggest_topology(self.batch, current["editing_revision"])
+        self.assertEqual(model.call_count, 2)
+        self.assertIn("节点 Q07 的优先级 1 有条件可同时匹配", model.call_args.args[2][-1]["content"])
+        self.assertEqual(suggestion["model_suggestion"]["adjusted_priorities"], [])
+        self.assertEqual(suggestion["topology"]["rules"][0]["value"], "absent")
+        self.assertEqual(choose_transition(suggestion["topology"], "Q07", [{
+            "concept_id": "history.diabetes", "state": "known", "assertion_status": "absent", "value": False,
+        }])["to_node_id"], "Q09")
 
     def test_model_selects_followup_and_shows_rule_engine_examples(self) -> None:
         self.draft["nodes"][1].update(candidate_question="如果有这段病史，当时是怎么了解到的？",

@@ -91,8 +91,10 @@ def inspect_packet(args: argparse.Namespace) -> None:
         baseline = read_json(baseline_path)
         if baseline.get("status") == "valid":
             route = " · 兜底按 SOP 顺序生成" if baseline.get("default_route_source") == "sop_order" else ""
+            priorities = len(baseline.get("adjusted_priorities", []))
+            priority_info = f" · {priorities} 条规则的优先级已重排" if priorities else ""
             print(f"Qwen 草案 · {len(baseline['branch_node_ids'])} 个可分流节点 · "
-                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范{route}")
+                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范{priority_info}{route}")
         else:
             print(f"Qwen 草案未通过校验 · {baseline.get('error', '无详细原因')}")
 
@@ -124,8 +126,10 @@ def generate_baseline(packet: dict[str, Any], model: str, base_url: str, *, retr
     else:
         baseline.update(status="valid", topology=topology, notes=notes, branch_node_ids=branches, **generation)
         route = " · 兜底按 SOP 顺序生成" if generation["default_route_source"] == "sop_order" else ""
+        priorities = len(generation["adjusted_priorities"])
+        priority_info = f" · {priorities} 条规则的优先级已重排" if priorities else ""
         print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点 · "
-              f"{len(generation['adjusted_conditions'])} 条条件字段已规范{route}", file=sys.stderr)
+              f"{len(generation['adjusted_conditions'])} 条条件字段已规范{priority_info}{route}", file=sys.stderr)
     return baseline
 
 

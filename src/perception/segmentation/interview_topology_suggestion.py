@@ -234,7 +234,8 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
             "每个节点恰有一条兜底，且入口可达所有节点。任何路径均须无环。"
             "起点和目标逐字使用 sop_nodes 中的 question_id，编号可能跳号。结束模拟时 to_node_id 写 JSON null。"
             "兜底用 field=default、operator=always，concept_id、value、priority 均为 null。"
-            "条件用 operator=eq，priority 为同节点内互异的正整数。field=state 的值可用 "
+            "条件用 operator=eq，priority 为同节点内互异的正整数。多条条件可同时命中时，把应先执行的规则设为较小的数字。"
+            "field=state 的值可用 "
             f"{', '.join(FIELD_STATES)}。fields.allowed_states 列出各字段可记录的事实断言。"
             "用 field=assertion_status、value=present 表示明确肯定。用 field=assertion_status、value=absent 表示明确否定。"
             "不知道用 field=state、value=unknown，未采到用 field=state、value=missing。"
@@ -288,7 +289,7 @@ def normalize_topology_suggestion(
                     "original_field": "state", "normalized_field": "assertion_status",
                 })
         result = {**result, "rules": rules}
-    topology = normalize_topology(result, nodes, concepts)
+    topology = normalize_topology(result, nodes, concepts, resolve_priority_ties=True)
     examples = branch_examples(topology, concepts)
     if require_branches and not examples:
         raise TopologyValidationError([
@@ -296,10 +297,18 @@ def normalize_topology_suggestion(
         ])
     references = {record["source_id"]: record for record in sources}
     fields = {node["question_id"]: set(node["concept_ids"]) for node in nodes}
+    by_condition = {rule_key({**rule, "priority": None}): rule for rule in topology["rules"]}
     notes = {}
-    for rule in result["rules"]:
-        reason = rule.get("reason")
-        ids = rule.get("evidence_ids")
+    adjusted_priorities = []
+    for number, proposed in enumerate(result["rules"], 1):
+        rule = by_condition[rule_key({**proposed, "priority": None})]
+        if rule["priority"] != proposed.get("priority"):
+            adjusted_priorities.append({
+                "rule_number": number, "from_node_id": rule["from_node_id"],
+                "original_priority": proposed["priority"], "normalized_priority": rule["priority"],
+            })
+        reason = proposed.get("reason")
+        ids = proposed.get("evidence_ids")
         endpoints = {rule["from_node_id"], rule["to_node_id"]}
         related_fields = fields[rule["from_node_id"]] | fields.get(rule["to_node_id"], set())
         evidence = []
@@ -318,7 +327,8 @@ def normalize_topology_suggestion(
                           "reason": reason.strip()[:300] if isinstance(reason, str) else "",
                           "sources": evidence}
     return topology, list(notes.values()), list(examples), {
-        "default_route_source": default_route_source, "adjusted_conditions": adjusted_conditions, "branch_examples": examples,
+        "default_route_source": default_route_source, "adjusted_conditions": adjusted_conditions,
+        "adjusted_priorities": adjusted_priorities, "branch_examples": examples,
     }
 
 
@@ -402,6 +412,7 @@ def _condition_only_messages(
         "\n\n本轮以这里的输出格式为准。程序建立入口和兜底，默认问序为 "
         f"{order} → 结束。仅返回 JSON 对象 {{\"branches\": [...]}}，数组内填写基于回答的条件分支。"
         "每项提供 from_node_id、to_node_id、concept_id、field、operator、value、priority、reason 和 evidence_ids。"
+        "同一起点的 priority 从 1 起按先后填写。遇到可同时命中的条件，要明确哪条优先。"
         "源和目标沿用上面列出的真实编号，跳号保留。条件目标可用更靠后的节点，明确结束时用 JSON null。"
         "每个条件应改变下一步，优先处理有证据的可选补问。保留通用采集。"
         "明确肯定和否定分别用 assertion_status=present 和 assertion_status=absent。"
