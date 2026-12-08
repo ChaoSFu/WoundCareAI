@@ -381,11 +381,28 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
             : review && record.status === 'approved' ? `已批准用于管理员沙盒${review}`
               : record.status === 'stale' ? '原批准版本已失效，请按当前草案复核并批准分支。'
                 : '条件分支按优先级匹配。图中的「结束模拟」仅结束当前测试会话。');
+    const nodeCoverage = record?.node_coverage;
+    const coverageNote = $('topologyNodeCoverage');
+    coverageNote.hidden = !nodeCoverage?.candidate_count;
+    const excluded = nodeCoverage?.excluded_nodes?.map((node) => `${node.question_id}（${node.reason}）`).join('、');
+    coverageNote.textContent = nodeCoverage?.candidate_count ? [
+      record.sop_version ? `SOP ${record.sop_version}` : '当前 SOP',
+      `候选 ${nodeCoverage.candidate_count} 个`, `拓扑纳入 ${nodeCoverage.included_count} 个`,
+      ...(excluded ? [`未纳入 ${excluded}`] : []),
+    ].join(' · ') : '';
     const suggestionSummary = $('topologySuggestionSummary');
     suggestionSummary.hidden = !modelSuggestion;
-    suggestionSummary.textContent = modelSuggestion
-      ? `${modelSuggestion.model} · 匹配 ${modelSuggestion.observed_encounter_count} 次问诊 · ${modelSuggestion.transcript_excerpt_count} 条脱敏片段 · RAG ${modelSuggestion.knowledge_chunk_count} 条`
-      : '';
+    const excerpts = modelSuggestion?.excerpt_recording_count;
+    const sourceScope = typeof excerpts === 'number'
+      ? `（来自 ${excerpts} 份录音、${modelSuggestion.excerpt_encounter_count} 次问诊）` : '';
+    const adjusted = modelSuggestion?.adjusted_conditions?.length || 0;
+    suggestionSummary.textContent = modelSuggestion ? [
+      modelSuggestion.model,
+      `匹配 ${modelSuggestion.observed_encounter_count} 次问诊`,
+      `模型输入 ${modelSuggestion.transcript_excerpt_count} 组脱敏摘录${sourceScope}`,
+      `RAG 纳入 ${modelSuggestion.knowledge_chunk_count} 条`,
+      ...(adjusted ? [`生成时规范 ${adjusted} 条肯否条件`] : []),
+    ].join(' · ') : '';
     const errors = $('topologyErrors');
     errors.replaceChildren(...(preview ? [] : (record?.validation_errors || [])).map((message) => {
       const item = document.createElement('li');

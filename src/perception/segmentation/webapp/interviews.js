@@ -1,4 +1,4 @@
-import { createTopologyEditor } from './interview-topology.js?v=interview-topology-branches-1';
+import { createTopologyEditor } from './interview-topology.js?v=interview-topology-coverage-1';
 
 const $ = (id) => document.getElementById(id);
 

@@ -72,6 +72,10 @@ printf '材料文件 %s\n' "$PACKET"
 
 在本地用 SCP 下载命令打印的材料路径，保留原文件作为本轮输入。`baseline` 使用同一份输入和工作台的生成与校验逻辑，在同目录记录本机 Qwen 结果。Qwen 两次尝试后仍只有串行去向时，对照会保留该串行图供回放，并记录分流校验结果。
 
+用 `inspect --packet "$PACKET"` 查看草案修订、纳入的问题编号、未纳入原因和摘录覆盖。问题编号允许跳号。批次录音数、匹配问诊次数和实际送入模型的摘录组数各有独立口径。把 `topology_input.json` 给对照方，Qwen 的 `qwen_topology.json` 留在服务器即可。
+
+Qwen 基线未通过校验时，可运行 `baseline --packet "$PACKET" --retry-invalid`，沿用原材料并归档先前的失败结果。如果模型把 `present` 或 `absent` 填进 `state`，两份草案的导入使用同一套校验，将字段目录支持的明确肯否条件规范到 `assertion_status` 并记录调整。
+
 对照方交回的 JSON 须包含 `input_revision` 和 `topology`。`topology` 使用工作台的入口和规则格式。可在 `test_cases` 中给出虚构场景，每项包含 `case_id` 和 `states`。`states` 是标准字段状态列表，每项填写 `concept_id` 和 `state`。已知字段同时填写 `assertion_status` 和 `value`。
 
 ```bash

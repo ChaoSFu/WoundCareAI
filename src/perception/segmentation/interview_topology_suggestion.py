@@ -188,10 +188,13 @@ def topology_suggestion_context(
                 seen.add(identity)
                 sources.append(source)
 
+    excerpts = [source for source in sources if source["kind"] == "transcript"]
     return inputs, {
         "recording_count": len(transcripts),
         "observed_encounter_count": len(positions_by_encounter),
-        "transcript_excerpt_count": len(seen),
+        "transcript_excerpt_count": len(excerpts),
+        "excerpt_recording_count": len({source["demo_id"] for source in excerpts}),
+        "excerpt_encounter_count": len({(source["demo_id"], source["encounter_id"]) for source in excerpts}),
         "knowledge_chunk_count": sum(source["kind"] == "knowledge" for source in sources),
     }
 
@@ -211,8 +214,10 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
             "每个节点恰有一条兜底，且入口可达所有节点。任何路径均须无环，并可用 null 结束模拟。"
             "兜底用 field=default、operator=always，concept_id、value、priority 均为 null。"
             "条件用 operator=eq，priority 为同节点内互异的正整数。field=state 的值可用 "
-            f"{', '.join(FIELD_STATES)}。"
-            "field=assertion_status 仅用 present 或 absent。field=value 须为与字段类型一致的精确值。"
+            f"{', '.join(FIELD_STATES)}。fields.allowed_states 列出各字段可记录的事实断言。"
+            "用 field=assertion_status、value=present 表示明确肯定。用 field=assertion_status、value=absent 表示明确否定。"
+            "不知道用 field=state、value=unknown，未采到用 field=state、value=missing。"
+            "field=value 须为与字段类型一致的精确值。"
             "自由文本只有完全一致才命中。优先用明确断言、已知或未知等状态，避免用整句作精确匹配。"
             "明确否定、未知和未问到应分别处理。具体条件优先于宽泛条件，只保留有意义的分支。"
             "用简短 reason 说明分支理由，evidence_ids 仅填输入 sources 中的 ID。"
@@ -231,9 +236,26 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
 
 def normalize_topology_suggestion(
     result: Any, nodes: list[dict[str, Any]], concepts: list[dict[str, Any]], sources: list[dict[str, Any]],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
-    if isinstance(result, dict) and isinstance(result.get("rules"), list) and len(result["rules"]) > 500:
-        raise TopologyValidationError(["模型给出的分支过多，请保留有明确用途的规则。"])
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    adjusted_conditions = []
+    if isinstance(result, dict) and isinstance(result.get("rules"), list):
+        if len(result["rules"]) > 500:
+            raise TopologyValidationError(["模型给出的分支过多，请保留有明确用途的规则。"])
+        rules = list(result["rules"])
+        definitions = {concept["concept_id"]: concept for concept in concepts}
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, dict) or rule.get("field") != "state" or rule.get("value") not in KNOWN_ASSERTIONS:
+                continue
+            concept_id = rule.get("concept_id")
+            definition = definitions.get(concept_id, {}) if isinstance(concept_id, str) else {}
+            if rule["value"] in definition.get("allowed_states", KNOWN_ASSERTIONS):
+                # These two values already express an explicit assertion in the source schema.
+                rules[index] = {**rule, "field": "assertion_status"}
+                adjusted_conditions.append({
+                    "rule_number": index + 1, "from_node_id": rule.get("from_node_id"), "value": rule["value"],
+                    "original_field": "state", "normalized_field": "assertion_status",
+                })
+        result = {**result, "rules": rules}
     topology = normalize_topology(result, nodes, concepts)
     branch_node_ids = branching_nodes(topology, concepts)
     if not branch_node_ids:
@@ -263,22 +285,23 @@ def normalize_topology_suggestion(
             notes[key] = {"rule": {field: rule.get(field) for field in RULE_KEYS},
                           "reason": reason.strip()[:300] if isinstance(reason, str) else "",
                           "sources": evidence}
-    return topology, list(notes.values()), branch_node_ids
+    return topology, list(notes.values()), branch_node_ids, adjusted_conditions
 
 
 def request_topology_suggestion(
     messages: list[dict[str, str]], nodes: list[dict[str, Any]], concepts: list[dict[str, Any]],
     sources: list[dict[str, Any]], request: Callable[[list[dict[str, str]]], Any],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], int]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], list[dict[str, Any]], int]:
     messages = list(messages)
     result = None
     for attempt in (1, 2):
         try:
             result = request(messages)
-            topology, notes, branch_nodes = normalize_topology_suggestion(result, nodes, concepts, sources)
+            topology, notes, branch_nodes, adjusted = normalize_topology_suggestion(result, nodes, concepts, sources)
         except (LLMOutputError, TopologyValidationError) as exc:
             if attempt == 2:
                 raise TopologySuggestionError(f"模型未生成可校验的拓扑草案。{exc}", result) from exc
-            messages.append({"role": "user", "content": f"请按原要求重新返回完整 JSON，并修复以下问题。{str(exc)[:500]}"})
+            guidance = "明确肯定/否定用 assertion_status 的 present/absent。采集状态用 state。"
+            messages.append({"role": "user", "content": f"请重新返回完整 JSON。{guidance}{str(exc)[:500]}"})
         else:
-            return topology, notes, branch_nodes, attempt
+            return topology, notes, branch_nodes, adjusted, attempt

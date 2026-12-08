@@ -80,7 +80,7 @@ def _rule_errors(
         errors.append(f"{label}只可引用起点节点采集的字段。")
         return errors
     if field == "state" and value not in FIELD_STATES:
-        errors.append(f"{label}的字段状态无效。")
+        errors.append(f"{label}的字段状态无效。可用状态为 {', '.join(FIELD_STATES)}。")
     if field == "assertion_status" and value not in KNOWN_ASSERTIONS:
         errors.append(f"{label}的明确断言仅支持肯定或否定。")
     if field == "value":

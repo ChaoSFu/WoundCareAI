@@ -643,11 +643,9 @@ class InterviewWorkflowService:
         concepts = sop.get("concepts", [])
         candidate = sop.get("candidate")
         nodes = []
+        excluded_nodes = []
         if isinstance(candidate, dict):
-            try:
-                nodes = self._simulation_question_snapshot(candidate)["nodes"]
-            except ValueError:
-                pass
+            nodes, excluded_nodes = self._select_sop_nodes(candidate)
         candidate_revision = _json_revision([sop.get("review_revision"), nodes, concepts]) if isinstance(candidate, dict) else None
         default_topology = {
             "entry_node_id": nodes[0]["question_id"] if nodes else None,
@@ -686,6 +684,11 @@ class InterviewWorkflowService:
             "editing_revision": _json_revision([record and record["revision"], candidate_revision, stale_reason]),
             "candidate_revision": candidate_revision,
             "sop_version": candidate.get("version") if isinstance(candidate, dict) else None,
+            "node_coverage": {
+                "candidate_count": len(nodes) + len(excluded_nodes),
+                "included_count": len(nodes),
+                "excluded_nodes": excluded_nodes,
+            },
             "topology_revision": record["revision"] if record else None,
             "reviewer": record.get("reviewer") if record else None,
             "reviewed_at": record.get("reviewed_at") if record else None,
@@ -726,7 +729,7 @@ class InterviewWorkflowService:
         inputs, counts = topology_suggestion_context(
             nodes, candidate["nodes"], observations, transcripts, concepts, retrieved,
         )
-        return current, inputs, counts
+        return current, inputs, {"batch_recording_count": len(rows), **counts}
 
     def suggest_topology(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
         if expected_revision is None:
@@ -736,12 +739,13 @@ class InterviewWorkflowService:
         path = root / SOP_TOPOLOGY
         base_url, model = self._llm_settings()
         with self._llm_lock:
-            topology, notes, branch_node_ids, attempts = request_topology_suggestion(
+            topology, notes, branch_node_ids, adjusted, attempts = request_topology_suggestion(
                 topology_suggestion_messages(inputs), current["nodes"], current["concepts"], inputs["sources"],
                 lambda messages: local_chat(base_url, model, messages, 120, 5000),
             )
         proposal = {"suggestion_id": uuid.uuid4().hex, "model": model, "generated_at": _now(),
-                    "candidate_revision": current["candidate_revision"], "notes": notes, "attempts": attempts, **counts}
+                    "candidate_revision": current["candidate_revision"], "notes": notes, "attempts": attempts,
+                    "adjusted_conditions": adjusted, **counts}
         with session_write_lock(path):
             latest = self.get_topology(batch_id)
             if latest["editing_revision"] != expected_revision:
@@ -1293,16 +1297,25 @@ class InterviewWorkflowService:
         _atomic_private_write(path, json.dumps(session, ensure_ascii=False, indent=2) + "\n")
 
     @staticmethod
-    def _simulation_question_snapshot(candidate: dict[str, Any]) -> dict[str, Any]:
+    def _select_sop_nodes(candidate: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         nodes = []
-        for node in candidate.get("nodes", []):
-            if len(nodes) >= 200:
-                break
-            if not isinstance(node, dict) or node.get("review", {}).get("decision") == "reject":
+        excluded = []
+        for position, node in enumerate(candidate.get("nodes", []), 1):
+            if not isinstance(node, dict):
+                excluded.append({"question_id": f"第 {position} 项", "reason": "节点格式异常"})
                 continue
             question_id = str(node.get("question_id") or "").strip()
             question = str(node.get("candidate_question") or "").strip()[:1500]
-            if not question_id or not question:
+            if node.get("review", {}).get("decision") == "reject":
+                reason = "已驳回"
+            elif not question_id or not question:
+                reason = "缺少编号或候选问法"
+            elif len(nodes) >= 200:
+                reason = "超出节点上限"
+            else:
+                reason = ""
+            if reason:
+                excluded.append({"question_id": question_id or f"第 {position} 项", "reason": reason})
                 continue
             concepts = node.get("concept_ids") if isinstance(node.get("concept_ids"), list) else []
             nodes.append({
@@ -1320,6 +1333,11 @@ class InterviewWorkflowService:
                 "next_step_hypothesis": str(node.get("next_step_hypothesis") or "unknown"),
                 "review_decision": str(node.get("review", {}).get("decision") or "pending"),
             })
+        return nodes, excluded
+
+    @staticmethod
+    def _simulation_question_snapshot(candidate: dict[str, Any]) -> dict[str, Any]:
+        nodes, _ = InterviewWorkflowService._select_sop_nodes(candidate)
         if not nodes:
             raise ValueError("当前 SOP 没有可用于模拟的问诊节点。")
         return {

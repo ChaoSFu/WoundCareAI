@@ -9,7 +9,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from uuid import uuid4
 
 
@@ -18,9 +18,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.interviews.offline_sop_pipeline import (
-    PipelineError, batch_root, local_chat, now_iso, read_json, write_json_once,
+    PipelineError, batch_root, local_chat, now_iso, read_json, write_json, write_json_once,
 )
-from src.perception.segmentation.interview_simulation_state import valid_fact_value
+from src.perception.segmentation.interview_simulation_state import session_write_lock, valid_fact_value
 from src.perception.segmentation.interview_topology import (
     FIELD_STATES, KNOWN_ASSERTIONS, TopologyValidationError, branching_nodes, choose_transition, normalize_topology,
 )
@@ -38,6 +38,21 @@ def input_revision(material: dict[str, Any]) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def print_coverage(packet: dict[str, Any], node_coverage: dict[str, Any] | None, stream: TextIO) -> None:
+    counts = packet["counts"]
+    nodes = packet["inputs"]["sop_nodes"]
+    excerpts = [source for source in packet["inputs"]["sources"] if source["kind"] == "transcript"]
+    candidates = f" · 候选 {node_coverage['candidate_count']} 个" if node_coverage else ""
+    batch_recordings = f"批次 {counts['batch_recording_count']} 份录音 · " if "batch_recording_count" in counts else ""
+    print(f"SOP {packet['sop_version'] or '版本未标注'}{candidates} · 拓扑纳入 {len(nodes)} 个", file=stream)
+    print(f"{batch_recordings}{counts['recording_count']} 份复核通过的脱敏稿用于匹配 · "
+          f"匹配 {counts['observed_encounter_count']} 次问诊", file=stream)
+    recordings = {source["demo_id"] for source in excerpts}
+    encounters = {(source["demo_id"], source["encounter_id"]) for source in excerpts}
+    print(f"模型输入 {len(excerpts)} 组脱敏摘录（来自 {len(recordings)} 份录音、{len(encounters)} 次问诊） · "
+          f"纳入 {counts['knowledge_chunk_count']} 条已审核知识片段", file=stream)
+
+
 def export_packet(args: argparse.Namespace) -> None:
     service = InterviewWorkflowService(args.project_root)
     current, inputs, counts = service.prepare_topology_suggestion(args.batch_id)
@@ -46,13 +61,13 @@ def export_packet(args: argparse.Namespace) -> None:
     packet = {
         "schema_version": 1, "batch_id": args.batch_id, "sop_version": current["sop_version"],
         "candidate_revision": current["candidate_revision"], "counts": counts,
+        "node_coverage": current["node_coverage"],
         "system_prompt": topology_suggestion_messages(inputs)[0]["content"], "inputs": inputs,
     }
     packet["input_revision"] = input_revision(packet)
     path = batch_root(args.batch_id, args.project_root).resolve() / COMPARISONS / uuid4().hex / "topology_input.json"
     write_json_once(path, packet)
-    print(f"{len(inputs['sop_nodes'])} 个节点 · {counts['transcript_excerpt_count']} 组脱敏摘录 · "
-          f"{counts['knowledge_chunk_count']} 条已审核知识", file=sys.stderr)
+    print_coverage(packet, packet["node_coverage"], sys.stderr)
     print(path)
 
 
@@ -69,23 +84,42 @@ def read_packet(path: Path, project_root: Path) -> dict[str, Any]:
     return packet
 
 
-def run_baseline(args: argparse.Namespace) -> None:
+def inspect_packet(args: argparse.Namespace) -> None:
     packet = read_packet(args.packet, args.project_root)
+    current = InterviewWorkflowService(args.project_root).get_topology(packet["batch_id"])
+    same_revision = packet["candidate_revision"] == current["candidate_revision"]
+    coverage = packet.get("node_coverage") or (current["node_coverage"] if same_revision else None)
+    print_coverage(packet, coverage, sys.stdout)
+    print("纳入编号 " + "、".join(node["question_id"] for node in packet["inputs"]["sop_nodes"]))
+    if coverage and coverage["excluded_nodes"]:
+        print("未纳入 " + "、".join(f"{node['question_id']}（{node['reason']}）" for node in coverage["excluded_nodes"]))
+    if same_revision:
+        print("材料对应服务器当前草案。")
+    else:
+        live_coverage = current["node_coverage"]
+        print(f"材料来自先前的 SOP 修订。当前草案 {current['sop_version'] or '版本未标注'} · "
+              f"候选 {live_coverage['candidate_count']} 个 · 拓扑纳入 {live_coverage['included_count']} 个")
+    baseline_path = args.packet.with_name("qwen_topology.json")
+    if baseline_path.is_file():
+        baseline = read_json(baseline_path)
+        if baseline.get("status") == "valid":
+            print(f"Qwen 草案 · {len(baseline['branch_node_ids'])} 个可分流节点 · "
+                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范")
+        else:
+            print(f"Qwen 草案未通过校验 · {baseline.get('error', '无详细原因')}")
+
+
+def generate_baseline(packet: dict[str, Any], model: str, base_url: str) -> dict[str, Any]:
     inputs = packet["inputs"]
     messages = [
         {"role": "system", "content": packet["system_prompt"]},
         {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)},
     ]
-    path = args.packet.with_name("qwen_topology.json")
-    if path.exists():
-        print("复用本轮已记录的 Qwen 结果。", file=sys.stderr)
-        print(path)
-        return
-    baseline = {"input_revision": packet["input_revision"], "model": args.model, "generated_at": now_iso()}
+    baseline = {"input_revision": packet["input_revision"], "model": model, "generated_at": now_iso()}
     try:
-        topology, notes, branches, attempts = request_topology_suggestion(
+        topology, notes, branches, adjusted, attempts = request_topology_suggestion(
             messages, inputs["sop_nodes"], inputs["fields"], inputs["sources"],
-            lambda prompt: local_chat(args.llm_base_url, args.model, prompt, 120, 5000),
+            lambda prompt: local_chat(base_url, model, prompt, 120, 5000),
         )
     except TopologySuggestionError as exc:
         baseline.update(status="invalid", attempts=2, error=str(exc))
@@ -97,9 +131,32 @@ def run_baseline(args: argparse.Namespace) -> None:
             baseline.update(topology=topology, branch_node_ids=branching_nodes(topology, inputs["fields"]))
         print(str(exc), file=sys.stderr)
     else:
-        baseline.update(status="valid", attempts=attempts, topology=topology, notes=notes, branch_node_ids=branches)
-        print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点", file=sys.stderr)
-    write_json_once(path, baseline)
+        baseline.update(status="valid", attempts=attempts, topology=topology, notes=notes,
+                        branch_node_ids=branches, adjusted_conditions=adjusted)
+        print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点 · {len(adjusted)} 条条件字段已规范", file=sys.stderr)
+    return baseline
+
+
+def run_baseline(args: argparse.Namespace) -> None:
+    packet = read_packet(args.packet, args.project_root)
+    path = args.packet.with_name("qwen_topology.json")
+    with session_write_lock(path):
+        previous = read_json(path) if path.is_file() else None
+        if previous is not None:
+            if previous.get("input_revision") != packet["input_revision"]:
+                raise PipelineError("已存 Qwen 结果与材料指纹不一致。")
+            if previous.get("status") != "invalid" or not args.retry_invalid:
+                print("复用本轮已记录的 Qwen 结果。", file=sys.stderr)
+                print(path)
+                return
+        baseline = generate_baseline(packet, args.model, args.llm_base_url)
+        if previous is None:
+            write_json_once(path, baseline)
+        else:
+            history = path.with_name(f"qwen_topology_failed_{uuid4().hex}.json")
+            write_json_once(history, previous)
+            write_json(path, baseline)
+            print(f"上次失败记录 {history}", file=sys.stderr)
     print(path)
 
 
@@ -150,7 +207,7 @@ def import_comparison(args: argparse.Namespace) -> None:
     if any(not isinstance(result, dict) or result.get("input_revision") != packet["input_revision"]
            for result in (baseline, candidate)):
         raise PipelineError("两份草案须对应同一份导出的材料。")
-    topology, notes, branches = normalize_topology_suggestion(
+    topology, notes, branches, adjusted = normalize_topology_suggestion(
         candidate.get("topology"), inputs["sop_nodes"], inputs["fields"], inputs["sources"],
     )
     reference = baseline.get("topology")
@@ -163,7 +220,7 @@ def import_comparison(args: argparse.Namespace) -> None:
     result = {
         "schema_version": 1, "batch_id": packet["batch_id"], "sop_version": packet["sop_version"],
         "input_revision": packet["input_revision"], "compared_at": now_iso(), "qwen": baseline,
-        "codex": {"topology": topology, "notes": notes, "branch_node_ids": branches},
+        "codex": {"topology": topology, "notes": notes, "branch_node_ids": branches, "adjusted_conditions": adjusted},
         "cases": cases,
     }
     path = args.packet.with_name("topology_comparison.json")
@@ -186,10 +243,14 @@ def main(argv: list[str] | None = None) -> int:
     export = subcommands.add_parser("export", help="冻结可用于对照的拓扑输入")
     export.add_argument("--batch-id", required=True)
     export.set_defaults(run=export_packet)
+    inspect = subcommands.add_parser("inspect", help="核对材料版本、节点覆盖和 Qwen 校验结果")
+    inspect.add_argument("--packet", required=True, type=Path)
+    inspect.set_defaults(run=inspect_packet)
     baseline = subcommands.add_parser("baseline", help="用同一份输入运行本机 Qwen")
     baseline.add_argument("--packet", required=True, type=Path)
     baseline.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or "http://127.0.0.1:8001/v1")
     baseline.add_argument("--model", default=os.environ.get("WOUNDCARE_LLM_MODEL") or "qwen-vl-wound")
+    baseline.add_argument("--retry-invalid", action="store_true", help="用同一份材料重试并归档先前失败结果")
     baseline.set_defaults(run=run_baseline)
     comparison = subcommands.add_parser("import", help="导入对照草案并比较两份路径")
     comparison.add_argument("--packet", required=True, type=Path)

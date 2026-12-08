@@ -14,7 +14,7 @@ from scripts.interviews import topology_comparison
 from scripts.interviews.offline_sop_pipeline import save_manifest, write_json, write_jsonl
 from src.perception.segmentation.interview_knowledge import KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, load_knowledge_base
 from src.perception.segmentation.interview_simulation_state import SimulationConflict
-from src.perception.segmentation.interview_sop import SOP_CANDIDATE
+from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
 
 
@@ -250,3 +250,61 @@ class InterviewTopologyWorkflowTests(TestCase):
         self.assertEqual(report["cases"][0]["qwen_path"], ["Q01", "Q02", "Q03"])
         self.assertEqual(report["cases"][0]["codex_path"], ["Q01", "Q03"])
         self.assertEqual(self.service.get_topology(self.batch), approval)
+
+    def test_coverage_preserves_node_ids_and_explains_exclusions(self) -> None:
+        self.draft["nodes"][2]["question_id"] = "Q14"
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        review_path = self.root / SOP_REVIEW
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+        review_path.write_text("question_id,decision\nQ02,reject\n", encoding="utf-8")
+        current = self.service.get_topology(self.batch)
+        self.assertEqual([node["question_id"] for node in current["nodes"]], ["Q01", "Q14"])
+        self.assertEqual(current["node_coverage"], {
+            "candidate_count": 3, "included_count": 2,
+            "excluded_nodes": [{"question_id": "Q02", "reason": "已驳回"}],
+        })
+
+    def test_baseline_retries_invalid_result_on_same_frozen_packet(self) -> None:
+        corrected = self.routing_candidate(self.service.get_topology(self.batch))
+        condition = next(rule for rule in corrected["rules"] if rule["field"] != "default")
+        condition["field"] = "state"
+        invalid = deepcopy(corrected)
+        next(rule for rule in invalid["rules"] if rule["field"] != "default")["value"] = "affirmative"
+        cli = ["--project-root", str(self.project)]
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+            self.assertEqual(topology_comparison.main([*cli, "export", "--batch-id", self.batch]), 0)
+        packet_path = Path(output.getvalue().strip())
+        legacy_packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        del legacy_packet["node_coverage"]
+        for field in ("batch_recording_count", "excerpt_recording_count", "excerpt_encounter_count"):
+            del legacy_packet["counts"][field]
+        del legacy_packet["input_revision"]
+        legacy_packet["input_revision"] = topology_comparison.input_revision(legacy_packet)
+        write_json(packet_path, legacy_packet)
+        original = packet_path.read_bytes()
+        baseline_args = [*cli, "baseline", "--packet", str(packet_path)]
+        with patch.object(topology_comparison, "local_chat", return_value=invalid) as model:
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(topology_comparison.main(baseline_args), 0)
+            self.assertEqual(model.call_count, 2)
+        baseline_path = packet_path.with_name("qwen_topology.json")
+        failed = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertEqual(failed["status"], "invalid")
+        self.assertIn("字段状态无效", failed["error"])
+        with patch.object(topology_comparison, "local_chat", return_value=corrected) as model:
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(topology_comparison.main([*baseline_args, "--retry-invalid"]), 0)
+            self.assertEqual(model.call_count, 1)
+        self.assertEqual(packet_path.read_bytes(), original)
+        saved = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["input_revision"], failed["input_revision"])
+        self.assertEqual(saved["status"], "valid")
+        self.assertEqual(saved["adjusted_conditions"][0]["value"], "present")
+        self.assertEqual(saved["topology"]["rules"][0]["field"], "assertion_status")
+        archives = list(packet_path.parent.glob("qwen_topology_failed_*.json"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(json.loads(archives[0].read_text(encoding="utf-8")), failed)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(topology_comparison.main([*cli, "inspect", "--packet", str(packet_path)]), 0)
+        self.assertIn("候选 3 个 · 拓扑纳入 3 个", output.getvalue())
+        self.assertIn("模型输入 0 组脱敏摘录", output.getvalue())
