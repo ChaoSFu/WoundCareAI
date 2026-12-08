@@ -777,7 +777,8 @@ class InterviewWorkflowService:
                         "default_route_source": baseline.get("default_route_source", "model"),
                         "branch_method": baseline.get("branch_method", "model_rules"),
                         "adjusted_conditions": baseline.get("adjusted_conditions", []),
-                        "adjusted_priorities": baseline.get("adjusted_priorities", [])}
+                        "adjusted_priorities": baseline.get("adjusted_priorities", []),
+                        "deduplicated_conditions": baseline.get("deduplicated_conditions", [])}
             return self._stage_topology_suggestion(batch_id, current, topology, baseline["model"], notes, metadata)
         raise ValueError("当前 SOP 版本还没有已生成的 Qwen 对照结果。")
 

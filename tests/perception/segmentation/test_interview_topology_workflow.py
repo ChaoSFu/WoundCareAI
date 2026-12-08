@@ -392,12 +392,13 @@ class InterviewTopologyWorkflowTests(TestCase):
             rules.append({**rule, "to_node_id": "Q12"})
         rejected["rules"] = rules
         branch = {"from_node_id": "Q11", "to_node_id": "Q14", "concept_id": "history.diabetes",
-                  "field": "state", "operator": "eq", "value": "unknown", "priority": 1}
+                  "field": "state", "value": "unknown"}
         with patch("src.perception.segmentation.interview_workflow.local_chat",
                    side_effect=[rejected, {"branches": [branch]}]) as model:
             suggestion = self.service.suggest_topology(self.batch, current["editing_revision"])
         repair = model.call_args.args[2]
         self.assertIn("Q11 → Q13 → Q14 → 结束", repair[0]["content"])
+        self.assertNotIn("example.field", repair[0]["content"])
         self.assertIn("第 4 条规则", repair[-1]["content"])
         self.assertIn("to_node_id='Q12'", repair[-1]["content"])
         self.assertEqual(suggestion["model_suggestion"]["default_route_source"], "sop_order")
@@ -410,3 +411,47 @@ class InterviewTopologyWorkflowTests(TestCase):
                    return_value={"branches": [{**branch, "to_node_id": "Q12"}]}):
             with self.assertRaisesRegex(ValueError, "to_node_id='Q12'"):
                 self.service.suggest_topology(self.batch, current["editing_revision"])
+
+    def test_qwen_retry_collapses_repeated_conditions_across_the_frozen_packet(self) -> None:
+        question_ids = [f"Q{i:02d}" for i in range(1, 15) if i != 12]
+        self.draft["nodes"] = [
+            {"question_id": question_id, "candidate_question": f"合成问题 {question_id}",
+             "concept_ids": ["history.diabetes" if index % 2 == 0 else "wound.pain"]}
+            for index, question_id in enumerate(question_ids)
+        ]
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        cli = ["--project-root", str(self.project)]
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+            self.assertEqual(topology_comparison.main([*cli, "export", "--batch-id", self.batch]), 0)
+        packet_path = Path(output.getvalue().strip())
+        frozen = packet_path.read_bytes()
+        packet = json.loads(frozen)
+        baseline_path = packet_path.with_name("qwen_topology.json")
+        write_json(baseline_path, {"input_revision": packet["input_revision"], "status": "invalid",
+                                   "error": "节点 Q07 存在重复条件。"})
+        branches = []
+        for index, node in enumerate(self.draft["nodes"]):
+            if node["question_id"] == "Q10":
+                continue
+            target = question_ids[index + 2] if index + 2 < len(question_ids) else None
+            first = {"from_node_id": node["question_id"], "to_node_id": target,
+                     "concept_id": node["concept_ids"][0], "field": "state", "operator": "eq",
+                     "value": "absent", "priority": 1, "reason": "合成理由一。"}
+            branches.extend([first, {**first, "field": "assertion_status", "reason": "合成理由二。"}])
+        with patch.object(topology_comparison, "local_chat", return_value={"branches": branches}) as model:
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as output:
+                self.assertEqual(topology_comparison.main([
+                    *cli, "baseline", "--packet", str(packet_path), "--retry-invalid",
+                ]), 0)
+            self.assertIn("12 条重复条件已归并", output.getvalue())
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(packet_path.read_bytes(), frozen)
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertEqual(baseline["status"], "valid")
+        self.assertEqual(len(baseline["deduplicated_conditions"]), 12)
+        self.assertEqual(len(baseline["topology"]["rules"]), 25)
+        note = next(note for note in baseline["notes"] if note["rule"]["from_node_id"] == "Q07")
+        self.assertEqual(note["reason"], "合成理由一。\n合成理由二。")
+        answer = {"concept_id": "history.diabetes", "state": "known", "assertion_status": "absent", "value": False}
+        self.assertEqual(choose_transition(baseline["topology"], "Q07", [answer])["to_node_id"], "Q09")
+        self.assertEqual(choose_transition(baseline["topology"], "Q07", [])["to_node_id"], "Q08")

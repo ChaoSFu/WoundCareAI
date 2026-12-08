@@ -165,6 +165,17 @@ class InterviewTopologyTests(unittest.TestCase):
             "concept_id": "demo.reported", "state": "known", "assertion_status": "present", "value": True,
         }])["to_node_id"])
 
+    def test_repeated_model_conditions_preserve_the_unique_first_destination(self) -> None:
+        rules = [fallback("Q01", "Q02"), fallback("Q02", "Q03"), fallback("Q03", None),
+                 condition("value", True, "Q02", 5), condition("value", True, "Q03", 1), condition("value", True, "Q03", 1)]
+        topology = {"entry_node_id": "Q01", "rules": rules}
+        normalized = normalize_topology(topology, NODES, CATALOG, collapse_duplicate_conditions=True)
+        self.assertEqual(len(normalized["rules"]), 4)
+        self.assertEqual(normalized["rules"][0]["to_node_id"], "Q03")
+        rules.append(condition("value", True, "Q02", 1))
+        with self.assertRaisesRegex(TopologyValidationError, "同一条件.*多个去向"):
+            normalize_topology(topology, NODES, CATALOG, collapse_duplicate_conditions=True)
+
 
 if __name__ == "__main__":
     unittest.main()

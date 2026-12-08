@@ -142,11 +142,29 @@ def _graph_errors(
     return errors
 
 
+def _condition_key(rule: dict[str, Any]) -> tuple[Any, ...]:
+    return rule["concept_id"], rule["field"], _scalar_kind(rule["value"]), rule["value"]
+
+
+def _collapse_duplicate_conditions(node_id: str, conditions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first effective rule for each identical predicate."""
+    kept = {}
+    for rule in conditions:
+        predicate = _condition_key(rule)
+        first = kept.setdefault(predicate, rule)
+        if first["priority"] == rule["priority"] and first["to_node_id"] != rule["to_node_id"]:
+            targets = "、".join(item["to_node_id"] or "结束模拟" for item in (first, rule))
+            raise TopologyValidationError([
+                f"节点 {node_id} 的同一条件在优先级 {rule['priority']} 有多个去向（{targets}）。请保留一个去向。",
+            ])
+    return list(kept.values())
+
+
 def normalize_topology(
     topology: Any,
     nodes: Sequence[dict[str, Any]],
     concept_catalog: Sequence[dict[str, Any]] | None = None,
-    *, resolve_priority_ties: bool = False,
+    *, resolve_priority_ties: bool = False, collapse_duplicate_conditions: bool = False,
 ) -> dict[str, Any]:
     """Return a validated, canonical graph bound to the supplied SOP nodes.
 
@@ -181,6 +199,15 @@ def normalize_topology(
         conditions = sorted((rule for rule in rules if rule["field"] != "default"), key=lambda rule: rule["priority"])
         if len(defaults) != 1:
             errors.append(f"节点 {node_id} 须有且仅有一个默认去向。")
+        if len({_condition_key(rule) for rule in conditions}) != len(conditions):
+            if collapse_duplicate_conditions:
+                try:
+                    conditions = _collapse_duplicate_conditions(node_id, conditions)
+                except TopologyValidationError as exc:
+                    errors.extend(exc.errors)
+                    continue
+            else:
+                errors.append(f"节点 {node_id} 存在重复条件。")
         priorities = {rule["priority"] for rule in conditions}
         if len(priorities) != len(conditions):
             if resolve_priority_ties:
@@ -190,11 +217,8 @@ def normalize_topology(
                     errors.extend(exc.errors)
             else:
                 errors.append(f"节点 {node_id} 的条件优先级须各不相同。")
-        predicates = {(rule["concept_id"], rule["field"], _scalar_kind(rule["value"]), rule["value"])
-                      for rule in conditions}
-        if len(predicates) != len(conditions):
-            errors.append(f"节点 {node_id} 存在重复条件。")
-        normalized.extend(conditions + defaults)
+        grouped[node_id] = conditions + defaults
+        normalized.extend(grouped[node_id])
     if errors:
         raise TopologyValidationError(errors)
     errors = _graph_errors(entry, index, grouped)

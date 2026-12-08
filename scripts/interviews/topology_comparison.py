@@ -93,8 +93,10 @@ def inspect_packet(args: argparse.Namespace) -> None:
             route = " · 兜底按 SOP 顺序生成" if baseline.get("default_route_source") == "sop_order" else ""
             priorities = len(baseline.get("adjusted_priorities", []))
             priority_info = f" · {priorities} 条规则的优先级已重排" if priorities else ""
+            duplicates = len(baseline.get("deduplicated_conditions", []))
+            duplicate_info = f" · {duplicates} 条重复条件已归并" if duplicates else ""
             print(f"Qwen 草案 · {len(baseline['branch_node_ids'])} 个可分流节点 · "
-                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范{priority_info}{route}")
+                  f"{len(baseline.get('adjusted_conditions', []))} 条条件字段已规范{priority_info}{duplicate_info}{route}")
         else:
             print(f"Qwen 草案未通过校验 · {baseline.get('error', '无详细原因')}")
 
@@ -128,8 +130,10 @@ def generate_baseline(packet: dict[str, Any], model: str, base_url: str, *, retr
         route = " · 兜底按 SOP 顺序生成" if generation["default_route_source"] == "sop_order" else ""
         priorities = len(generation["adjusted_priorities"])
         priority_info = f" · {priorities} 条规则的优先级已重排" if priorities else ""
+        duplicates = len(generation["deduplicated_conditions"])
+        duplicate_info = f" · {duplicates} 条重复条件已归并" if duplicates else ""
         print(f"Qwen 生成通过校验 · {len(branches)} 个可分流节点 · "
-              f"{len(generation['adjusted_conditions'])} 条条件字段已规范{priority_info}{route}", file=sys.stderr)
+              f"{len(generation['adjusted_conditions'])} 条条件字段已规范{priority_info}{duplicate_info}{route}", file=sys.stderr)
     return baseline
 
 
