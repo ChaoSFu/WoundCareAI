@@ -34,7 +34,7 @@ from .interview_sop import (
     SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
     sop_input_observations, sop_source_state,
 )
-from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
+from .interview_topology import TopologyValidationError, branching_nodes, choose_transition, normalize_topology
 from .interview_topology_suggestion import (
     normalize_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
 )
@@ -660,11 +660,14 @@ class InterviewWorkflowService:
         }
         topology = record["topology"] if record else default_topology
         errors = []
+        branch_node_ids = None
         if nodes:
             try:
                 topology = normalize_topology(topology, nodes, concepts)
             except TopologyValidationError as exc:
                 errors = exc.errors
+            else:
+                branch_node_ids = branching_nodes(topology, concepts)
         else:
             errors = ["当前批次没有可用于拓扑配置的 SOP 节点。"]
         stale_reason = ""
@@ -675,6 +678,7 @@ class InterviewWorkflowService:
         status = ("stale" if stale_reason else record["status"]) if record else "missing"
         return {
             "topology": topology,
+            "branch_node_ids": branch_node_ids,
             "available": status == "approved" and not errors,
             "status": status,
             "validation_errors": errors,
@@ -700,6 +704,8 @@ class InterviewWorkflowService:
         nodes = current["nodes"]
         if not nodes or sop.get("needs_rebuild"):
             raise ValueError("请先生成当前批次的有效 SOP 草案。")
+        if len(nodes) < 2 or not any(node["concept_ids"] for node in nodes):
+            raise ValueError("回答分流需要至少两个可用 SOP 节点，以及用于匹配回答的采集字段。")
         candidate = sop["candidate"]
         concepts = current["concepts"]
         _, rows = self._manifest(batch_id)
@@ -723,7 +729,7 @@ class InterviewWorkflowService:
             for attempt in range(2):
                 try:
                     result = local_chat(base_url, model, messages, 120, 5000)
-                    topology, notes = normalize_topology_suggestion(result, nodes, concepts, inputs["sources"])
+                    topology, notes, branch_node_ids = normalize_topology_suggestion(result, nodes, concepts, inputs["sources"])
                 except (LLMOutputError, TopologyValidationError) as exc:
                     if attempt:
                         raise ValueError(f"模型未生成可校验的拓扑草案。{exc}") from exc
@@ -741,7 +747,7 @@ class InterviewWorkflowService:
             "suggestion_id": proposal["suggestion_id"], "candidate_revision": current["candidate_revision"],
             "model": model, **counts,
         })
-        return {"topology": topology, "model_suggestion": proposal}
+        return {"topology": topology, "branch_node_ids": branch_node_ids, "model_suggestion": proposal}
 
     def save_topology(
         self, batch_id: str, topology: object, expected_revision: str | None, action: str,

@@ -35,7 +35,7 @@ function layoutLayers(questionIds, edges, entry) {
   return layers;
 }
 
-export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, choose, describe }) {
+export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, branchNodes, choose, describe }) {
   const nodesById = new Map(nodes.map((node) => [node.question_id, node]));
   const edges = [];
   for (const [id, rules] of grouped) {
@@ -118,7 +118,7 @@ export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, c
     card.style.setProperty('--node-width', `${cardWidth}px`);
     card.style.setProperty('--node-height', `${cardHeight}px`);
     const label = document.createElement('b');
-    label.textContent = node ? `${id}${id === entry ? ' · 入口' : ''}` : '结束模拟';
+    label.textContent = node ? `${id}${id === entry ? ' · 入口' : ''}${branchNodes.has(id) ? ' · 分流' : ''}` : '结束模拟';
     card.append(label);
     if (node) {
       card.type = 'button';

@@ -7,6 +7,7 @@ import unittest
 
 from src.perception.segmentation.interview_topology import (
     TopologyValidationError,
+    branching_nodes,
     choose_transition,
     normalize_topology,
 )
@@ -87,6 +88,19 @@ class InterviewTopologyTests(unittest.TestCase):
         self.topology["rules"][-1]["priority"] = 1
         self.topology["rules"][3]["priority"] = 4
         self.assertEqual("state", self.route("known", True)["field"])
+
+    def test_branch_detection_checks_distinct_destinations_and_priority(self) -> None:
+        self.assertEqual(branching_nodes(self.validate(), CATALOG), ["Q01"])
+        chain = [fallback("Q01", "Q02"), fallback("Q02", "Q03"), fallback("Q03", None)]
+        cases = (
+            [],
+            [condition("value", True, "Q02", 1)],
+            [condition("state", "known", "Q02", 1), condition("value", True, "Q03", 2)],
+        )
+        for rules in cases:
+            with self.subTest(rules=rules):
+                normalized = self.validate({"entry_node_id": "Q01", "rules": chain + rules})
+                self.assertEqual(branching_nodes(normalized, CATALOG), [])
 
     def test_rejects_cycles_and_unreachable_nodes(self) -> None:
         self.topology["rules"][4]["to_node_id"] = "Q01"

@@ -1,4 +1,4 @@
-import { renderTopologyDiagram } from './interview-topology-diagram.js?v=interview-topology-1';
+import { renderTopologyDiagram } from './interview-topology-diagram.js?v=interview-topology-branches-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -56,6 +56,7 @@ function nodeLabel(node) {
 export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, onAvailabilityChange }) {
   let record = null;
   let draft = null;
+  let validated = null;
   let modelSuggestion = null;
   let baseline = '';
   let revision = null;
@@ -84,6 +85,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     loadToken += 1;
     record = null;
     draft = null;
+    validated = null;
     modelSuggestion = null;
     selected = '';
     error = '';
@@ -102,6 +104,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
         entry_node_id: topology?.entry_node_id || nodes()[0]?.question_id || '',
         rules: (topology?.rules || []).map((rule) => ({ ...rule })),
       };
+      validated = { topology: JSON.stringify(draft), branchNodes: next.branch_node_ids };
       modelSuggestion = next.model_suggestion || null;
       baseline = serialize();
       revision = next.editing_revision;
@@ -125,8 +128,22 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     const definitions = concepts();
     const grouped = new Map(nodes().map((node) => [node.question_id, []]));
     draft.rules.forEach((rule) => grouped.get(rule.from_node_id)?.push(rule));
+    const branchNodes = validated?.topology === JSON.stringify(draft) ? validated.branchNodes : null;
+    $('topologyBranchStatus').textContent = !branchNodes ? '分流待校验'
+      : branchNodes.length ? `${branchNodes.length} 个可分流节点`
+        : '当前为顺序流程 · 0 个可分流节点';
+    $('topologyBranchNodes').replaceChildren(...(branchNodes || []).map((id) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = id;
+      button.setAttribute('aria-label', `查看 ${id} 的分流条件`);
+      button.setAttribute('aria-pressed', String(id === selected));
+      button.addEventListener('click', () => chooseNode(id, true));
+      return button;
+    }));
     renderTopologyDiagram($('topologyDiagram'), {
       nodes: nodes(), grouped, entry: draft.entry_node_id, selected,
+      branchNodes: new Set(branchNodes || []),
       choose: (id) => chooseNode(id, true), describe: (rule) => ruleCondition(rule, definitions),
     });
     for (const node of nodes()) {
@@ -402,6 +419,8 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     } else {
       $('topologyGraph').replaceChildren();
       $('topologyDiagram').replaceChildren();
+      $('topologyBranchStatus').textContent = '';
+      $('topologyBranchNodes').replaceChildren();
       $('topologyRules').replaceChildren();
     }
     updateControls();
@@ -441,8 +460,9 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       });
       if (batch !== getBatch() || token !== loadToken) return;
       draft = next.topology;
+      validated = { topology: JSON.stringify(draft), branchNodes: next.branch_node_ids };
       modelSuggestion = next.model_suggestion;
-      selected = draft.entry_node_id;
+      selected = next.branch_node_ids?.[0] || draft.entry_node_id;
       render();
     } catch (err) {
       if (batch !== getBatch() || token !== loadToken) return;

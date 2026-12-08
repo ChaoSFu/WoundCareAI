@@ -127,12 +127,26 @@ class InterviewTopologyWorkflowTests(TestCase):
         ])
         for index, text in enumerate(("合成病史回答", "合成位置回答", "合成时间回答"), 1):
             self.draft["nodes"][index - 1]["evidence"] = [{"demo_id": "demo_001", "segment_id": f"s{index}", "quote": text}]
-        write_jsonl(self.root / "redaction/demo_001.jsonl", [
+        segments = [
             {**node["evidence"][0], "deidentified_text": node["evidence"][0]["quote"],
              "encounter_id": "demo_001_e001" if index < 2 else "demo_001_e002"}
             for index, node in enumerate(self.draft["nodes"])
-        ])
+        ]
+        segments.insert(2, {"demo_id": "demo_001", "segment_id": "s4", "encounter_id": "demo_001_e002",
+                            "deidentified_text": "合成回答：不知道"})
+        write_jsonl(self.root / "redaction/demo_001.jsonl", segments)
         write_jsonl(self.root / "redaction/demo_002.jsonl", [{"segment_id": "s1", "deidentified_text": "未授权测试文本"}])
+        write_json(self.root / "annotations/demo_001.json", {"items": [
+            {"kind": "answer", "directness": "direct", "concept_id": "history.diabetes",
+             "observation": segment["deidentified_text"], "source_type": "patient_report", "encounter_id": segment["encounter_id"],
+             "assertion_status": assertion, "value": value,
+             "evidence": [{"demo_id": "demo_001", "segment_id": segment["segment_id"], "quote": segment["deidentified_text"]}]}
+            for segment, assertion, value in ((segments[0], "absent", False), (segments[2], "unknown", None))
+        ]})
+        self.service.save_observation_reviews(self.batch, [
+            {"observation_id": item["observation_id"], "decision": "approve"}
+            for item in self.service.get_observations(self.batch)["items"]
+        ])
         knowledge = {"chunk_id": "fixture.history", "title": "合成资料", "source_version": "1",
                      "locator": "示例", "text": "合成问诊资料", "concept_ids": ["history.diabetes"],
                      "review_status": "approved", "reviewer": "test", "reviewed_at": "2026-12-08"}
@@ -141,17 +155,28 @@ class InterviewTopologyWorkflowTests(TestCase):
         ]})
         self.draft["knowledge_retrieval"] = {"revision": load_knowledge_base(self.project)["revision"]}
         write_json(self.root / SOP_CANDIDATE, self.draft)
+        serial = self.service.get_topology(self.batch)["topology"]
         approval = self.approve()
         topology = deepcopy(approval["topology"])
         branch = next(rule for rule in topology["rules"] if rule["field"] != "default")
         branch.update(field="state", value="unknown", reason="合成分支理由", evidence_ids=["T1", "K1", "伪造编号"])
-        cyclic = deepcopy(topology)
-        next(rule for rule in cyclic["rules"] if rule["from_node_id"] == "Q03")["to_node_id"] = "Q01"
-        with patch("src.perception.segmentation.interview_workflow.local_chat", side_effect=[cyclic, topology]) as model:
+        with patch("src.perception.segmentation.interview_workflow.local_chat", side_effect=[serial, topology]) as model:
             suggestion = self.service.suggest_topology(self.batch, approval["editing_revision"])
         self.assertEqual(model.call_count, 2)
+        self.assertIn("没有可生效的回答分流", model.call_args.args[2][-1]["content"])
+        self.assertEqual(suggestion["branch_node_ids"], ["Q01"])
         inputs = json.loads(model.call_args.args[2][1]["content"])
-        self.assertEqual(inputs["observed_order"], [{"from_node_id": "Q01", "to_node_id": "Q02", "encounters": 1}])
+        self.assertEqual(inputs["observed_order"], [
+            {"from_node_id": "Q01", "to_node_id": "Q02", "encounters": 1},
+            {"from_node_id": "Q01", "to_node_id": "Q03", "encounters": 1},
+        ])
+        answer_routes = {source["encounter_id"]: source["answer_candidate"] for source in inputs["sources"]
+                         if "answer_candidate" in source}
+        self.assertEqual(answer_routes, {
+            "demo_001_e001": {"concept_id": "history.diabetes", "assertion_status": "absent",
+                              "example_value": False, "later_matched_node_id": "Q02"},
+            "demo_001_e002": {"concept_id": "history.diabetes", "assertion_status": "unknown", "later_matched_node_id": "Q03"},
+        })
         self.assertNotIn("未授权测试文本", model.call_args.args[2][1]["content"])
         self.assertEqual([source["chunk_id"] for source in inputs["sources"] if source["kind"] == "knowledge"],
                          ["fixture.history"])
@@ -164,18 +189,20 @@ class InterviewTopologyWorkflowTests(TestCase):
         self.assertFalse(saved["available"])
         self.assertEqual(self.service.get_topology(self.batch)["model_suggestion"]["notes"], notes)
         final = self.service.save_topology(self.batch, saved["topology"], saved["editing_revision"], "approve")
-        session = self.service.start_simulation(self.batch, "topology")
-        self.assertEqual(session["topology_revision"], final["topology_revision"])
-        self.assertEqual(self.submit(session, "不知道", "history.diabetes", None, "unknown")["current_question"]["question_id"],
-                         "Q03")
+        for answer, value, assertion, target in (("不知道", None, "unknown", "Q03"), ("没有", False, "absent", "Q02")):
+            session = self.service.start_simulation(self.batch, "topology")
+            self.assertEqual(session["topology_revision"], final["topology_revision"])
+            result = self.submit(session, answer, "history.diabetes", value, assertion)
+            self.assertEqual(result["current_question"]["question_id"], target)
         modified = deepcopy(final["topology"])
         next(rule for rule in modified["rules"] if rule["field"] == "state")["value"] = "declined"
         changed = self.service.save_topology(self.batch, modified, final["editing_revision"], "save")
         self.assertEqual(changed["model_suggestion"]["notes"], [])
 
     def test_invalid_suggestion_leaves_the_reviewed_topology_usable(self) -> None:
+        serial = self.service.get_topology(self.batch)["topology"]
         approval = self.approve()
-        with patch("src.perception.segmentation.interview_workflow.local_chat", return_value={"rules": []}) as model:
+        with patch("src.perception.segmentation.interview_workflow.local_chat", return_value=serial) as model:
             with self.assertRaisesRegex(ValueError, "未生成可校验的拓扑草案"):
                 self.service.suggest_topology(self.batch, approval["editing_revision"])
         self.assertEqual(model.call_count, 2)

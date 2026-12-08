@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-suggestion-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-branches-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -236,6 +236,10 @@
               <div class="interview-topology-layout">
                 <section class="interview-topology-panel" aria-labelledby="topologyGraphTitle">
                   <h5 id="topologyGraphTitle">流程图</h5>
+                  <div class="interview-topology-branches">
+                    <strong id="topologyBranchStatus" role="status"></strong>
+                    <div id="topologyBranchNodes" class="interview-topology-branch-list"></div>
+                  </div>
                   <div id="topologyDiagram" class="interview-topology-diagram" tabindex="0" aria-label="连接各问题和结束节点的流程图"></div>
                   <p class="interview-inline-note">实线是条件分支，虚线是兜底。点击节点可编辑对应规则。</p>
                   <details class="interview-sop-evidence">
@@ -334,6 +338,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-topology-suggestion-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-topology-branches-1"></script>
 </body>
 </html>

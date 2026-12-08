@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from math import isfinite
 from typing import Any, Sequence
 
@@ -176,6 +176,15 @@ def normalize_topology(
     return {"entry_node_id": entry, "rules": normalized}
 
 
+def _condition_matches(rule: dict[str, Any], state: dict[str, Any]) -> bool:
+    field = rule["field"]
+    expected = rule["value"]
+    if field == "state":
+        return state.get("state", "missing") == expected
+    actual = state.get(field)
+    return state.get("state") == "known" and _scalar_kind(actual) == _scalar_kind(expected) and actual == expected
+
+
 def choose_transition(
     topology: dict[str, Any], node_id: str, concept_states: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -184,16 +193,70 @@ def choose_transition(
     for rule in topology["rules"]:
         if rule["from_node_id"] != node_id:
             continue
-        field = rule["field"]
-        if field == "default":
-            return rule
-        state = states.get(rule["concept_id"], {})
-        expected = rule["value"]
-        if field == "state" and state.get("state", "missing") == expected:
-            return rule
-        if field == "state" or state.get("state") != "known":
-            continue
-        actual = state.get(field)
-        if _scalar_kind(actual) == _scalar_kind(expected) and actual == expected:
+        if rule["field"] == "default" or _condition_matches(rule, states.get(rule["concept_id"], {})):
             return rule
     raise TopologyValidationError(["当前节点缺少默认去向，请重新核对拓扑。"])
+
+
+def _condition_examples(conditions: list[dict[str, Any]], definition: dict[str, Any]) -> list[dict[str, Any]]:
+    """Represent the distinct values that can affect the equality conditions."""
+    allowed = set(definition.get("allowed_states", (*FIELD_STATES, *KNOWN_ASSERTIONS)))
+    states = [{"state": state} for state in FIELD_STATES
+              if state != "known" and (state in allowed or state in {"missing", "conflicting"})]
+    observed_values = [rule["value"] for rule in conditions if rule["field"] == "value"]
+    if definition.get("value_type") == "boolean":
+        known = {"present": [True], "absent": [False, None]}
+    else:
+        kind = definition.get("value_type")
+        if kind == "number":
+            other = next(value for value in range(len(observed_values) + 1) if value not in observed_values)
+        else:
+            other = "其他"
+            while other in observed_values:
+                other += "情况"
+        values = [*observed_values, other]
+        known = {"present": values, "absent": [*values, None]}
+    states.extend({"state": "known", "assertion_status": assertion, "value": value}
+                  for assertion, values in known.items() if assertion in allowed for value in values)
+    return states
+
+
+def branching_nodes(topology: dict[str, Any], concept_catalog: Sequence[dict[str, Any]]) -> list[str]:
+    """Find reachable nodes with different destinations after applying rule priority."""
+    grouped = defaultdict(list)
+    catalog = {definition["concept_id"]: definition for definition in concept_catalog}
+    for rule in topology["rules"]:
+        grouped[rule["from_node_id"]].append(rule)
+
+    destinations: dict[str, set[str | None]] = {}
+    for node, rules in grouped.items():
+        conditions = defaultdict(list)
+        for rule in rules:
+            if rule["field"] != "default":
+                conditions[rule["concept_id"]].append(rule)
+        remaining = {concept: _condition_examples(entries, catalog.get(concept, {}))
+                     for concept, entries in conditions.items()}
+        targets = destinations[node] = set()
+        # Later rules only see field states that missed all earlier conditions.
+        for rule in rules:
+            if rule["field"] == "default":
+                targets.add(rule["to_node_id"])
+                break
+            concept = rule["concept_id"]
+            examples = remaining[concept]
+            unmatched = [state for state in examples if not _condition_matches(rule, state)]
+            if len(examples) != len(unmatched):
+                targets.add(rule["to_node_id"])
+            if not unmatched:
+                break
+            remaining[concept] = unmatched
+
+    reachable = set()
+    queued = [topology["entry_node_id"]]
+    while queued:
+        node = queued.pop()
+        if node in reachable:
+            continue
+        reachable.add(node)
+        queued.extend(target for target in destinations[node] if target is not None)
+    return [node for node, targets in destinations.items() if node in reachable and len(targets) > 1]

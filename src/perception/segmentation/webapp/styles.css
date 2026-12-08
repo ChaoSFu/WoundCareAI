@@ -3440,6 +3440,10 @@ code {
 .interview-topology-panel h5 { margin: 0 0 12px; color: var(--ink); font-size: 14px; }
 .interview-topology-panel .interview-topology-head { align-items: center; margin-bottom: 10px; }
 .interview-topology-panel .interview-topology-head h5 { margin: 0; }
+.interview-topology-branches, .interview-topology-branch-list { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.interview-topology-branches { margin-bottom: 10px; color: var(--ink-soft); font-size: 12px; }
+.interview-topology-branch-list > button { padding: 3px 8px; border-radius: 6px; color: #206257; font-size: 12px; }
+.interview-topology-branch-list > button[aria-pressed="true"] { border-color: #479083; background: #e4f4f1; }
 .interview-topology-diagram {
   max-height: 480px;
   overflow: auto;
