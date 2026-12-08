@@ -36,7 +36,7 @@ from .interview_sop import (
 )
 from .interview_topology import TopologyValidationError, branching_nodes, choose_transition, normalize_topology
 from .interview_topology_suggestion import (
-    normalize_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
+    request_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
 )
 
 from scripts.interviews.offline_sop_pipeline import (
@@ -685,6 +685,7 @@ class InterviewWorkflowService:
             "stale_reason": stale_reason,
             "editing_revision": _json_revision([record and record["revision"], candidate_revision, stale_reason]),
             "candidate_revision": candidate_revision,
+            "sop_version": candidate.get("version") if isinstance(candidate, dict) else None,
             "topology_revision": record["revision"] if record else None,
             "reviewer": record.get("reviewer") if record else None,
             "reviewed_at": record.get("reviewed_at") if record else None,
@@ -693,13 +694,15 @@ class InterviewWorkflowService:
             "concepts": concepts,
         }
 
-    def suggest_topology(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
+    def prepare_topology_suggestion(
+        self, batch_id: str, expected_revision: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, int]]:
         self._ensure_idle()
         root = self._root(batch_id)
         path = root / SOP_TOPOLOGY
         sop = self.get_sop(batch_id)
         current = self._topology_view(path, sop)
-        if expected_revision != current["editing_revision"]:
+        if expected_revision is not None and expected_revision != current["editing_revision"]:
             raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再生成。")
         nodes = current["nodes"]
         if not nodes or sop.get("needs_rebuild"):
@@ -723,21 +726,22 @@ class InterviewWorkflowService:
         inputs, counts = topology_suggestion_context(
             nodes, candidate["nodes"], observations, transcripts, concepts, retrieved,
         )
+        return current, inputs, counts
+
+    def suggest_topology(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
+        if expected_revision is None:
+            raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再生成。")
+        current, inputs, counts = self.prepare_topology_suggestion(batch_id, expected_revision)
+        root = self._root(batch_id)
+        path = root / SOP_TOPOLOGY
         base_url, model = self._llm_settings()
-        messages = topology_suggestion_messages(inputs)
         with self._llm_lock:
-            for attempt in range(2):
-                try:
-                    result = local_chat(base_url, model, messages, 120, 5000)
-                    topology, notes, branch_node_ids = normalize_topology_suggestion(result, nodes, concepts, inputs["sources"])
-                except (LLMOutputError, TopologyValidationError) as exc:
-                    if attempt:
-                        raise ValueError(f"模型未生成可校验的拓扑草案。{exc}") from exc
-                    messages.append({"role": "user", "content": f"请按原要求重新返回完整 JSON，并修复以下问题。{str(exc)[:500]}"})
-                else:
-                    break
+            topology, notes, branch_node_ids, attempts = request_topology_suggestion(
+                topology_suggestion_messages(inputs), current["nodes"], current["concepts"], inputs["sources"],
+                lambda messages: local_chat(base_url, model, messages, 120, 5000),
+            )
         proposal = {"suggestion_id": uuid.uuid4().hex, "model": model, "generated_at": _now(),
-                    "candidate_revision": current["candidate_revision"], "notes": notes, **counts}
+                    "candidate_revision": current["candidate_revision"], "notes": notes, "attempts": attempts, **counts}
         with session_write_lock(path):
             latest = self.get_topology(batch_id)
             if latest["editing_revision"] != expected_revision:

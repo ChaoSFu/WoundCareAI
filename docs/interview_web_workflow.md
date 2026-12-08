@@ -57,6 +57,29 @@ PIPELINE=/data/code/WoundCareAI/scripts/interviews/offline_sop_pipeline.py
 
 用不同虚构回答测试分支时，核对分支命中记录、实际到达的问题与未进入的问题。未进入节点的字段不计入这条路径的缺项。
 
+### 比较本机模型与另一份拓扑草案
+
+对照命令从工作台使用的拓扑生成入口冻结一份材料。导出的 `topology_input.json` 包含当前 SOP 节点、标准字段、经确认的脱敏摘录、同次问诊线索和检索到的已审核知识片段。导出后核对摘录与专业资料是否在约定的共享范围内，再将材料发给对照方。
+
+```bash
+cd /data/code/WoundCareAI
+ASR_PY=/data/conda_envs/envs/wound-asr/bin/python
+TOPOLOGY=scripts/interviews/topology_comparison.py
+PACKET=$("$ASR_PY" "$TOPOLOGY" export --batch-id demo_2026_11_17_all)
+printf '材料文件 %s\n' "$PACKET"
+"$ASR_PY" "$TOPOLOGY" baseline --packet "$PACKET"
+```
+
+在本地用 SCP 下载命令打印的材料路径，保留原文件作为本轮输入。`baseline` 使用同一份输入和工作台的生成与校验逻辑，在同目录记录本机 Qwen 结果。Qwen 两次尝试后仍只有串行去向时，对照会保留该串行图供回放，并记录分流校验结果。
+
+对照方交回的 JSON 须包含 `input_revision` 和 `topology`。`topology` 使用工作台的入口和规则格式。可在 `test_cases` 中给出虚构场景，每项包含 `case_id` 和 `states`。`states` 是标准字段状态列表，每项填写 `concept_id` 和 `state`。已知字段同时填写 `assertion_status` 和 `value`。
+
+```bash
+"$ASR_PY" "$TOPOLOGY" import --packet "$PACKET" --candidate "$HOME/topology_candidate.json"
+```
+
+结果保存在批次的 `review/topology_comparisons/` 下。`topology_comparison.json` 保存两份草案、有效分流节点和相同字段状态下的实际路径。回放用于比较路由规则，字段状态来自预先设定的虚构场景。工作台当前拓扑和对照结果各自有独立的记录。
+
 ## 审核与留痕
 
 - 所有页面和 API 复用当前单管理员登录；审核人记录为当前配置的 Web 用户名。

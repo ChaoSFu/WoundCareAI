@@ -1,6 +1,8 @@
 """Exercise reviewed topology through the real workflow and session store."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from scripts.interviews import topology_comparison
 from scripts.interviews.offline_sop_pipeline import save_manifest, write_json, write_jsonl
 from src.perception.segmentation.interview_knowledge import KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, load_knowledge_base
 from src.perception.segmentation.interview_simulation_state import SimulationConflict
@@ -206,4 +209,44 @@ class InterviewTopologyWorkflowTests(TestCase):
             with self.assertRaisesRegex(ValueError, "未生成可校验的拓扑草案"):
                 self.service.suggest_topology(self.batch, approval["editing_revision"])
         self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.service.get_topology(self.batch), approval)
+
+    def test_comparison_retains_serial_baseline_and_replays_same_answers(self) -> None:
+        serial = self.service.get_topology(self.batch)["topology"]
+        approval = self.approve()
+        cli = ["--project-root", str(self.project)]
+
+        def run(*arguments: str) -> Path:
+            with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error:
+                self.assertEqual(topology_comparison.main([*cli, *arguments]), 0, error.getvalue())
+            return Path(output.getvalue().strip())
+
+        packet_path = run("export", "--batch-id", self.batch)
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        with patch.object(topology_comparison, "local_chat", return_value=serial) as model:
+            baseline_path = run("baseline", "--packet", str(packet_path))
+        self.assertEqual(model.call_count, 2)
+        prompt = model.call_args.args[2]
+        self.assertEqual(prompt[0]["content"], packet["system_prompt"])
+        self.assertEqual(json.loads(prompt[1]["content"]), packet["inputs"])
+        self.assertEqual(json.loads(baseline_path.read_text(encoding="utf-8"))["status"], "invalid")
+
+        candidate_path = self.project / "codex.json"
+        candidate = {
+            "input_revision": packet["input_revision"], "topology": approval["topology"],
+            "test_cases": [{"case_id": "明确提供", "states": [
+                {"concept_id": "history.diabetes", "state": "known", "assertion_status": "present", "value": True},
+            ]}],
+        }
+        write_json(candidate_path, {**candidate, "input_revision": "wrong revision"})
+        with redirect_stderr(StringIO()) as error:
+            self.assertEqual(topology_comparison.main([
+                *cli, "import", "--packet", str(packet_path), "--candidate", str(candidate_path),
+            ]), 2)
+        self.assertIn("同一份导出的材料", error.getvalue())
+        write_json(candidate_path, candidate)
+        report_path = run("import", "--packet", str(packet_path), "--candidate", str(candidate_path))
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["cases"][0]["qwen_path"], ["Q01", "Q02", "Q03"])
+        self.assertEqual(report["cases"][0]["codex_path"], ["Q01", "Q03"])
         self.assertEqual(self.service.get_topology(self.batch), approval)

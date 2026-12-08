@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Callable
 from itertools import chain, zip_longest
 from math import isfinite
 from typing import Any
+
+from scripts.interviews.offline_sop_pipeline import LLMOutputError
 
 from .interview_topology import (
     FIELD_STATES,
@@ -20,6 +23,12 @@ from .interview_topology import (
 RULE_KEYS = ("from_node_id", "concept_id", "field", "operator", "value", "to_node_id", "priority")
 PROMPT_CHAR_BUDGET = 28_000
 ANSWER_ASSERTIONS = (*KNOWN_ASSERTIONS, "uncertain", "unknown", "declined", "not_applicable")
+
+
+class TopologySuggestionError(ValueError):
+    def __init__(self, message: str, last_result: Any) -> None:
+        super().__init__(message)
+        self.last_result = last_result
 
 
 def rule_key(rule: dict[str, Any]) -> str:
@@ -255,3 +264,21 @@ def normalize_topology_suggestion(
                           "reason": reason.strip()[:300] if isinstance(reason, str) else "",
                           "sources": evidence}
     return topology, list(notes.values()), branch_node_ids
+
+
+def request_topology_suggestion(
+    messages: list[dict[str, str]], nodes: list[dict[str, Any]], concepts: list[dict[str, Any]],
+    sources: list[dict[str, Any]], request: Callable[[list[dict[str, str]]], Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], int]:
+    messages = list(messages)
+    result = None
+    for attempt in (1, 2):
+        try:
+            result = request(messages)
+            topology, notes, branch_nodes = normalize_topology_suggestion(result, nodes, concepts, sources)
+        except (LLMOutputError, TopologyValidationError) as exc:
+            if attempt == 2:
+                raise TopologySuggestionError(f"模型未生成可校验的拓扑草案。{exc}", result) from exc
+            messages.append({"role": "user", "content": f"请按原要求重新返回完整 JSON，并修复以下问题。{str(exc)[:500]}"})
+        else:
+            return topology, notes, branch_nodes, attempt
