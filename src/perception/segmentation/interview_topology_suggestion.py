@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from itertools import chain, zip_longest
 from math import isfinite
+from pathlib import Path
 from typing import Any
 
-from scripts.interviews.offline_sop_pipeline import LLMOutputError
+from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError, read_json
 
 from .interview_topology import (
     FIELD_STATES,
     KNOWN_ASSERTIONS,
     TopologyValidationError,
-    branching_nodes,
+    branch_examples,
     normalize_topology,
     sequential_topology,
 )
@@ -24,18 +26,35 @@ from .interview_topology import (
 RULE_KEYS = ("from_node_id", "concept_id", "field", "operator", "value", "to_node_id", "priority")
 PROMPT_CHAR_BUDGET = 28_000
 ANSWER_ASSERTIONS = (*KNOWN_ASSERTIONS, "uncertain", "unknown", "declined", "not_applicable")
+TOPOLOGY_COMPARISONS = Path("review/topology_comparisons")
 
 
 class TopologySuggestionError(ValueError):
-    def __init__(self, message: str, last_result: Any) -> None:
+    def __init__(self, message: str, last_result: Any, *, attempts: int = 2) -> None:
         super().__init__(message)
         self.last_result = last_result
+        self.attempts = attempts
 
 
 def rule_key(rule: dict[str, Any]) -> str:
     values = [rule.get(key) for key in RULE_KEYS]
     return json.dumps([int(value) if type(value) is float and value.is_integer() else value for value in values],
                       ensure_ascii=False, sort_keys=True)
+
+
+def input_revision(material: dict[str, Any]) -> str:
+    content = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def read_topology_input(path: Path) -> dict[str, Any]:
+    packet = read_json(path)
+    if not isinstance(packet, dict) or packet.get("schema_version") != 1 or not isinstance(packet.get("batch_id"), str):
+        raise PipelineError("请输入当前项目导出的拓扑材料 JSON。")
+    frozen = {key: value for key, value in packet.items() if key != "input_revision"}
+    if packet.get("input_revision") != input_revision(frozen):
+        raise PipelineError("材料内容与导出指纹不一致，请使用原始材料。")
+    return packet
 
 
 def topology_suggestion_context(
@@ -270,8 +289,8 @@ def normalize_topology_suggestion(
                 })
         result = {**result, "rules": rules}
     topology = normalize_topology(result, nodes, concepts)
-    branch_node_ids = branching_nodes(topology, concepts)
-    if require_branches and not branch_node_ids:
+    examples = branch_examples(topology, concepts)
+    if require_branches and not examples:
         raise TopologyValidationError([
             "模型草案没有可生效的回答分流。请为同一个可达节点配置条件和兜底，让不同回答走向不同节点。",
         ])
@@ -298,9 +317,81 @@ def normalize_topology_suggestion(
             notes[key] = {"rule": {field: rule.get(field) for field in RULE_KEYS},
                           "reason": reason.strip()[:300] if isinstance(reason, str) else "",
                           "sources": evidence}
-    return topology, list(notes.values()), branch_node_ids, {
-        "default_route_source": default_route_source, "adjusted_conditions": adjusted_conditions,
+    return topology, list(notes.values()), list(examples), {
+        "default_route_source": default_route_source, "adjusted_conditions": adjusted_conditions, "branch_examples": examples,
     }
+
+
+def _followup_options(
+    nodes: list[dict[str, Any]], concepts: list[dict[str, Any]], sources: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Offer narrowly scoped question gates for the model to review."""
+    allowed = {item["concept_id"] for item in concepts if "absent" in item.get("allowed_states", [])}
+    answers = defaultdict(dict)
+    for source in sources:
+        answer = source.get("answer_candidate") if source["kind"] == "transcript" else None
+        if not answer or answer["assertion_status"] not in KNOWN_ASSERTIONS:
+            continue
+        key = (source["question_id"], answer["concept_id"], answer["assertion_status"], answer.get("later_matched_node_id"))
+        answers[key].setdefault((source["demo_id"], source["encounter_id"]), source["source_id"])
+
+    options = []
+    for source, followup, rejoin in zip(nodes, nodes[1:], nodes[2:]):
+        origin, next_node, target = (node["question_id"] for node in (source, followup, rejoin))
+        followup_fields = set(followup["concept_ids"])
+        for field in source["concept_ids"]:
+            if field not in allowed:
+                continue
+            present = answers[origin, field, "present", next_node]
+            absent = answers[origin, field, "absent", target]
+            pair = next(([yes_id, no_id] for yes_visit, yes_id in present.items()
+                         for no_visit, no_id in absent.items() if yes_visit != no_visit), [])
+            if pair or followup_fields == {field}:
+                options.append({
+                    "from_node_id": origin, "to_node_id": target, "possible_followup_id": next_node,
+                    "concept_id": field, "field": "assertion_status", "operator": "eq", "value": "absent",
+                    "basis": "有不同问诊的回答和后续主题可回查" if pair else "相邻问题采集同一字段",
+                    "evidence_ids": pair,
+                })
+    options.sort(key=lambda option: not option["evidence_ids"])
+    return [{**option, "option_id": f"B{index}"} for index, option in enumerate(options[:24], 1)]
+
+
+def _selected_branches(result: dict[str, Any], options: list[dict[str, Any]]) -> dict[str, Any]:
+    lookup = {option["option_id"]: option for option in options}
+    selected = result["selected_options"]
+    if not isinstance(selected, list) or len(selected) > len(options):
+        raise TopologyValidationError(["请把选中的分流候选写入 selected_options 数组。"])
+    priorities = Counter()
+    branches = []
+    for item in selected:
+        option_id = item.get("option_id") if isinstance(item, dict) else None
+        option = lookup.pop(option_id, None) if isinstance(option_id, str) else None
+        reason = item.get("reason") if isinstance(item, dict) else None
+        if option is None or not isinstance(reason, str) or not reason.strip():
+            raise TopologyValidationError(["请使用列表中互不重复的候选编号，并说明可略过该补问的依据。"])
+        source = option["from_node_id"]
+        priorities[source] += 1
+        evidence = item.get("evidence_ids")
+        branches.append({
+            **{key: option[key] for key in RULE_KEYS if key != "priority"},
+            "priority": priorities[source], "reason": reason.strip(),
+            "evidence_ids": [*option["evidence_ids"], *(evidence if isinstance(evidence, list) else [])],
+        })
+    return {"branches": branches}
+
+
+def _option_messages(messages: list[dict[str, str]], options: list[dict[str, Any]]) -> list[dict[str, str]]:
+    instruction = (
+        "\n\n本轮只审核候选分流。请结合原问法、字段和引文，确认 possible_followup_id 问的是否是同一个事实的细节，"
+        "并且在当前字段被明确否认时可以略过。通用采集和含义独立的问题应继续问。语料中的先后顺序仅供核对。"
+        "未知、未提到和不确定均沿默认问序。拒绝无法说明适用条件的候选。"
+        '返回 {"selected_options":[{"option_id":"候选编号","reason":"明确说明该补问为何可略过",'
+        '"evidence_ids":["引用编号"]}]}。没有合适候选时返回 {"selected_options":[]}。候选表为 '
+        + json.dumps(options, ensure_ascii=False)
+    )
+    system = {**messages[0], "content": messages[0]["content"] + instruction}
+    return [system, *messages[1:]]
 
 
 def _condition_only_messages(
@@ -329,13 +420,23 @@ def request_topology_suggestion(
     sources: list[dict[str, Any]], request: Callable[[list[dict[str, str]]], Any],
     *, condition_only_first: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], dict[str, Any]]:
-    prompt = _condition_only_messages(messages, nodes) if condition_only_first else list(messages)
+    options = _followup_options(nodes, concepts, sources)
+    if options:
+        prompt = _option_messages(messages, options)
+    else:
+        prompt = _condition_only_messages(messages, nodes) if condition_only_first else list(messages)
     proposal = None
     for attempt in (1, 2):
         try:
             result = request(prompt)
             proposal = result
-            if ((condition_only_first or attempt > 1) and isinstance(result, dict)
+            selected_options = isinstance(result, dict) and "selected_options" in result
+            if selected_options:
+                proposal = _selected_branches(result, options)
+                if options and not proposal["branches"]:
+                    raise TopologySuggestionError("模型未确认可以略过的补问。请核对通用问题和可选补问的适用条件。",
+                                                  proposal, attempts=attempt)
+            elif ((condition_only_first or attempt > 1) and isinstance(result, dict)
                     and "branches" not in result and isinstance(result.get("rules"), list)):
                 # Some models keep the original envelope after the format changes.
                 proposal = {"branches": [rule for rule in result["rules"]
@@ -346,4 +447,5 @@ def request_topology_suggestion(
                 raise TopologySuggestionError(f"模型未生成可校验的拓扑草案。{exc}", proposal) from exc
             prompt = _condition_only_messages(messages, nodes, str(exc))
         else:
-            return topology, notes, branch_nodes, {**generation, "attempts": attempt}
+            method = "followup_selection" if selected_options else "model_rules"
+            return topology, notes, branch_nodes, {**generation, "attempts": attempt, "branch_method": method}

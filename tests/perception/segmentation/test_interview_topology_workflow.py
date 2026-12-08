@@ -15,6 +15,7 @@ from scripts.interviews.offline_sop_pipeline import save_manifest, write_json, w
 from src.perception.segmentation.interview_knowledge import KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, load_knowledge_base
 from src.perception.segmentation.interview_simulation_state import SimulationConflict
 from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW
+from src.perception.segmentation.interview_topology import choose_transition
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
 
 
@@ -249,6 +250,8 @@ class InterviewTopologyWorkflowTests(TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["cases"][0]["qwen_path"], ["Q01", "Q02", "Q03"])
         self.assertEqual(report["cases"][0]["codex_path"], ["Q01", "Q03"])
+        with self.assertRaisesRegex(ValueError, "最新 Qwen 对照结果未通过校验"):
+            self.service.preview_topology_baseline(self.batch, approval["editing_revision"])
         self.assertEqual(self.service.get_topology(self.batch), approval)
 
     def test_coverage_preserves_node_ids_and_explains_exclusions(self) -> None:
@@ -309,10 +312,41 @@ class InterviewTopologyWorkflowTests(TestCase):
         archives = list(packet_path.parent.glob("qwen_topology_failed_*.json"))
         self.assertEqual(len(archives), 1)
         self.assertEqual(json.loads(archives[0].read_text(encoding="utf-8")), failed)
+        current = self.service.get_topology(self.batch)
+        preview = self.service.preview_topology_baseline(self.batch, current["editing_revision"])
+        self.assertEqual(preview["topology"], saved["topology"])
+        self.assertEqual(preview["model_suggestion"]["source"], "qwen_baseline")
+        self.assertEqual(self.service.get_topology(self.batch), current)
         with redirect_stdout(StringIO()) as output:
             self.assertEqual(topology_comparison.main([*cli, "inspect", "--packet", str(packet_path)]), 0)
         self.assertIn("候选 3 个 · 拓扑纳入 3 个", output.getvalue())
         self.assertIn("模型输入 0 组脱敏摘录", output.getvalue())
+
+    def test_model_selects_followup_and_shows_rule_engine_examples(self) -> None:
+        self.draft["nodes"][1].update(candidate_question="如果有这段病史，当时是怎么了解到的？",
+                                      concept_ids=["history.diabetes"])
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        response = {"selected_options": [{"option_id": "B1", "reason": "第二问用于补充已有病史的细节。"}]}
+        with patch("src.perception.segmentation.interview_workflow.local_chat", return_value=response) as model:
+            suggestion = self.service.suggest_topology(self.batch, current["editing_revision"])
+        self.assertIn('"possible_followup_id": "Q02"', model.call_args.args[2][0]["content"])
+        self.assertEqual(suggestion["branch_node_ids"], ["Q01"])
+        self.assertEqual(suggestion["model_suggestion"]["branch_method"], "followup_selection")
+        topology = suggestion["topology"]
+        examples = suggestion["branch_examples"]["Q01"]
+        self.assertEqual({example["to_node_id"] for example in examples}, {"Q02", "Q03"})
+        for example in examples:
+            self.assertEqual(choose_transition(topology, "Q01", example["states"])["to_node_id"], example["to_node_id"])
+        for state in ("missing", "unknown", "uncertain"):
+            self.assertEqual(choose_transition(topology, "Q01", [
+                {"concept_id": "history.diabetes", "state": state},
+            ])["to_node_id"], "Q02")
+        with patch("src.perception.segmentation.interview_workflow.local_chat",
+                   return_value={"selected_options": []}) as model:
+            with self.assertRaisesRegex(ValueError, "未确认可以略过的补问"):
+                self.service.suggest_topology(self.batch, current["editing_revision"])
+        self.assertEqual(model.call_count, 1)
 
     def test_target_error_recovers_using_existing_sop_ids_and_generated_defaults(self) -> None:
         question_ids = [f"Q{i:02d}" for i in range(1, 15) if i != 12]

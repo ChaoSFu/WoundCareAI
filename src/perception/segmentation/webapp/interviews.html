@@ -228,6 +228,7 @@
             <div id="topologyEditor" hidden>
               <div class="interview-stage-toolbar">
                 <button id="suggestTopologyBtn" type="button">模型生成拓扑草案</button>
+                <button id="previewTopologyBaselineBtn" type="button">载入 Qwen 对照</button>
                 <span id="topologySuggestionSummary" class="interview-inline-note" hidden></span>
               </div>
               <div class="interview-topology-entry">
@@ -254,6 +255,10 @@
                     <button id="addTopologyRuleBtn" type="button">添加规则</button>
                   </div>
                   <div id="topologyRules" class="interview-topology-rules"></div>
+                  <div id="topologyBranchExamples" class="interview-sop-evidence" hidden>
+                    <strong>分流试例 · 当前节点</strong>
+                    <ul id="topologyBranchExampleList"></ul>
+                  </div>
                 </section>
               </div>
               <ul id="topologyErrors" class="interview-topology-errors" aria-label="规则校验提示" hidden></ul>
@@ -339,6 +344,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-topology-repair-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-topology-options-1"></script>
 </body>
 </html>

@@ -35,9 +35,10 @@ from .interview_sop import (
     sop_input_observations, sop_source_state,
 )
 from .interview_topology import (
-    TopologyValidationError, branching_nodes, choose_transition, normalize_topology, sequential_topology,
+    TopologyValidationError, branch_examples, choose_transition, normalize_topology, sequential_topology,
 )
 from .interview_topology_suggestion import (
+    TOPOLOGY_COMPARISONS, normalize_topology_suggestion, read_topology_input,
     request_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
 )
 
@@ -651,14 +652,14 @@ class InterviewWorkflowService:
         candidate_revision = _json_revision([sop.get("review_revision"), nodes, concepts]) if isinstance(candidate, dict) else None
         topology = record["topology"] if record else sequential_topology(nodes)
         errors = []
-        branch_node_ids = None
+        examples = None
         if nodes:
             try:
                 topology = normalize_topology(topology, nodes, concepts)
             except TopologyValidationError as exc:
                 errors = exc.errors
             else:
-                branch_node_ids = branching_nodes(topology, concepts)
+                examples = branch_examples(topology, concepts)
         else:
             errors = ["当前批次没有可用于拓扑配置的 SOP 节点。"]
         stale_reason = ""
@@ -669,7 +670,8 @@ class InterviewWorkflowService:
         status = ("stale" if stale_reason else record["status"]) if record else "missing"
         return {
             "topology": topology,
-            "branch_node_ids": branch_node_ids,
+            "branch_node_ids": list(examples) if examples is not None else None,
+            "branch_examples": examples or {},
             "available": status == "approved" and not errors,
             "status": status,
             "validation_errors": errors,
@@ -728,26 +730,76 @@ class InterviewWorkflowService:
         if expected_revision is None:
             raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再生成。")
         current, inputs, counts = self.prepare_topology_suggestion(batch_id, expected_revision)
-        root = self._root(batch_id)
-        path = root / SOP_TOPOLOGY
         base_url, model = self._llm_settings()
         with self._llm_lock:
-            topology, notes, branch_node_ids, generation = request_topology_suggestion(
+            topology, notes, _, generation = request_topology_suggestion(
                 topology_suggestion_messages(inputs), current["nodes"], current["concepts"], inputs["sources"],
                 lambda messages: local_chat(base_url, model, messages, 120, 5000),
             )
+        return self._stage_topology_suggestion(batch_id, current, topology, model, notes, {**generation, **counts})
+
+    def preview_topology_baseline(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
+        self._ensure_idle()
+        root = self._root(batch_id)
+        sop = self.get_sop(batch_id)
+        current = self._topology_view(root / SOP_TOPOLOGY, sop)
+        if expected_revision != current["editing_revision"]:
+            raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再预览。")
+        if not current["nodes"] or sop.get("needs_rebuild"):
+            raise ValueError("请先生成当前批次的有效 SOP 草案。")
+        directory = root / TOPOLOGY_COMPARISONS
+        results = sorted(directory.glob("*/qwen_topology.json"), key=lambda path: path.lstat().st_mtime_ns, reverse=True)
+        for result_path in results:
+            packet_path = result_path.with_name("topology_input.json")
+            if (not re.fullmatch(r"[0-9a-f]{32}", result_path.parent.name)
+                    or result_path.resolve() != result_path or packet_path.resolve() != packet_path):
+                continue
+            packet = read_topology_input(packet_path)
+            if packet["batch_id"] != batch_id or packet.get("candidate_revision") != current["candidate_revision"]:
+                continue
+            baseline = read_json(result_path)
+            if baseline.get("input_revision") != packet["input_revision"]:
+                raise ValueError("Qwen 对照结果与材料指纹不一致。")
+            if baseline.get("status") != "valid":
+                raise ValueError(f"最新 Qwen 对照结果未通过校验。{baseline.get('error', '')[:320]}")
+            stored = baseline["topology"]
+            evidence = {rule_key(note["rule"]): note for note in baseline.get("notes", [])}
+            rules = []
+            for rule in stored["rules"]:
+                note = evidence.get(rule_key(rule), {})
+                rules.append({**rule, "reason": note.get("reason"),
+                              "evidence_ids": [source["source_id"] for source in note.get("sources", [])]})
+            topology, notes, _, generation = normalize_topology_suggestion(
+                {**stored, "rules": rules}, current["nodes"], current["concepts"], packet["inputs"]["sources"],
+            )
+            metadata = {**packet["counts"], **generation, "source": "qwen_baseline",
+                        "input_revision": packet["input_revision"],
+                        "default_route_source": baseline.get("default_route_source", "model"),
+                        "branch_method": baseline.get("branch_method", "model_rules"),
+                        "adjusted_conditions": baseline.get("adjusted_conditions", [])}
+            return self._stage_topology_suggestion(batch_id, current, topology, baseline["model"], notes, metadata)
+        raise ValueError("当前 SOP 版本还没有已生成的 Qwen 对照结果。")
+
+    def _stage_topology_suggestion(
+        self, batch_id: str, current: dict[str, Any], topology: dict[str, Any], model: str,
+        notes: list[dict[str, Any]], metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        root = self._root(batch_id)
+        path = root / SOP_TOPOLOGY
         proposal = {"suggestion_id": uuid.uuid4().hex, "model": model, "generated_at": _now(),
-                    "candidate_revision": current["candidate_revision"], "notes": notes, **generation, **counts}
+                    "candidate_revision": current["candidate_revision"], "notes": notes, **metadata}
         with session_write_lock(path):
             latest = self.get_topology(batch_id)
-            if latest["editing_revision"] != expected_revision:
+            if latest["editing_revision"] != current["editing_revision"]:
                 raise SimulationConflict("生成期间拓扑或 SOP 已更新，请重新加载后再生成。")
             _atomic_private_write(root / SOP_TOPOLOGY_SUGGESTION, json.dumps(proposal, ensure_ascii=False) + "\n")
         self._audit(batch_id, "sop_topology_suggested", details={
             "suggestion_id": proposal["suggestion_id"], "candidate_revision": current["candidate_revision"],
-            "model": model, **counts,
+            "model": model, "source": metadata.get("source", "model"),
+            **{key: value for key, value in metadata.items() if key.endswith("_count")},
         })
-        return {"topology": topology, "branch_node_ids": branch_node_ids, "model_suggestion": proposal}
+        examples = metadata["branch_examples"]
+        return {"topology": topology, "branch_node_ids": list(examples), "branch_examples": examples, "model_suggestion": proposal}
 
     def save_topology(
         self, batch_id: str, topology: object, expected_revision: str | None, action: str,

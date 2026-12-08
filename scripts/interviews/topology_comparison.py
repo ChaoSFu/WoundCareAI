@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -25,17 +24,10 @@ from src.perception.segmentation.interview_topology import (
     FIELD_STATES, KNOWN_ASSERTIONS, TopologyValidationError, choose_transition, normalize_topology,
 )
 from src.perception.segmentation.interview_topology_suggestion import (
-    TopologySuggestionError, normalize_topology_suggestion, request_topology_suggestion, topology_suggestion_messages,
+    TOPOLOGY_COMPARISONS as COMPARISONS, TopologySuggestionError, input_revision, normalize_topology_suggestion,
+    read_topology_input, request_topology_suggestion, topology_suggestion_messages,
 )
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
-
-
-COMPARISONS = Path("review/topology_comparisons")
-
-
-def input_revision(material: dict[str, Any]) -> str:
-    content = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def print_coverage(packet: dict[str, Any], node_coverage: dict[str, Any] | None, stream: TextIO) -> None:
@@ -72,15 +64,10 @@ def export_packet(args: argparse.Namespace) -> None:
 
 
 def read_packet(path: Path, project_root: Path) -> dict[str, Any]:
-    packet = read_json(path)
-    if not isinstance(packet, dict) or packet.get("schema_version") != 1 or not isinstance(packet.get("batch_id"), str):
-        raise PipelineError("请输入当前项目导出的拓扑材料 JSON。")
+    packet = read_topology_input(path)
     comparison_root = batch_root(packet["batch_id"], project_root).resolve() / COMPARISONS
     if path.resolve().parent.parent != comparison_root or path.name != "topology_input.json":
         raise PipelineError("请使用导出时打印的服务器材料路径。")
-    frozen = {key: value for key, value in packet.items() if key != "input_revision"}
-    if packet.get("input_revision") != input_revision(frozen):
-        raise PipelineError("材料内容与导出指纹不一致，请重新导出后在同一份材料上比较。")
     return packet
 
 
@@ -124,7 +111,7 @@ def generate_baseline(packet: dict[str, Any], model: str, base_url: str, *, retr
             condition_only_first=retry,
         )
     except TopologySuggestionError as exc:
-        baseline.update(status="invalid", attempts=2, error=str(exc))
+        baseline.update(status="invalid", attempts=exc.attempts, error=str(exc))
         try:
             topology, notes, branches, generation = normalize_topology_suggestion(
                 exc.last_result, inputs["sop_nodes"], inputs["fields"], inputs["sources"], require_branches=False,

@@ -1707,6 +1707,17 @@ def create_app(state: AnnotationServerState) -> FastAPI:
         except Exception as exc:
             _raise_bad_request(exc)
 
+    @app.post("/api/interviews/batches/{batch_id}/sop/topology/preview-baseline")
+    async def preview_interview_topology_baseline(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = await run_in_threadpool(
+                app.state.interview_workflow.preview_topology_baseline, batch_id, payload.get("expected_revision"),
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
     @app.post("/api/interviews/batches/{batch_id}/simulations")
     async def start_interview_simulation(batch_id: str, request: Request) -> JSONResponse:
         try:

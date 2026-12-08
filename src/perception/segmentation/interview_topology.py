@@ -240,14 +240,14 @@ def _condition_examples(conditions: list[dict[str, Any]], definition: dict[str, 
     return states
 
 
-def branching_nodes(topology: dict[str, Any], concept_catalog: Sequence[dict[str, Any]]) -> list[str]:
-    """Find reachable nodes with different destinations after applying rule priority."""
+def branch_examples(topology: dict[str, Any], concept_catalog: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Find field states that lead to distinct destinations after applying rule priority."""
     grouped = defaultdict(list)
     catalog = {definition["concept_id"]: definition for definition in concept_catalog}
     for rule in topology["rules"]:
         grouped[rule["from_node_id"]].append(rule)
 
-    destinations: dict[str, set[str | None]] = {}
+    destinations: dict[str, dict[str | None, list[dict[str, Any]]]] = {}
     for node, rules in grouped.items():
         conditions = defaultdict(list)
         for rule in rules:
@@ -255,17 +255,20 @@ def branching_nodes(topology: dict[str, Any], concept_catalog: Sequence[dict[str
                 conditions[rule["concept_id"]].append(rule)
         remaining = {concept: _condition_examples(entries, catalog.get(concept, {}))
                      for concept, entries in conditions.items()}
-        targets = destinations[node] = set()
+        targets = destinations[node] = {}
         # Later rules only see field states that missed all earlier conditions.
         for rule in rules:
+            target = rule["to_node_id"]
             if rule["field"] == "default":
-                targets.add(rule["to_node_id"])
+                targets.setdefault(target, [{"concept_id": concept, **states[0]} for concept, states in remaining.items()])
                 break
             concept = rule["concept_id"]
             examples = remaining[concept]
             unmatched = [state for state in examples if not _condition_matches(rule, state)]
-            if len(examples) != len(unmatched):
-                targets.add(rule["to_node_id"])
+            if len(examples) != len(unmatched) and target not in targets:
+                matched = next(state for state in examples if _condition_matches(rule, state))
+                targets[target] = [{"concept_id": field, **(matched if field == concept else states[0])}
+                                   for field, states in remaining.items()]
             if not unmatched:
                 break
             remaining[concept] = unmatched
@@ -278,4 +281,11 @@ def branching_nodes(topology: dict[str, Any], concept_catalog: Sequence[dict[str
             continue
         reachable.add(node)
         queued.extend(target for target in destinations[node] if target is not None)
-    return [node for node, targets in destinations.items() if node in reachable and len(targets) > 1]
+    return {
+        node: [{"to_node_id": target, "states": states} for target, states in targets.items()]
+        for node, targets in destinations.items() if node in reachable and len(targets) > 1
+    }
+
+
+def branching_nodes(topology: dict[str, Any], concept_catalog: Sequence[dict[str, Any]]) -> list[str]:
+    return list(branch_examples(topology, concept_catalog))
