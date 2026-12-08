@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-encounters-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-suggestion-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -225,6 +225,10 @@
             </div>
             <p id="topologyNotice" class="interview-inline-note" role="status"></p>
             <div id="topologyEditor" hidden>
+              <div class="interview-stage-toolbar">
+                <button id="suggestTopologyBtn" type="button">模型生成拓扑草案</button>
+                <span id="topologySuggestionSummary" class="interview-inline-note" hidden></span>
+              </div>
               <div class="interview-topology-entry">
                 <label class="interview-topology-field">入口问题 <select id="topologyEntry"></select></label>
                 <label class="interview-topology-field">查看和编辑问题的分支 <select id="topologyNode"></select></label>
@@ -330,6 +334,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-sop-regenerate-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-topology-suggestion-1"></script>
 </body>
 </html>

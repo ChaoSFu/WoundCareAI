@@ -28,13 +28,19 @@ from .interview_simulation_state import (
     evidence_for_item, progress_fields, request_fingerprint, session_write_lock, valid_fact_value,
 )
 from .interview_encounters import encounter_suggestion_messages, validate_suggestions, validate_transcript_encounters
+from .interview_knowledge import load_knowledge_base, retrieve_knowledge
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import (
-    SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs, sop_source_state,
+    SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
+    sop_input_observations, sop_source_state,
 )
 from .interview_topology import TopologyValidationError, choose_transition, normalize_topology
+from .interview_topology_suggestion import (
+    normalize_topology_suggestion, rule_key, topology_suggestion_context, topology_suggestion_messages,
+)
 
 from scripts.interviews.offline_sop_pipeline import (
+    LLMOutputError,
     append_batch_audio,
     batch_root,
     local_chat,
@@ -53,6 +59,7 @@ CONCEPT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
 SIMULATION_FACT_SCHEMA_ID = "woundcare.interview_fact"
 SIMULATION_FACT_SCHEMA_VERSION = "1.2.0"
 SOP_TOPOLOGY = Path("review/sop_topology.json")
+SOP_TOPOLOGY_SUGGESTION = Path("review/sop_topology_suggestion.json")
 SOP_REVIEW_TEXT_FIELDS = ("question_intent", "candidate_question", "trigger_hypothesis", "next_step_hypothesis")
 ALLOWED_ROLES = {"unknown", "patient", "clinician", "caregiver", "other"}
 MAX_AUDIO_FILES = 50
@@ -677,11 +684,69 @@ class InterviewWorkflowService:
             "topology_revision": record["revision"] if record else None,
             "reviewer": record.get("reviewer") if record else None,
             "reviewed_at": record.get("reviewed_at") if record else None,
+            "model_suggestion": record.get("model_suggestion") if record and not stale_reason else None,
             "nodes": nodes,
             "concepts": concepts,
         }
 
-    def save_topology(self, batch_id: str, topology: object, expected_revision: str | None, action: str) -> dict[str, Any]:
+    def suggest_topology(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
+        self._ensure_idle()
+        root = self._root(batch_id)
+        path = root / SOP_TOPOLOGY
+        sop = self.get_sop(batch_id)
+        current = self._topology_view(path, sop)
+        if expected_revision != current["editing_revision"]:
+            raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再生成。")
+        nodes = current["nodes"]
+        if not nodes or sop.get("needs_rebuild"):
+            raise ValueError("请先生成当前批次的有效 SOP 草案。")
+        candidate = sop["candidate"]
+        concepts = current["concepts"]
+        _, rows = self._manifest(batch_id)
+        transcripts = {
+            row["demo_id"]: read_jsonl(root / "redaction" / f"{row['demo_id']}.jsonl")
+            for row in rows if all(row.get(field) == "approved" for field in (
+                "authorization_status", "transcript_status", "redaction_status",
+            ))
+        }
+        observations = sop_input_observations(
+            self.get_observations(batch_id), include_pending=bool(candidate.get("candidate_input_revision")),
+        )
+        knowledge = load_knowledge_base(self.project_root)
+        retrieved = retrieve_knowledge(knowledge, {field for node in nodes for field in node["concept_ids"]}, concepts)
+        inputs, counts = topology_suggestion_context(
+            nodes, candidate["nodes"], observations, transcripts, concepts, retrieved,
+        )
+        base_url, model = self._llm_settings()
+        messages = topology_suggestion_messages(inputs)
+        with self._llm_lock:
+            for attempt in range(2):
+                try:
+                    result = local_chat(base_url, model, messages, 120, 5000)
+                    topology, notes = normalize_topology_suggestion(result, nodes, concepts, inputs["sources"])
+                except (LLMOutputError, TopologyValidationError) as exc:
+                    if attempt:
+                        raise ValueError(f"模型未生成可校验的拓扑草案。{exc}") from exc
+                    messages.append({"role": "user", "content": f"请按原要求重新返回完整 JSON，并修复以下问题。{str(exc)[:500]}"})
+                else:
+                    break
+        proposal = {"suggestion_id": uuid.uuid4().hex, "model": model, "generated_at": _now(),
+                    "candidate_revision": current["candidate_revision"], "notes": notes, **counts}
+        with session_write_lock(path):
+            latest = self.get_topology(batch_id)
+            if latest["editing_revision"] != expected_revision:
+                raise SimulationConflict("生成期间拓扑或 SOP 已更新，请重新加载后再生成。")
+            _atomic_private_write(root / SOP_TOPOLOGY_SUGGESTION, json.dumps(proposal, ensure_ascii=False) + "\n")
+        self._audit(batch_id, "sop_topology_suggested", details={
+            "suggestion_id": proposal["suggestion_id"], "candidate_revision": current["candidate_revision"],
+            "model": model, **counts,
+        })
+        return {"topology": topology, "model_suggestion": proposal}
+
+    def save_topology(
+        self, batch_id: str, topology: object, expected_revision: str | None, action: str,
+        suggestion_id: str | None = None,
+    ) -> dict[str, Any]:
         self._ensure_idle()
         if action not in ("save", "approve"):
             raise ValueError("请选择保存草稿或确认用于模拟。")
@@ -714,6 +779,18 @@ class InterviewWorkflowService:
                 "reviewer": self.reviewer if action == "approve" else None,
                 "reviewed_at": _now() if action == "approve" else None,
             }
+            suggestion = current["model_suggestion"]
+            if suggestion_id and (not suggestion or suggestion.get("suggestion_id") != suggestion_id):
+                suggestion_path = self._root(batch_id) / SOP_TOPOLOGY_SUGGESTION
+                proposal = read_json(suggestion_path) if suggestion_path.is_file() else {}
+                if (proposal.get("suggestion_id") != suggestion_id
+                        or proposal.get("candidate_revision") != current["candidate_revision"]):
+                    raise SimulationConflict("模型建议已更新，请重新生成后再保存。")
+                suggestion = proposal
+            if suggestion:
+                kept_rules = {rule_key(rule) for rule in topology["rules"] if isinstance(rule, dict)}
+                notes = [note for note in suggestion["notes"] if rule_key(note["rule"]) in kept_rules]
+                record["model_suggestion"] = {**suggestion, "notes": notes}
             _atomic_private_write(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
             self._audit(batch_id, "sop_topology_saved", details={
                 "topology_revision": record["revision"],

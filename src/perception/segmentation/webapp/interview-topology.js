@@ -14,6 +14,11 @@ const ruleStates = {
 };
 const assertions = { present: '明确提供', absent: '明确否认' };
 const endLabel = '结束模拟';
+const ruleKeys = ['from_node_id', 'concept_id', 'field', 'operator', 'value', 'to_node_id', 'priority'];
+
+function ruleKey(rule) {
+  return JSON.stringify(ruleKeys.map((key) => rule[key] ?? null));
+}
 
 function replaceOptions(select, choices, value) {
   select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
@@ -51,13 +56,16 @@ function nodeLabel(node) {
 export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, onAvailabilityChange }) {
   let record = null;
   let draft = null;
+  let modelSuggestion = null;
   let baseline = '';
   let revision = null;
   let candidateRevision = '';
   let selected = '';
   let loadToken = 0;
   let saving = false;
+  let generating = false;
   let error = '';
+  const evidenceByRule = new WeakMap();
 
   const nodes = () => record?.nodes || [];
   const orphanedRules = () => {
@@ -65,20 +73,22 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     return (draft?.rules || []).filter((rule) => !ids.has(rule.from_node_id));
   };
   const concepts = () => new Map((record?.concepts || []).map((item) => [item.concept_id, item]));
-  const serialize = () => JSON.stringify(draft);
+  const serialize = () => JSON.stringify([draft, modelSuggestion?.suggestion_id ?? null]);
   const hasChanges = () => Boolean(draft && serialize() !== baseline);
   const hasConflict = () => Boolean(hasChanges()
     && (revision !== record?.editing_revision || candidateRevision !== record?.candidate_revision));
-  const controlsLocked = () => saving || isBusy() || !canEdit() || hasConflict();
+  const controlsLocked = () => saving || generating || isBusy() || !canEdit() || hasConflict();
   const available = () => Boolean(record?.available && canEdit());
 
   function reset() {
     loadToken += 1;
     record = null;
     draft = null;
+    modelSuggestion = null;
     selected = '';
     error = '';
     saving = false;
+    generating = false;
     render();
     onAvailabilityChange();
   }
@@ -92,6 +102,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
         entry_node_id: topology?.entry_node_id || nodes()[0]?.question_id || '',
         rules: (topology?.rules || []).map((rule) => ({ ...rule })),
       };
+      modelSuggestion = next.model_suggestion || null;
       baseline = serialize();
       revision = next.editing_revision;
       candidateRevision = next.candidate_revision;
@@ -177,7 +188,39 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     Object.assign(rule, changes);
     renderGraph();
     if (redraw) renderRules();
+    else renderRuleEvidence(rule);
     updateControls();
+  }
+
+  function renderRuleEvidence(rule) {
+    const region = evidenceByRule.get(rule);
+    if (!region) return;
+    const key = ruleKey(rule);
+    const note = modelSuggestion?.notes?.find((entry) => ruleKey(entry.rule) === key);
+    region.replaceChildren();
+    region.hidden = !note;
+    if (!note) return;
+    const details = document.createElement('details');
+    details.className = 'interview-sop-evidence';
+    const summary = document.createElement('summary');
+    summary.textContent = note.sources.length ? '模型理由与引用' : '模型理由 · 待核对的流程假设';
+    details.append(summary);
+    const addParagraph = (text) => {
+      const p = document.createElement('p');
+      p.textContent = text;
+      details.append(p);
+    };
+    if (note.reason) addParagraph(note.reason);
+    for (const source of note.sources) {
+      if (source.kind === 'transcript') {
+        addParagraph(`${source.demo_id} · ${source.encounter_id}`);
+        source.segments.forEach((segment) => addParagraph(`${segment.segment_id} · “${segment.quote}”`));
+      } else {
+        addParagraph(`专业资料 · ${source.title} · ${source.locator} · ${source.chunk_id}`);
+        addParagraph(source.text);
+      }
+    }
+    region.append(details);
   }
 
   function valueField(rule) {
@@ -247,6 +290,11 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       $('addTopologyRuleBtn').focus();
     });
     fieldset.append(remove);
+    const evidence = document.createElement('div');
+    evidence.className = 'interview-topology-rule-evidence';
+    fieldset.append(evidence);
+    evidenceByRule.set(rule, evidence);
+    renderRuleEvidence(rule);
     return fieldset;
   }
 
@@ -303,18 +351,26 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     const enabled = Boolean(draft && nodes().length);
     const locked = controlsLocked();
     const conflict = hasConflict();
+    const preview = modelSuggestion?.suggestion_id && modelSuggestion.suggestion_id !== record?.model_suggestion?.suggestion_id;
     $('topologyEditor').hidden = !enabled;
-    $('topologyStatus').className = `status-chip ${available() ? 'ready' : enabled ? 'progress' : ''}`;
-    $('topologyStatus').textContent = topologyStatuses[record?.status] || '待配置';
+    $('topologyStatus').className = `status-chip ${available() && !preview ? 'ready' : enabled ? 'progress' : ''}`;
+    $('topologyStatus').textContent = preview ? '模型草案 · 待确认' : topologyStatuses[record?.status] || '待配置';
     const review = record?.reviewer ? ` · ${record.reviewer}${record.reviewed_at ? ` · ${new Date(record.reviewed_at).toLocaleString()}` : ''}` : '';
     $('topologyNotice').textContent = error || (conflict
       ? '当前 SOP 或拓扑已在别处更新。请重新加载后再提交。'
       : !enabled ? '有可用的 SOP 草案后，可设置入口和分支。'
-        : review && record.status === 'approved' ? `已批准用于管理员沙盒${review}`
-          : record.status === 'stale' ? '原批准版本已失效，请按当前草案复核并批准分支。'
-            : '条件分支按优先级匹配。图中的「结束模拟」仅结束当前测试会话。');
+        : generating ? '本机模型正在生成拓扑草案…'
+          : preview ? '核对入口、条件、默认去向和引用。可编辑后保存草案，再批准用于沙盒。'
+            : review && record.status === 'approved' ? `已批准用于管理员沙盒${review}`
+              : record.status === 'stale' ? '原批准版本已失效，请按当前草案复核并批准分支。'
+                : '条件分支按优先级匹配。图中的「结束模拟」仅结束当前测试会话。');
+    const suggestionSummary = $('topologySuggestionSummary');
+    suggestionSummary.hidden = !modelSuggestion;
+    suggestionSummary.textContent = modelSuggestion
+      ? `${modelSuggestion.model} · 匹配 ${modelSuggestion.observed_encounter_count} 次问诊 · ${modelSuggestion.transcript_excerpt_count} 条脱敏片段 · RAG ${modelSuggestion.knowledge_chunk_count} 条`
+      : '';
     const errors = $('topologyErrors');
-    errors.replaceChildren(...(record?.validation_errors || []).map((message) => {
+    errors.replaceChildren(...(preview ? [] : (record?.validation_errors || [])).map((message) => {
       const item = document.createElement('li');
       item.textContent = message;
       return item;
@@ -328,7 +384,9 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     removeOrphans.hidden = !orphanCount;
     removeOrphans.disabled = locked;
     removeOrphans.textContent = `移除 ${orphanCount} 条失效来源规则`;
-    $('reloadTopologyBtn').disabled = saving;
+    $('reloadTopologyBtn').disabled = saving || generating;
+    $('suggestTopologyBtn').disabled = locked || !enabled;
+    $('suggestTopologyBtn').textContent = generating ? '正在生成拓扑…' : '模型生成拓扑草案';
     $('saveTopologyBtn').disabled = locked || !hasChanges();
     $('approveTopologyBtn').disabled = locked || (available() && !hasChanges());
     $('saveTopologyBtn').textContent = saving ? '正在保存…' : '保存草案';
@@ -351,7 +409,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
 
   async function load(force = false) {
     const batch = getBatch();
-    if (!batch || saving) return;
+    if (!batch || saving || generating) return;
     const token = ++loadToken;
     try {
       const next = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop/topology`);
@@ -369,6 +427,35 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     }
   }
 
+  async function suggest() {
+    const batch = getBatch();
+    if (!draft || !batch || controlsLocked() || !mayDiscard()) return;
+    const token = ++loadToken;
+    generating = true;
+    error = '';
+    updateControls();
+    try {
+      const next = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop/topology/suggest`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_revision: revision }),
+      });
+      if (batch !== getBatch() || token !== loadToken) return;
+      draft = next.topology;
+      modelSuggestion = next.model_suggestion;
+      selected = draft.entry_node_id;
+      render();
+    } catch (err) {
+      if (batch !== getBatch() || token !== loadToken) return;
+      error = err.message;
+      toast(error, true);
+    } finally {
+      if (batch === getBatch() && token === loadToken) {
+        generating = false;
+        updateControls();
+      }
+    }
+  }
+
   async function save(action) {
     const batch = getBatch();
     if (!draft || controlsLocked() || !batch) return;
@@ -379,7 +466,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     try {
       const next = await api(`/api/interviews/batches/${encodeURIComponent(batch)}/sop/topology`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topology: draft, expected_revision: revision, action }),
+        body: JSON.stringify({ topology: draft, expected_revision: revision, action, suggestion_id: modelSuggestion?.suggestion_id }),
       });
       if (batch !== getBatch() || token !== loadToken) return;
       adopt(next, true);
@@ -399,7 +486,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
   }
 
   function mayDiscard() {
-    return !saving && (!hasChanges() || window.confirm('放弃未保存的拓扑规则修改？'));
+    return !saving && !generating && (!hasChanges() || window.confirm('放弃未保存的拓扑规则修改？'));
   }
 
   $('topologyEntry').addEventListener('change', (event) => {
@@ -416,6 +503,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     render();
   });
   $('reloadTopologyBtn').addEventListener('click', () => { if (mayDiscard()) load(true); });
+  $('suggestTopologyBtn').addEventListener('click', suggest);
   $('saveTopologyBtn').addEventListener('click', () => save('save'));
   $('approveTopologyBtn').addEventListener('click', () => save('approve'));
 

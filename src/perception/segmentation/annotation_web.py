@@ -1690,6 +1690,18 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             result = await run_in_threadpool(
                 app.state.interview_workflow.save_topology,
                 batch_id, payload.get("topology"), payload.get("expected_revision"), payload.get("action"),
+                suggestion_id=payload.get("suggestion_id"),
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            _raise_bad_request(exc)
+
+    @app.post("/api/interviews/batches/{batch_id}/sop/topology/suggest")
+    async def suggest_interview_topology(batch_id: str, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            result = await run_in_threadpool(
+                app.state.interview_workflow.suggest_topology, batch_id, payload.get("expected_revision"),
             )
             return JSONResponse(result)
         except Exception as exc:

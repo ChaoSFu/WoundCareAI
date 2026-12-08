@@ -3495,6 +3495,7 @@ code {
 .interview-topology-rule { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
 .interview-topology-rule legend { padding: 0 5px; color: var(--ink); font-size: 12px; font-weight: 700; }
 .interview-topology-rule button { align-self: end; justify-self: start; }
+.interview-topology-rule-evidence { grid-column: 1 / -1; }
 .interview-topology-errors { margin: 12px 0 0; padding: 8px 10px 8px 27px; border-radius: 8px; background: #fff5e7; color: #734719; font-size: 12px; line-height: 1.5; }
 .interview-topology-errors li { margin: 3px 0; overflow-wrap: anywhere; }
 .interview-routing-history { margin: 8px 0 0; padding-left: 20px; color: var(--ink-soft); font-size: 12px; line-height: 1.55; }
