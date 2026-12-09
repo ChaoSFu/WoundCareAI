@@ -214,6 +214,9 @@ def sop_source_state(
             return {"status": "stale", "reason": "试审草案的观察来源尚未完成抽取。"}
         if candidate.get("observation_source_revision") != state["source_revision"]:
             return {"status": "stale", "reason": "全批研读使用的脱敏文本或抽取稿已变化。"}
+    elif ((candidate.get("dialogue_flow") or {}).get("question_count")
+          and candidate.get("observation_source_revision") != state["source_revision"]):
+        return {"status": "stale", "reason": "问答轨迹使用的脱敏文本或抽取稿已变化。"}
     if input_revision:
         observations = sop_input_observations(state, include_pending=includes_pending)
         if input_revision != sop_input_revision(observations):

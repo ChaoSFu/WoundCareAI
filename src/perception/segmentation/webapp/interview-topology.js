@@ -247,6 +247,12 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     for (const source of note.sources) {
       if (source.kind === 'transcript') {
         addParagraph(`${source.demo_id} · ${source.encounter_id}`);
+        if (source.route_support) {
+          const support = source.route_support;
+          const answer = source.answer_candidate;
+          const state = assertions[answer.assertion_status] || ruleStates[answer.assertion_status] || answer.assertion_status;
+          addParagraph(`对齐问答 · ${state}后有 ${support.encounters}/${support.observed_next} 次接 ${answer.later_matched_node_id} · 同类回答共 ${support.paired} 次${support.history_dependent ? ' · 此前信息不同，去向有差异' : ''}`);
+        }
         source.segments.forEach((segment) => addParagraph(`${segment.segment_id} · “${segment.quote}”`));
       } else {
         addParagraph(`专业资料 · ${source.title} · ${source.locator} · ${source.chunk_id}`);
@@ -419,6 +425,8 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     suggestionSummary.textContent = modelSuggestion ? [
       modelSuggestion.model,
       `匹配 ${modelSuggestion.observed_encounter_count} 次问诊`,
+      ...(Number.isInteger(modelSuggestion.dialogue_answer_count)
+        ? [`全批对齐 ${modelSuggestion.dialogue_answer_count} 轮问答`] : []),
       `模型输入 ${modelSuggestion.transcript_excerpt_count} 组脱敏摘录${sourceScope}`,
       `RAG 纳入 ${modelSuggestion.knowledge_chunk_count} 条`,
       ...(modelSuggestion.default_route_source === 'sop_order' ? ['兜底按 SOP 顺序生成'] : []),

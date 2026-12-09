@@ -723,6 +723,7 @@ class InterviewWorkflowService:
         retrieved = retrieve_knowledge(knowledge, {field for node in nodes for field in node["concept_ids"]}, concepts)
         inputs, counts = topology_suggestion_context(
             nodes, candidate["nodes"], observations, transcripts, concepts, retrieved,
+            dialogue_flow=candidate.get("dialogue_flow"),
         )
         return current, inputs, {"batch_recording_count": len(rows), **counts}
 

@@ -43,6 +43,10 @@ def print_coverage(packet: dict[str, Any], node_coverage: dict[str, Any] | None,
     encounters = {(source["demo_id"], source["encounter_id"]) for source in excerpts}
     print(f"模型输入 {len(excerpts)} 组脱敏摘录（来自 {len(recordings)} 份录音、{len(encounters)} 次问诊） · "
           f"纳入 {counts['knowledge_chunk_count']} 条已审核知识片段", file=stream)
+    if "dialogue_encounter_count" in counts:
+        print(f"全批问答分析 · {counts['dialogue_encounter_count']} 次可追踪问诊 · "
+              f"{counts['dialogue_answer_count']} 轮对齐问答 · 模型引用 {counts['aligned_excerpt_count']} 组对齐引文",
+              file=stream)
 
 
 def export_packet(args: argparse.Namespace) -> None:

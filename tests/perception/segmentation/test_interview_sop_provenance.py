@@ -107,6 +107,41 @@ class SOPProvenanceTests(unittest.TestCase):
         self.assertEqual([item["observation_id"] for item in select_sop_observations(items, char_budget=400)],
                          ["obs_a", "obs_d", "obs_c"])
 
+    def test_full_corpus_retains_typed_turns_even_when_their_quotes_are_already_used(self):
+        write = pipeline.write_jsonl
+        write(self.redaction_path, [
+            {"segment_id": "q01", "deidentified_text": "伤口在哪里？"},
+            {"segment_id": "s01", "deidentified_text": "患者说左脚"},
+            {"segment_id": "s02", "deidentified_text": "什么时候发现的？患者说两周"},
+        ])
+        items = [
+            {**self.node, "kind": "question", "concept_id": "wound.location", "source_type": "clinician_statement",
+             "observation": "询问伤口位置", "evidence": [
+                 {"demo_id": "demo_001", "segment_id": "q01", "quote": "伤口在哪里？"},
+             ]},
+            {"kind": "answer", "concept_id": "wound.location", "source_type": "patient_report",
+             "assertion_status": "present", "observation": "回答伤口位置", "evidence": self.evidence},
+            {"kind": "question", "concept_id": "wound.onset", "source_type": "clinician_statement",
+             "observation": "询问出现时间", "evidence": [
+                 {"demo_id": "demo_001", "segment_id": "s02", "quote": "什么时候发现的？"},
+             ]},
+        ]
+        onset = {**self.node, "question_id": "Q02", "concept_ids": ["wound.onset"], "evidence": self.extra_evidence}
+        response = {"nodes": [self.node, onset]}
+        with patch.object(pipeline, "local_chat", side_effect=[{"items": items}, response]) as model:
+            pipeline.cmd_build_sop(self.args(include_pending_observations=True))
+        inputs = json.loads(model.call_args.args[2][1]["content"])
+        self.assertEqual(inputs["dialogue_flow"]["paired_answer_count"], 1)
+        draft = pipeline.read_json(self.root / SOP_CANDIDATE)
+        answer, = draft["dialogue_flow"]["answer_transitions"]
+        self.assertEqual(answer["next_questions"][0]["concept_id"], "wound.onset")
+        self.assertEqual(answer["next_questions"][0]["encounters"], 1)
+        _, topology_inputs, counts = self.service.prepare_topology_suggestion(self.batch)
+        aligned, = [source for source in topology_inputs["sources"] if "route_support" in source]
+        self.assertEqual((aligned["question_id"], aligned["answer_candidate"]["later_matched_node_id"]), ("Q01", "Q02"))
+        self.assertEqual([segment["segment_id"] for segment in aligned["segments"]], ["q01", "s01", "s02"])
+        self.assertEqual(counts["dialogue_answer_count"], 1)
+
     def test_candidate_draft_preserves_observation_review_and_supports_node_rejection(self):
         annotation_path = self.root / "annotations" / "demo_001.json"
         annotation = pipeline.read_json(annotation_path)

@@ -1,4 +1,4 @@
-import { createTopologyEditor } from './interview-topology.js?v=interview-topology-dedup-1';
+import { createTopologyEditor } from './interview-topology.js?v=interview-dialogue-flow-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -148,6 +148,7 @@ function clearSopPanels() {
   $('sopVersionPicker').hidden = true;
   $('sopVersionSelect').replaceChildren();
   $('sopKnowledgeNotice').hidden = true;
+  renderSopDialogueFlow(null);
   renderSopExcludedNodes([]);
   topologyEditor.reset();
 }
@@ -1241,6 +1242,7 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
     const concepts = data.concepts || [];
     nodes.forEach((node, index) => root.append(renderSopNode(node, concepts, index + 1, nodes.length)));
     renderKnowledgeNotice(data.candidate?.knowledge_retrieval, data.candidate?.generation);
+    renderSopDialogueFlow(data.candidate?.dialogue_flow, concepts);
     renderSopExcludedNodes(data.candidate?.generation?.node_validation?.excluded_nodes || []);
     sopState = { batch, data, originalNodes: new Map(collectSopReviews().map((node) => [node.question_id, JSON.stringify(node)])) };
     if (!data.archive_id && typeof data.needs_rebuild === 'boolean') {
@@ -1381,6 +1383,67 @@ function renderKnowledgeNotice(retrieval, generation) {
   if (retrieval?.revision) details.push(`知识库修订 ${String(retrieval.revision).slice(0, 12)}`);
   notice.textContent = details.join(' · ');
   notice.hidden = !details.length;
+}
+
+function renderSopDialogueFlow(flow, concepts = []) {
+  const panel = $('sopDialogueFlow');
+  const body = $('sopDialogueFlowBody');
+  body.replaceChildren();
+  panel.hidden = !flow;
+  panel.open = false;
+  if (!flow) return;
+  const labels = new Map(concepts.map((concept) => [concept.concept_id, concept.label]));
+  const label = (id) => labels.get(id) || id;
+  const add = (parent, content, tag = 'p') => {
+    const element = document.createElement(tag);
+    element.textContent = content;
+    parent.append(element);
+    return element;
+  };
+  add(body, `可追踪 ${flow.traced_recording_count}/${flow.recording_count} 份录音 · ${flow.traced_encounter_count}/${flow.encounter_count} 次问诊 · ${flow.paired_answer_count} 轮对齐问答 · ${flow.unmapped_question_count} 个提问待归并`);
+  if (!flow.question_count) {
+    add(body, '还缺少可定位到医护提问的引文。可从观察复核核对提问角色、采集字段和片段。');
+    return;
+  }
+  flow.paths.slice(0, 3).forEach((path, index) => {
+    add(body, `${index ? '其他实录路径' : '主要实录路径'} · ${path.concept_ids.map(label).join(' → ')} · ${path.encounters} 次问诊呈现此路径`);
+  });
+  const replay = flow.next_question_replay;
+  if (replay?.evaluated) {
+    add(body, `留一录音验证 · 仅看提问命中 ${replay.question_hits}/${replay.evaluated} · 加入回答命中 ${replay.answer_hits}/${replay.evaluated}`);
+  }
+  const describe = (row) => {
+    const choices = row.next_questions.filter((item) => item.encounters).map((item) =>
+      `${label(item.concept_id)} ${item.encounters}/${row.observed_next}`);
+    const unobserved = row.encounters - row.observed_next;
+    return [...choices, ...(unobserved ? [`${unobserved} 次后续未对齐`] : [])].join(' · ');
+  };
+  for (const question of flow.question_transitions) {
+    const section = document.createElement('details');
+    section.className = 'interview-sop-evidence';
+    add(section, `${label(question.concept_id)} · ${question.encounters} 次提问`, 'summary');
+    add(section, `下一问 · ${describe(question)}`);
+    const later = flow.precedence.filter((row) => row.before === question.concept_id).slice(0, 3);
+    if (later.length) {
+      add(section, `常见先后 · ${later.map((row) => `先于${label(row.after)} ${row.encounters}/${row.cooccurrences}`).join(' · ')}`);
+    }
+    for (const row of flow.answer_transitions.filter((entry) => entry.concept_id === question.concept_id)) {
+      const evidence = document.createElement('details');
+      evidence.className = 'interview-sop-evidence';
+      const assertion = assertionLabels[row.answer] || '有冲突';
+      add(evidence, `${assertion} · ${describe(row)}`, 'summary');
+      for (const item of row.next_questions.filter((entry) => entry.example)) {
+        const example = item.example;
+        add(evidence, `${label(item.concept_id)} · ${example.demo_id} · ${example.encounter_id}\n${example.segments.map((ref) => `${ref.segment_id} · “${ref.quote}”`).join('\n')}`);
+      }
+      section.append(evidence);
+    }
+    for (const row of flow.history_contrasts.filter((entry) => entry.concept_id === question.concept_id)) {
+      const assertion = assertionLabels[row.answer] || '有冲突';
+      add(section, `同样回答「${assertion}」时，前面已确认「${label(row.earlier_concept_id)}」的去向 · ${describe(row.earlier_explicit)}\n此前无明确记录的去向 · ${describe(row.earlier_unconfirmed)}`);
+    }
+    body.append(section);
+  }
 }
 
 function renderSopExcludedNodes(excluded) {
