@@ -90,6 +90,7 @@ class SOPProvenanceTests(unittest.TestCase):
         self.assertEqual(draft["generation"], {
             "model": "test", "reviewed_observation_count": 2, "prompt_observation_count": 2,
             "source_encounter_count": 2,
+            "node_validation": {"returned_count": 2, "excluded_nodes": []},
         })
 
     def test_bounded_context_prioritizes_distinct_concepts_and_encounters(self):
@@ -124,13 +125,14 @@ class SOPProvenanceTests(unittest.TestCase):
             "version": "old-draft", "source_demo_ids": ["demo_002"], "nodes": [self.node],
         })
         args = self.args(rebuild=True, include_pending_observations=True)
-        duration_node = {**self.node, "question_id": "Q02", "candidate_question": "什么时候发现的？",
+        duration_node = {**self.node, "question_id": "Q05", "candidate_question": "什么时候发现的？",
                          "concept_ids": ["wound.onset"], "evidence": self.extra_evidence}
         model_nodes = [
-            self.node, duration_node,
-            {**duration_node, "question_id": "Q03", "concept_ids": ["suggested.duration"]},
-            {**duration_node, "question_id": "Q04", "evidence": rejected_quote},
-            {**duration_node, "question_id": "Q05", "evidence": self.evidence},
+            self.node,
+            {**duration_node, "question_id": "Q02", "concept_ids": ["suggested.duration"]},
+            {**duration_node, "question_id": "Q03", "evidence": rejected_quote},
+            {**duration_node, "question_id": "Q04", "evidence": self.evidence},
+            duration_node,
         ]
         def model_response(*call):
             if "transcript_segments" in json.loads(call[2][1]["content"]):
@@ -148,11 +150,19 @@ class SOPProvenanceTests(unittest.TestCase):
         self.assertEqual([archive["version"] for archive in sop["archives"]], ["old-draft"])
         self.assertTrue(sop["candidate"]["candidate_input_revision"])
         self.assertEqual(sop["candidate"]["generation"]["candidate_observation_count"], 2)
-        self.assertEqual([node["question_id"] for node in sop["candidate"]["nodes"]], ["Q01", "Q02"])
+        self.assertEqual([node["question_id"] for node in sop["candidate"]["nodes"]], ["Q01", "Q05"])
+        self.assertEqual(sop["candidate"]["generation"]["node_validation"], {
+            "returned_count": 5,
+            "excluded_nodes": [
+                {"position": 2, "question_id": "Q02", "reason": "采集字段缺失、无效或未登记"},
+                {"position": 3, "question_id": "Q03", "reason": "缺少可核验的本次输入引文"},
+                {"position": 4, "question_id": "Q04", "reason": "引文未支持所选采集字段"},
+            ],
+        })
         self.assertEqual(sop["candidate"]["nodes"][1]["source_observation_ids"], [inputs[1]["observation_id"]])
         self.service.save_sop_reviews(self.batch, [
             {"question_id": "Q01", "decision": "approve"},
-            {"question_id": "Q02", "decision": "reject", "reason": "本轮优先核对位置"},
+            {"question_id": "Q05", "decision": "reject", "reason": "本轮优先核对位置"},
         ], expected_revision=sop["review_revision"])
         self.assertEqual(self.service.start_simulation(self.batch)["progress"]["total_nodes"], 1)
         self.assertEqual(self.service.get_observations(self.batch), before)

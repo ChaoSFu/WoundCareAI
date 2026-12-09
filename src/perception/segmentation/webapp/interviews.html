@@ -209,6 +209,10 @@
             </div>
             <p id="sopDraftNotice" class="interview-inline-note" role="status">生成草案后可评审并开始模拟。</p>
             <p id="sopKnowledgeNotice" class="interview-inline-note" hidden></p>
+            <details id="sopExcludedNodes" class="interview-sop-evidence" hidden>
+              <summary>生成时排除的节点</summary>
+              <ul></ul>
+            </details>
             <div id="sopEditorEmpty" class="interview-empty">先完成观察复核，再生成候选 SOP。</div>
             <div id="sopCandidateList" class="interview-sop-list"></div>
             <div id="sopReviewActions" class="interview-review-actions" hidden>
@@ -344,6 +348,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-topology-dedup-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-sop-review-order-1"></script>
 </body>
 </html>

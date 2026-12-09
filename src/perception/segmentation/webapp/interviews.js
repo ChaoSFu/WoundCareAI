@@ -148,6 +148,7 @@ function clearSopPanels() {
   $('sopVersionPicker').hidden = true;
   $('sopVersionSelect').replaceChildren();
   $('sopKnowledgeNotice').hidden = true;
+  renderSopExcludedNodes([]);
   topologyEditor.reset();
 }
 
@@ -1236,8 +1237,11 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
     $('sopVersionPicker').hidden = !archives.length;
     $('sopEditorEmpty').hidden = Boolean(data.candidate);
     const root = $('sopCandidateList'); root.replaceChildren();
-    for (const node of data.candidate?.nodes || []) root.append(renderSopNode(node, data.concepts || []));
+    const nodes = data.candidate?.nodes || [];
+    const concepts = data.concepts || [];
+    nodes.forEach((node, index) => root.append(renderSopNode(node, concepts, index + 1, nodes.length)));
     renderKnowledgeNotice(data.candidate?.knowledge_retrieval, data.candidate?.generation);
+    renderSopExcludedNodes(data.candidate?.generation?.node_validation?.excluded_nodes || []);
     sopState = { batch, data, originalNodes: new Map(collectSopReviews().map((node) => [node.question_id, JSON.stringify(node)])) };
     if (!data.archive_id && typeof data.needs_rebuild === 'boolean') {
       batchState.sop_needs_rebuild = data.needs_rebuild;
@@ -1275,13 +1279,14 @@ function sopConceptPicker(selected, catalog) {
   return picker;
 }
 
-function renderSopNode(node, concepts) {
+function renderSopNode(node, concepts, position, total) {
   const card = document.createElement('article');
   card.className = 'interview-sop-card';
   card.dataset.questionId = node.question_id;
   const head = document.createElement('div'); head.className = 'interview-sop-head';
   const title = document.createElement('div');
-  const kicker = document.createElement('span'); kicker.textContent = `${node.question_id} · ${node.answer_type || '答案类型待确认'}`;
+  const kicker = document.createElement('span');
+  kicker.textContent = `第 ${position}/${total} 项 · 节点 ${node.question_id} · ${node.answer_type || '答案类型待确认'}`;
   const h = document.createElement('h4'); h.textContent = node.question_intent || node.question_id;
   title.append(kicker, h);
   const decision = document.createElement('select'); decision.dataset.field = 'decision';
@@ -1345,6 +1350,10 @@ function renderKnowledgeNotice(retrieval, generation) {
   const notice = $('sopKnowledgeNotice');
   const details = [];
   if (generation?.model) details.push(`生成模型 ${generation.model}`);
+  const validation = generation?.node_validation;
+  if (validation) {
+    details.push(`模型返回 ${validation.returned_count} 项 · 校验排除 ${validation.excluded_nodes.length} 项`);
+  }
   const coverage = generation?.transcript_coverage;
   if (coverage) {
     details.push(`研读 ${coverage.covered_recording_count}/${coverage.recording_count} 份录音的脱敏文本`,
@@ -1372,6 +1381,18 @@ function renderKnowledgeNotice(retrieval, generation) {
   if (retrieval?.revision) details.push(`知识库修订 ${String(retrieval.revision).slice(0, 12)}`);
   notice.textContent = details.join(' · ');
   notice.hidden = !details.length;
+}
+
+function renderSopExcludedNodes(excluded) {
+  const details = $('sopExcludedNodes');
+  details.hidden = !excluded.length;
+  details.open = false;
+  details.querySelector('ul').replaceChildren(...excluded.map((entry) => {
+    const item = document.createElement('li');
+    const id = entry.question_id ? `（${entry.question_id}）` : '';
+    item.textContent = `模型返回第 ${entry.position} 项${id} · ${entry.reason}`;
+    return item;
+  }));
 }
 
 function field(label, value, name, multiline=false) {

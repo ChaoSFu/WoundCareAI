@@ -1301,23 +1301,33 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
     )
     if not isinstance(result, dict) or not isinstance(result.get("nodes"), list):
         raise PipelineError("SOP 生成响应缺少 nodes 数组")
+    model_nodes = result["nodes"]
     nodes = []
+    excluded_nodes = []
     seen_question_ids: set[str] = set()
-    for node in result["nodes"]:
+    for position, node in enumerate(model_nodes, start=1):
+        model_position: dict[str, int | str] = {"position": position}
         if not isinstance(node, dict):
+            excluded_nodes.append({**model_position, "reason": "节点格式无效"})
             continue
+        question_id = node.get("question_id")
+        # Record standard question IDs without retaining free-form text from rejected nodes.
+        if isinstance(question_id, str) and re.fullmatch(r"Q[0-9]{1,6}", question_id):
+            model_position["question_id"] = question_id
         evidence = validate_evidence(node.get("evidence"), evidence_index)
         evidence = [ref for ref in evidence if any(
             ref["demo_id"] == source["demo_id"] and ref["segment_id"] == source["segment_id"]
             and ref["quote"] in source["quote"] for source in input_refs
         )]
         if not evidence:
+            excluded_nodes.append({**model_position, "reason": "缺少可核验的本次输入引文"})
             continue
         concepts = node.get("concept_ids")
-        question_id = node.get("question_id")
         if not isinstance(concepts, list) or not concepts or any(not isinstance(value, str) or value not in allowed_concepts for value in concepts):
+            excluded_nodes.append({**model_position, "reason": "采集字段缺失、无效或未登记"})
             continue
         if not isinstance(question_id, str) or not question_id.strip() or question_id in seen_question_ids:
+            excluded_nodes.append({**model_position, "reason": "节点 ID 无效或重复"})
             continue
         source_items = [item for item in annotations if any(
             ref["demo_id"] == source["demo_id"] and ref["segment_id"] == source["segment_id"]
@@ -1325,6 +1335,7 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
         )]
         cited_concepts = {item["concept_id"] for item in source_items}
         if not set(concepts).issubset(cited_concepts) and not (include_pending and None in cited_concepts):
+            excluded_nodes.append({**model_position, "reason": "引文未支持所选采集字段"})
             continue
         seen_question_ids.add(question_id)
         for ref in evidence:
@@ -1359,6 +1370,7 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
         ("candidate_input_revision" if include_pending else "accepted_input_revision"): input_revision,
         "generation": {
             "model": args.model,
+            "node_validation": {"returned_count": len(model_nodes), "excluded_nodes": excluded_nodes},
             ("candidate_observation_count" if include_pending else "reviewed_observation_count"): len(all_annotations),
             "prompt_observation_count": len(annotations),
             "source_encounter_count": (
