@@ -412,6 +412,53 @@ class InterviewTopologyWorkflowTests(TestCase):
             with self.assertRaisesRegex(ValueError, "to_node_id='Q12'"):
                 self.service.suggest_topology(self.batch, current["editing_revision"])
 
+    def test_retry_compiles_all_condition_rules_on_a_fifteen_node_draft(self) -> None:
+        for index in range(4, 16):
+            self.draft["nodes"].append({
+                "question_id": f"Q{index:02d}", "candidate_question": "合成问题",
+                "concept_ids": ["wound.location" if index % 2 == 0 else "wound.onset"],
+            })
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        branches = [
+            {"from_node_id": "Q01", "to_node_id": "Q03", "concept_id": "history.diabetes",
+             "field": "assertion_status", "value": "present", "operator": "==", "priority": 4},
+            {"from_node_id": "Q01", "to_node_id": "Q03", "concept_id": "history.diabetes",
+             "field": "state", "value": "unknown", "reason": "合成复核依据"},
+            {"from_node_id": "Q02", "to_node_id": "Q04", "concept_id": "wound.location",
+             "field": "state", "value": "declined", "operator": "=", "priority": None},
+        ]
+        responses = [current["topology"], {"branches": branches}]
+        with patch("src.perception.segmentation.interview_workflow.local_chat", side_effect=responses) as model:
+            suggestion = self.service.suggest_topology(self.batch, current["editing_revision"])
+        self.assertEqual(model.call_count, 2)
+        self.assertIn("field 只可填 state、assertion_status 或 value", model.call_args.args[2][0]["content"])
+        topology = suggestion["topology"]
+        self.assertEqual(suggestion["branch_node_ids"], ["Q01", "Q02"])
+        conditions = [(rule["from_node_id"], rule["operator"], rule["priority"])
+                      for rule in topology["rules"] if rule["field"] != "default"]
+        self.assertEqual(conditions, [("Q01", "eq", 4), ("Q01", "eq", 5), ("Q02", "eq", 1)])
+        self.assertEqual(choose_transition(topology, "Q01", [])["to_node_id"], "Q02")
+        self.assertEqual(choose_transition(topology, "Q02", [
+            {"concept_id": "wound.location", "state": "declined"},
+        ])["to_node_id"], "Q04")
+        self.assertEqual(suggestion["model_suggestion"]["notes"][0]["rule"]["priority"], 5)
+        self.assertEqual(self.service.get_topology(self.batch), current)
+
+    def test_retry_reports_invalid_fields_and_preserves_explicit_operators_for_validation(self) -> None:
+        current = self.service.get_topology(self.batch)
+        branch = {"from_node_id": "Q01", "to_node_id": "Q03", "concept_id": "history.diabetes",
+                  "field": "state", "value": "unknown"}
+        for changes, message in [
+            ({"field": "answer", "operator": "eq"}, "field 须为 state, assertion_status, value 之一"),
+            ({"operator": "contains"}, "operator 须为 eq"),
+        ]:
+            with self.subTest(changes=changes):
+                response = {"branches": [{**branch, **changes}]}
+                with patch("src.perception.segmentation.interview_workflow.local_chat", return_value=response):
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.service.suggest_topology(self.batch, current["editing_revision"])
+
     def test_qwen_retry_collapses_repeated_conditions_across_the_frozen_packet(self) -> None:
         question_ids = [f"Q{i:02d}" for i in range(1, 15) if i != 12]
         self.draft["nodes"] = [

@@ -15,6 +15,7 @@ from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineErro
 
 from .interview_dialogue_flow import ANSWER_ASSERTIONS, dialogue_flow_prompt, discover_dialogue_flow
 from .interview_topology import (
+    CONDITION_FIELDS,
     FIELD_STATES,
     KNOWN_ASSERTIONS,
     TopologyValidationError,
@@ -335,6 +336,26 @@ def topology_suggestion_messages(inputs: dict[str, Any]) -> list[dict[str, str]]
     ]
 
 
+def _complete_branch_priorities(branches: list[Any]) -> list[Any]:
+    """Place implicit priorities after explicit ones, preserving order per origin."""
+    priorities = Counter()
+    for branch in branches:
+        if isinstance(branch, dict):
+            source, priority = branch.get("from_node_id"), branch.get("priority")
+            if isinstance(source, str) and type(priority) is int and priority > 0:
+                priorities[source] = max(priorities[source], priority)
+
+    completed = []
+    for branch in branches:
+        if isinstance(branch, dict) and branch.get("priority") is None:
+            source = branch.get("from_node_id")
+            if isinstance(source, str):
+                priorities[source] += 1
+                branch = {**branch, "priority": priorities[source]}
+        completed.append(branch)
+    return completed
+
+
 def normalize_topology_suggestion(
     result: Any, nodes: list[dict[str, Any]], concepts: list[dict[str, Any]], sources: list[dict[str, Any]],
     *, require_branches: bool = True,
@@ -347,7 +368,8 @@ def normalize_topology_suggestion(
         if any(isinstance(rule, dict) and rule.get("field") == "default" for rule in branches):
             raise TopologyValidationError(["branches 只填写按回答分流的条件，程序会添加兜底。"])
         default = sequential_topology(nodes)
-        result = {**default, "rules": [*branches, *default["rules"]]}
+        completed = _complete_branch_priorities(branches)
+        result = {**default, "rules": [*completed, *default["rules"]]}
         default_route_source = "sop_order"
     adjusted_conditions = []
     if isinstance(result, dict) and isinstance(result.get("rules"), list):
@@ -356,7 +378,13 @@ def normalize_topology_suggestion(
         rules = list(result["rules"])
         definitions = {concept["concept_id"]: concept for concept in concepts}
         for index, rule in enumerate(rules):
-            if not isinstance(rule, dict) or rule.get("field") != "state" or rule.get("value") not in KNOWN_ASSERTIONS:
+            if not isinstance(rule, dict) or rule.get("field") not in CONDITION_FIELDS:
+                continue
+            operator = rule.get("operator")
+            if operator in ("=", "==") or (operator is None and default_route_source == "sop_order"):
+                rule = {**rule, "operator": "eq"}
+                rules[index] = rule
+            if rule.get("field") != "state" or rule.get("value") not in KNOWN_ASSERTIONS:
                 continue
             concept_id = rule.get("concept_id")
             definition = definitions.get(concept_id, {}) if isinstance(concept_id, str) else {}
@@ -526,12 +554,13 @@ def _condition_only_messages(
     order = " → ".join(node["question_id"] for node in nodes)
     instruction = (
         "程序负责入口和兜底。默认问序为 "
-        f"{order} → 结束。请选一条证据最清楚、能改变下一步的条件，返回 JSON 对象 {{\"branches\": [...]}}。"
-        "branches 数组最多放一个条件对象。"
-        "提供 from_node_id、to_node_id、concept_id、field、value、reason 和 evidence_ids。"
-        "由程序填写 operator=eq 和 priority=1。一个判断条件只允许一个去向。"
+        f"{order} → 结束。优先选证据最清楚、能改变下一步的条件，返回 JSON 对象 {{\"branches\": [...]}}。"
+        "每项提供 from_node_id、to_node_id、concept_id、field、value、reason 和 evidence_ids。"
+        "field 只可填 state、assertion_status 或 value。只使用等于条件。"
+        "省略 operator 和 priority，由程序填写 operator=eq，并按同一起点的数组顺序分配优先级。"
+        "把先判断的条件放在前面。一个判断条件只允许一个去向。"
         "源和目标沿用上面列出的真实编号，跳号保留。条件目标可用更靠后的节点，明确结束时用 JSON null。"
-        "concept_id 必须是起点实际采集的字段。优先处理只在特定回答下才适用的补问。"
+        "concept_id 必须是起点实际采集的单个字段。每项使用一个等值比较。优先处理只在特定回答下才适用的补问。"
         "明确肯定和否定分别用 assertion_status=present 和 assertion_status=absent。"
         f"采集状态用 state，其值为 {', '.join(FIELD_STATES)} 中的一项。"
         '精确值用 field=value，值的类型须符合字段定义。无合适条件时返回 {"branches":[]}。'
@@ -566,10 +595,6 @@ def request_topology_suggestion(
                 # Some models keep the original envelope after the format changes.
                 proposal = {"branches": [rule for rule in result["rules"]
                                          if not isinstance(rule, dict) or rule.get("field") != "default"]}
-            if isinstance(proposal, dict) and isinstance(proposal.get("branches"), list) and len(proposal["branches"]) == 1:
-                rule = proposal["branches"][0]
-                if isinstance(rule, dict):
-                    proposal = {**proposal, "branches": [{"operator": "eq", "priority": 1, **rule}]}
             topology, notes, branch_nodes, generation = normalize_topology_suggestion(proposal, nodes, concepts, sources)
         except (LLMOutputError, TopologyValidationError) as exc:
             if attempt == 2:

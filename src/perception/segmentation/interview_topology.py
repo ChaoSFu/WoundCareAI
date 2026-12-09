@@ -92,8 +92,10 @@ def _rule_errors(
             errors.append(f"{label}的默认去向须无条件执行，并且无字段、条件值或优先级。")
         return errors
 
-    if field not in CONDITION_FIELDS or operator != "eq":
-        errors.append(f"{label}仅支持字段状态、明确断言或精确值的等于条件。")
+    if field not in CONDITION_FIELDS:
+        errors.append(f"{label}的等于条件字段无效。field 须为 {', '.join(CONDITION_FIELDS)} 之一。")
+    if operator != "eq":
+        errors.append(f"{label}仅支持等于条件。operator 须为 eq。")
     if type(priority) is not int or priority < 1:
         errors.append(f"{label}的优先级须为正整数。")
     if not isinstance(concept, str) or not source_valid or concept not in nodes[source]:
