@@ -591,5 +591,8 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
   $('saveTopologyBtn').addEventListener('click', () => save('save'));
   $('approveTopologyBtn').addEventListener('click', () => save('approve'));
 
-  return { reset, load, available, mayDiscard, updateControls };
+  return {
+    reset, load, available, mayDiscard, updateControls,
+    woundStatusTrialAvailable: () => Boolean(record?.wound_status_trial_available),
+  };
 }

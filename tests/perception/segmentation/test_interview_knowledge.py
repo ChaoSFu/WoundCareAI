@@ -221,7 +221,8 @@ class InterviewKnowledgeTests(unittest.TestCase):
         self.assertNotIn("topology", draft)
         self.assertEqual([record["question_id"] for record in draft["nodes"]], ["Q01"])
         self.assertNotIn("branch_rules", draft["nodes"][0])
-        self.assertEqual(draft["nodes"][0]["evidence"], node["evidence"])
+        ref, = draft["nodes"][0]["evidence"]
+        self.assertEqual({field: ref[field] for field in ("demo_id", "segment_id", "quote")}, node["evidence"][0])
         self.assertEqual(draft["nodes"][0]["knowledge_evidence"], [{
             "chunk_id": "example.location", "quote": "保留左侧或右侧", "title": "合成资料示例",
             "source_version": "example-1", "locator": "示例第 1 节", "reviewer": "mock reviewer",

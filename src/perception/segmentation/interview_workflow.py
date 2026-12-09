@@ -24,14 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from .interview_simulation_state import (
-    ASSERTIONS, SimulationConflict, active_facts, check_revision, concept_states,
-    evidence_for_item, progress_fields, request_fingerprint, session_write_lock, valid_fact_value,
+    ASSERTIONS, WOUND_STATUS_FOLLOWUPS, WOUND_STATUS_TERMS, WOUND_STATUS_TRIAL, SimulationConflict, active_facts,
+    check_revision, concept_states, evidence_for_item, progress_fields, request_fingerprint,
+    session_write_lock, valid_fact_value, wound_status_trial_plan,
 )
 from .interview_encounters import encounter_suggestion_messages, validate_suggestions, validate_transcript_encounters
 from .interview_knowledge import load_knowledge_base, retrieve_knowledge
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import (
-    SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
+    SOP_CANDIDATE, SOP_REVIEW, qualify_sop_evidence, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
     sop_input_observations, sop_node_modules, sop_source_state,
 )
 from .interview_topology import (
@@ -691,6 +692,7 @@ class InterviewWorkflowService:
             "nodes": nodes,
             "node_modules": sop_node_modules(nodes),
             "concepts": concepts,
+            "wound_status_trial_available": bool(nodes and not sop.get("needs_rebuild") and wound_status_trial_plan(nodes)),
         }
 
     def prepare_topology_suggestion(
@@ -720,6 +722,7 @@ class InterviewWorkflowService:
         observations = sop_input_observations(
             self.get_observations(batch_id), include_pending=bool(candidate.get("candidate_input_revision")),
         )
+        observations = qualify_sop_evidence(observations, transcripts)
         knowledge = load_knowledge_base(self.project_root)
         retrieved = retrieve_knowledge(knowledge, {field for node in nodes for field in node["concept_ids"]}, concepts)
         inputs, counts = topology_suggestion_context(
@@ -1401,8 +1404,10 @@ class InterviewWorkflowService:
         index = int(session.get("current_node_index", 0))
         if session.get("routing_mode") != "topology":
             states = concept_states(session)
-            return {"completed_nodes": min(index, len(nodes)), "total_nodes": len(nodes),
-                    **progress_fields(states)}, states
+            progress = {"completed_nodes": min(index, len(nodes)), "total_nodes": len(nodes), **progress_fields(states)}
+            if session.get("routing_mode") == WOUND_STATUS_TRIAL:
+                progress["reused_nodes"] = sum(item["reason"] == "reused_answer" for item in session["node_outcomes"])
+            return progress, states
         outcomes = session.get("node_outcomes", [])
         visited = {item["question_id"] for item in outcomes}
         completed = session.get("status") == "completed"
@@ -1469,7 +1474,7 @@ class InterviewWorkflowService:
         return {"sessions": sessions}
 
     def start_simulation(self, batch_id: str, routing_mode: str = "sequential") -> dict[str, Any]:
-        if routing_mode not in ("sequential", "topology"):
+        if routing_mode not in ("sequential", "topology", WOUND_STATUS_TRIAL):
             raise ValueError("问诊模拟方式无效。")
         sop = self.get_sop(batch_id)
         if sop.get("needs_rebuild"):
@@ -1492,6 +1497,11 @@ class InterviewWorkflowService:
             snapshot.update({"topology": topology, "topology_revision": view["topology_revision"]})
             first_index = next(index for index, node in enumerate(snapshot["nodes"])
                                if node["question_id"] == topology["entry_node_id"])
+        elif routing_mode == WOUND_STATUS_TRIAL:
+            plan = wound_status_trial_plan(snapshot["nodes"])
+            if plan is None:
+                raise ValueError("伤口现状试跑需要草案中的近期变化问题后紧接疼痛或渗液问题。")
+            snapshot["wound_status_trial"] = plan
         protocol_revision = _json_revision(snapshot)
         config = self.llm_config
         model_env = str(config.get("model_name_env") or "WOUNDCARE_LLM_MODEL")
@@ -1567,8 +1577,11 @@ class InterviewWorkflowService:
     @staticmethod
     def _add_simulation_facts(
         session: dict[str, Any], node: dict[str, Any], turn_id: str, facts: list[Any],
+        additional_fields: tuple[str, ...] = (),
     ) -> int:
         allowed = set(node.get("concept_ids", []))
+        allowed.update(additional_fields)
+        trial = session["protocol_snapshot"].get("wound_status_trial", {})
         schema = str(session.get("fact_schema_version") or "1.0.0")
         turns = [turn for turn in session.get("turns", []) if turn.get("question_id") == node["question_id"]]
         added = 0
@@ -1578,6 +1591,13 @@ class InterviewWorkflowService:
             evidence = evidence_for_item(item, turns, turn_id)
             assertion = str(item.get("assertion_status") or "uncertain")
             if not evidence or assertion not in ASSERTIONS:
+                continue
+            concept = item["concept_id"]
+            from_overview = concept in additional_fields
+            same_wound = item.get("same_current_wound") is True
+            if from_overview and (not same_wound or assertion not in {"present", "absent"}
+                                  or any(ref["source_turn_id"] != turn_id for ref in evidence)
+                                  or not any(term in ref["quote"] for term in WOUND_STATUS_TERMS[concept] for ref in evidence)):
                 continue
             value = item.get("value")
             if assertion in {"unknown", "declined", "not_applicable"}:
@@ -1590,7 +1610,6 @@ class InterviewWorkflowService:
                 continue
             if len(encoded) > 2000:
                 continue
-            concept = item["concept_id"]
             if not valid_fact_value(session, concept, value, assertion):
                 continue
             collection = assertion
@@ -1603,8 +1622,10 @@ class InterviewWorkflowService:
                 # Re-extraction of earlier context is not a new factual claim.
                 continue
             replacements = item.get("replaces_fact_ids", [])
+            can_refine_overview = same_wound and trial.get("target_question_ids", {}).get(concept) == node["question_id"]
             replaceable = [fact for fact in existing if fact.get("fact_id") in replacements
-                           and fact.get("question_id") == node["question_id"]
+                           and (fact.get("question_id") == node["question_id"]
+                                or (can_refine_overview and fact.get("wound_status_overview")))
                            and fact.get("review_status") == "pending_clinician_review"] if isinstance(replacements, list) else []
             # Refinement must cite the new answer; all replaced candidates remain in history.
             if not any(ref["source_turn_id"] == turn_id for ref in evidence):
@@ -1629,6 +1650,8 @@ class InterviewWorkflowService:
                 "extractor_version": "local-chat-json-v3",
                 "created_at": _now(),
             }
+            if from_overview:
+                fact["wound_status_overview"] = True
             if replaceable:
                 fact["supersedes_fact_ids"] = [old["fact_id"] for old in replaceable]
                 for old in replaceable:
@@ -1639,11 +1662,46 @@ class InterviewWorkflowService:
         return added
 
     @staticmethod
-    def _advance_simulation(session: dict[str, Any], states: list[dict[str, Any]]) -> None:
+    def _reuse_wound_status_answers(
+        session: dict[str, Any], index: int, states: list[dict[str, Any]], now: str,
+    ) -> tuple[int, str | None]:
+        trial = session["protocol_snapshot"]["wound_status_trial"]
+        nodes = session["protocol_snapshot"]["nodes"]
+        targets = {node_id: field for field, node_id in trial["target_question_ids"].items()}
+        by_concept = {state["concept_id"]: state for state in states}
+        reusable_ids = set(session.get("wound_status_reusable_fact_ids", []))
+        scope_facts = {fact["fact_id"] for fact in active_facts(session) if fact["fact_id"] in reusable_ids}
+        while index < len(nodes):
+            question_id = nodes[index]["question_id"]
+            concept = targets.get(question_id)
+            state = by_concept.get(concept, {})
+            if state.get("state") != "known":
+                break
+            refs = [fact_id for fact_id in state["fact_ids"] if fact_id in scope_facts]
+            if not refs:
+                break
+            if state["assertion_status"] == "present":
+                return index, WOUND_STATUS_FOLLOWUPS[concept]
+            if state["assertion_status"] != "absent":
+                break
+            session["node_outcomes"].append({
+                "question_id": question_id, "reason": "reused_answer", "created_at": now,
+                "concept_id": concept, "source_question_id": trial["source_question_id"],
+                "fact_ids": refs, "missing_concept_ids": [],
+            })
+            index += 1
+        return index, None
+
+    @staticmethod
+    def _advance_simulation(
+        session: dict[str, Any], states: list[dict[str, Any]], *, reuse_wound_status: bool = False,
+    ) -> None:
         snapshot = session["protocol_snapshot"]
         nodes = snapshot["nodes"]
         index = int(session.get("current_node_index", 0))
         next_index = index + 1
+        now = _now()
+        followup = None
         if session.get("routing_mode") == "topology":
             transition = choose_transition(snapshot["topology"], nodes[index]["question_id"], states)
             session["node_outcomes"][-1]["transition"] = transition
@@ -1651,9 +1709,10 @@ class InterviewWorkflowService:
             next_index = len(nodes) if target is None else next(
                 i for i, node in enumerate(nodes) if node["question_id"] == target
             )
+        elif reuse_wound_status:
+            next_index, followup = InterviewWorkflowService._reuse_wound_status_answers(session, next_index, states, now)
         session["current_node_index"] = next_index
         session["current_question_clarifications"] = 0
-        now = _now()
         if next_index >= len(nodes):
             session["status"] = "completed"
             session["completed_at"] = now
@@ -1667,8 +1726,8 @@ class InterviewWorkflowService:
             return
         node = nodes[next_index]
         session["turns"].append({
-            "turn_id": uuid.uuid4().hex, "role": "assistant", "kind": "sop_question",
-            "question_id": node["question_id"], "text": node["candidate_question"], "created_at": now,
+            "turn_id": uuid.uuid4().hex, "role": "assistant", "kind": "sop_followup" if followup else "sop_question",
+            "question_id": node["question_id"], "text": followup or node["candidate_question"], "created_at": now,
         })
 
     def _commit_simulation(self, batch_id: str, session: dict[str, Any]) -> None:
@@ -1731,6 +1790,25 @@ class InterviewWorkflowService:
             self._commit_simulation(batch_id, session)
             relevant = [turn for turn in session["turns"] if turn.get("question_id") == node["question_id"]]
             states_before = {state["concept_id"]: state for state in concept_states(session)}
+            trial = session["protocol_snapshot"].get("wound_status_trial", {})
+            overview = trial.get("source_question_id") == node["question_id"]
+            review_targets = trial.get("target_question_ids", {})
+            detail = node["question_id"] in review_targets.values()
+            additional_fields = tuple(review_targets) if overview else ()
+            allowed_fields = [*node.get("concept_ids", []), *additional_fields]
+            scope_rules = ""
+            scope_field = '"same_current_wound":false,' if overview or detail else ""
+            if overview or detail:
+                scope_rules = (
+                    "本会话试跑伤口现状模块。additional_concept_ids 可记录本轮主动明确回答的疼痛或渗液。"
+                    "每个附带字段须给出本轮逐字引文、明确肯定或否认，以及 same_current_wound 布尔值。"
+                    "只有引文明示正在讨论的同一处伤口的当前状态时才填 true。"
+                    "只说没变化、仅提到敷料潮湿、指向另一处伤口或过去时间时，不能把疼痛或渗液填为明确否认。"
+                    "clarification_concept_ids 只选择当前问题字段。"
+                    "正在补问已提到的疼痛程度或渗液细节时，可在确认同一处伤口后用 replaces_fact_ids 补全先前候选。"
+                    "如果当前回答仍明确针对总体问题所指的同一处伤口和当前时间，输出顶层 same_current_wound=true，"
+                    "有歧义或已切换话题时填 false。若补问只得到细节不明，沿用先前明确存在的事实。"
+                )
             missing = [concept for concept in node.get("concept_ids", [])
                        if states_before[concept]["state"] in {"missing", "conflicting"}]
             actual_question = next((item["text"] for item in reversed(relevant[:-1]) if item["role"] == "assistant"), node["candidate_question"])
@@ -1747,18 +1825,22 @@ class InterviewWorkflowService:
                     "需要澄清或缺少部分信息时decision=clarify，只针对缺项/歧义给一句中性clarification_question，并用clarification_concept_ids列出该句涉及的概念；同时返回已经可用的facts。"
                     "若患者明确不知道或拒答相关字段，不为该字段继续追问。"
                     "仅在当前回答明确纠正或补全此前候选时，可给replaces_fact_ids；不得替换已审核事实。"
+                    f"{scope_rules}"
                     "仅输出JSON：{\"response_class\":\"normal\",\"decision\":\"answer|clarify\",\"clarification_question\":\"\",\"clarification_concept_ids\":[],"
+                    f"{scope_field}"
                     "\"facts\":[{\"concept_id\":\"\",\"value\":null,\"assertion_status\":\"uncertain\","
+                    f"{scope_field}"
                     "\"evidence\":[{\"source_turn_id\":\"\",\"quote\":\"\"}],\"replaces_fact_ids\":[]}]}"
                 )},
                 {"role": "user", "content": json.dumps({
                     "question": node["candidate_question"], "current_question": actual_question,
                     "question_intent": node.get("question_intent", ""), "answer_type": node.get("answer_type", "unknown"),
-                    "allowed_concept_ids": node.get("concept_ids", []),
-                    "concept_definitions": [item for item in session.get("concept_snapshot", []) if item["concept_id"] in node.get("concept_ids", [])],
+                    "allowed_concept_ids": allowed_fields,
+                    "concept_definitions": [item for item in session.get("concept_snapshot", []) if item["concept_id"] in allowed_fields],
                     "relevant_turns": relevant,
-                    "known_facts": [fact for fact in active_facts(session) if fact.get("concept_id") in node.get("concept_ids", [])],
+                    "known_facts": [fact for fact in active_facts(session) if fact.get("concept_id") in allowed_fields],
                     "missing_concept_ids": missing, "simulated_patient_answer": message,
+                    **({"additional_concept_ids": additional_fields} if overview or detail else {}),
                 }, ensure_ascii=False)},
             ]
             try:
@@ -1787,7 +1869,7 @@ class InterviewWorkflowService:
             exact = exact_nonanswers.get(message.strip(" 。！!？?"))
             if not facts and len(missing) == 1 and exact:
                 facts = [{"concept_id": missing[0], "value": None, "assertion_status": exact, "quote": message}]
-            self._add_simulation_facts(session, node, turn["turn_id"], facts)
+            self._add_simulation_facts(session, node, turn["turn_id"], facts, additional_fields)
             states = {state["concept_id"]: state for state in concept_states(session)}
             missing = [concept for concept in node.get("concept_ids", []) if states[concept]["state"] in {"missing", "conflicting"}]
             clarify_count = int(session.get("current_question_clarifications", 0))
@@ -1805,11 +1887,17 @@ class InterviewWorkflowService:
                                          "question_id": node["question_id"], "text": followup, "created_at": _now(),
                                          "missing_concept_ids": missing})
             else:
+                same_wound = result.get("same_current_wound") is True
+                if overview:
+                    session["wound_status_reusable_fact_ids"] = [
+                        fact["fact_id"] for fact in active_facts(session)
+                        if fact.get("wound_status_overview") and (same_wound or fact["source_turn_id"] == turn["turn_id"])
+                    ]
                 session.setdefault("node_outcomes", []).append({
                     "question_id": node["question_id"], "missing_concept_ids": missing,
                     "reason": "clarification_limit" if missing else "processed", "created_at": _now(),
                 })
-                self._advance_simulation(session, list(states.values()))
+                self._advance_simulation(session, list(states.values()), reuse_wound_status=overview or (detail and same_wound))
             previous.update({"status": "complete", "error": ""})
             session["pending_request"] = None
             self._commit_simulation(batch_id, session)

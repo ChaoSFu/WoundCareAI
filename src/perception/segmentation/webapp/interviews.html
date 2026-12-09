@@ -292,10 +292,11 @@
             管理员沙盒 · 请使用虚构测试回答，不要输入真实患者身份信息。生成事实均标记为“模拟候选 / 待医护复核”，不得写入患者病历。
           </div>
           <div class="interview-stage-toolbar">
-            <label class="interview-sop-version-picker" for="simulationRoutingMode">新会话方式
+            <label class="interview-sop-picker" for="simulationRoutingMode">新会话方式
               <select id="simulationRoutingMode">
                 <option value="sequential">按草案顺序</option>
                 <option value="topology" disabled>按已审核拓扑</option>
+                <option value="wound_status_trial" disabled>伤口现状试跑</option>
               </select>
             </label>
             <button id="startSimulationBtn" class="primary" type="button" disabled>开始新模拟</button>
@@ -307,9 +308,9 @@
           <div id="simulationWorkspace" class="interview-simulation-workspace" hidden>
             <div class="interview-simulation-progress" id="simulationProgress" aria-live="polite"></div>
             <details class="interview-simulation-details">
-              <summary>查看协议版本与走过的分支</summary>
+              <summary>查看协议版本与问诊去向</summary>
               <div class="interview-simulation-meta" id="simulationMeta"></div>
-              <ol class="interview-routing-history" id="simulationRoutingHistory" aria-label="已执行的拓扑分支" hidden></ol>
+              <ol class="interview-routing-history" id="simulationRoutingHistory" aria-label="已执行的问诊去向" hidden></ol>
             </details>
             <div class="interview-simulation-layout">
               <section class="interview-simulation-chat" aria-label="模拟问诊对话">
@@ -355,6 +356,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-sop-modules-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-wound-status-trial-1"></script>
 </body>
 </html>

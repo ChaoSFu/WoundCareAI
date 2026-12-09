@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from datetime import datetime
-from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,13 @@ _SOP_FIELD_ORDER = {
     for field_index, concept_id in enumerate(concepts)
 }
 _UNASSIGNED_ORDER = (next(i for i, (key, _, _) in enumerate(SOP_MODULES) if key == "unassigned"), 0)
+_SOURCE_ROLES = {
+    "patient_report": "patient", "caregiver_report": "caregiver",
+    "clinician_statement": "clinician", "clinician_observation": "clinician",
+}
+_REPORTERS = {"patient", "caregiver"}
+_SELF_REPORTED_FIELDS = {"visit.purpose", "patient.goal", "care.support", "wound.cause", "wound.pain"}
+_EVIDENCE_KINDS = {"question", "answer", "clinician_observation", "plan", "unknown"}
 
 
 def sop_node_order_key(node: dict[str, Any]) -> tuple[int, int]:
@@ -73,6 +80,8 @@ def sop_input_observations(state: dict[str, Any], *, include_pending: bool = Fal
         observation = {
             **{field: item.get(field) for field in _OBSERVATION_FIELDS},
             **({"encounter_id": item["encounter_id"]} if item.get("encounter_id") else {}),
+            **({"temporal_status": item["temporal_status"]}
+               if item.get("temporal_status") in ("past", "current", "planned") else {}),
         }
         if not item["concept_registered"]:
             suggested = observation["concept_id"]
@@ -99,31 +108,83 @@ def observation_encounter(item: dict[str, Any]) -> str:
     return item.get("encounter_id") or f'{item["demo_id"]}_e001'
 
 
+def qualify_sop_evidence(
+    observations: list[dict[str, Any]], transcripts: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Keep evidence whose recorded speech act, speaker and time fit its collection field."""
+    roles = {(demo, segment["segment_id"]): segment.get("speaker_role")
+             for demo, segments in transcripts.items() for segment in segments}
+    qualified = []
+    for item in observations:
+        kind = str(item.get("kind") or "unknown")
+        if kind not in _EVIDENCE_KINDS:
+            continue
+        concept = item["concept_id"]
+        time_status = item.get("temporal_status")
+        if kind == "plan" or (kind != "question" and time_status == "planned"):
+            if concept != "care.dressing_change" or time_status != "planned":
+                continue
+            kind = "plan"
+        report_only = concept in _SELF_REPORTED_FIELDS or str(concept or "").startswith("history.")
+        if kind == "clinician_observation" and report_only:
+            continue
+        expected_roles = {
+            "question": {"clinician"}, "answer": _REPORTERS,
+            "clinician_observation": {"clinician"},
+        }.get(kind, _REPORTERS if report_only else set(_SOURCE_ROLES.values()))
+        observed_role = _SOURCE_ROLES.get(str(item.get("source_type")))
+        refs = []
+        for ref in item["evidence"]:
+            transcript_role = roles.get((ref["demo_id"], ref["segment_id"]))
+            if transcript_role not in _SOURCE_ROLES.values():
+                transcript_role = None
+            if transcript_role and observed_role and transcript_role != observed_role:
+                continue
+            role = transcript_role or observed_role
+            if role and role not in expected_roles:
+                continue
+            review = kind == "unknown" or not transcript_role or item.get("directness") == "inferred"
+            refs.append({
+                **ref, "evidence_kind": kind, "speaker_role": role or "unknown",
+                "temporal_status": time_status if time_status in ("past", "current", "planned") else "unknown",
+                "support_status": "needs_review" if review else "typed",
+            })
+        if refs:
+            qualified.append({**item, "kind": kind, "evidence": refs})
+    return qualified
+
+
 def select_sop_observations(
     accepted: list[dict[str, Any]], *, char_budget: int = SOP_OBSERVATION_CHAR_BUDGET,
 ) -> list[dict[str, Any]]:
-    """Select evidence across concepts and separate encounters before repeats."""
-    groups: dict[str | None, dict[str, list[dict[str, Any]]]] = {}
+    """Round-robin by concept and prefer recordings underrepresented across all concepts."""
+    groups: dict[str | None, list[tuple[int, dict[str, Any]]]] = {}
     for item in accepted:
         concept = item["concept_id"] or item.get("suggested_concept_id")
-        by_encounter = groups.setdefault(concept, {})
-        by_encounter.setdefault(observation_encounter(item), []).append(item)
-
-    concept_sequences = [
-        [item for encounter_round in zip_longest(*(encounters[key] for key in sorted(encounters, reverse=True)))
-         for item in encounter_round if item is not None]
-        for encounters in groups.values()
-    ]
+        groups.setdefault(concept, []).append((len(json.dumps(item, ensure_ascii=False)) + 2, item))
     selected = []
     remaining = char_budget - 2
-    for concept_round in zip_longest(*concept_sequences):
-        for item in concept_round:
-            if item is None:
+    recordings: Counter[str] = Counter()
+    encounters: Counter[tuple[str | None, str]] = Counter()
+    while groups and remaining > 0:
+        for concept, items in list(groups.items()):
+            fitting = [index for index, (size, _) in enumerate(items) if size <= remaining]
+            if not fitting:
+                del groups[concept]
                 continue
-            size = len(json.dumps(item, ensure_ascii=False)) + 2
-            if size <= remaining:
-                selected.append(item)
-                remaining -= size
+            def rank(index: int) -> tuple[int, bool, int, int]:
+                item = items[index][1]
+                typed = any(ref.get("support_status") == "typed" for ref in item.get("evidence", []))
+                return (
+                    encounters[concept, observation_encounter(item)], not typed,
+                    recordings[item["demo_id"]], index,
+                )
+
+            size, item = items.pop(min(fitting, key=rank))
+            selected.append(item)
+            remaining -= size
+            recordings[item["demo_id"]] += 1
+            encounters[concept, observation_encounter(item)] += 1
     return selected
 
 

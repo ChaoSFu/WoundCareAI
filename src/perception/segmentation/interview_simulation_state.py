@@ -12,6 +12,15 @@ from typing import Any, Iterator
 
 ASSERTIONS = {"present", "absent", "uncertain", "unknown", "declined", "not_applicable"}
 INACTIVE_REVIEWS = {"rejected", "superseded"}
+WOUND_STATUS_TRIAL = "wound_status_trial"
+WOUND_STATUS_FOLLOWUPS = {
+    "wound.pain": "您刚才提到这处伤口不舒服，能描述一下具体感觉和程度吗？",
+    "wound.exudate": "您刚才提到这处伤口有渗液，能描述一下它的颜色和大概的量吗？",
+}
+WOUND_STATUS_TERMS = {
+    "wound.pain": ("疼", "痛", "不适"),
+    "wound.exudate": ("渗液", "渗出", "流液", "流水", "流脓"),
+}
 
 
 class SimulationConflict(ValueError):
@@ -43,6 +52,22 @@ def check_revision(session: dict[str, Any], expected: int | None) -> None:
 def active_facts(session: dict[str, Any]) -> list[dict[str, Any]]:
     return [fact for fact in session.get("facts", [])
             if fact.get("review_status") not in INACTIVE_REVIEWS]
+
+
+def wound_status_trial_plan(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Find the current wound question and its adjacent detail questions."""
+    for index, node in enumerate(nodes):
+        if node["concept_ids"] != ["wound.change"]:
+            continue
+        targets = {}
+        for next_node in nodes[index + 1:]:
+            fields = next_node["concept_ids"]
+            if len(fields) != 1 or fields[0] not in WOUND_STATUS_FOLLOWUPS or fields[0] in targets:
+                break
+            targets[fields[0]] = next_node["question_id"]
+        if targets:
+            return {"source_question_id": node["question_id"], "target_question_ids": targets}
+    return None
 
 
 def concept_states(session: dict[str, Any], *, question_ids: set[str] | None = None) -> list[dict[str, Any]]:

@@ -1,4 +1,4 @@
-import { createTopologyEditor } from './interview-topology.js?v=interview-sop-modules-1';
+import { createTopologyEditor } from './interview-topology.js?v=interview-wound-status-trial-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -119,13 +119,21 @@ function updateSimulationStart() {
   const mode = $('simulationRoutingMode');
   const ready = sopCanStartSimulation();
   const hasTopology = topologyEditor.available();
-  mode.options[1].disabled = !hasTopology;
+  const hasTrial = topologyEditor.woundStatusTrialAvailable();
+  mode.querySelector('[value="topology"]').disabled = !hasTopology;
+  mode.querySelector('[value="wound_status_trial"]').disabled = !hasTrial;
   mode.disabled = !ready || Boolean(startingSimulationBatch);
-  $('startSimulationBtn').disabled = mode.disabled || (mode.value === 'topology' && !hasTopology);
+  $('startSimulationBtn').disabled = mode.disabled || mode.selectedOptions[0]?.disabled;
   $('simulationRoutingNotice').hidden = !ready;
-  $('simulationRoutingNotice').textContent = hasTopology
-    ? '新建会话将固定所选方式和当时的草案版本。'
-    : '当前未批准可用的拓扑。可按草案顺序开始，或到「SOP 优化 → 问诊拓扑」完成审批。';
+  if (mode.value === 'wound_status_trial') {
+    $('simulationRoutingNotice').textContent = hasTrial
+      ? '从近期变化回答中记录同一处伤口的疼痛与渗液。明确否认时复用回答，明确有症状时补问细节。'
+      : '可在近期变化后紧接疼痛或渗液问题的草案上启用试跑。';
+  } else {
+    $('simulationRoutingNotice').textContent = hasTopology
+      ? '新建会话将固定所选方式和当时的草案版本。'
+      : '当前未批准可用的拓扑。可按草案顺序开始，或到「SOP 优化 → 问诊拓扑」完成审批。';
+  }
 }
 
 function clearSopPanels() {
@@ -1349,11 +1357,20 @@ function renderSopNode(node, concepts, position, total) {
   const audit=document.createElement('p'); audit.className='interview-inline-note';
   audit.textContent=`审核记录：${formatReviewMeta(node.review?.reviewer, node.review?.reviewed_at)}`;
   const evidence=document.createElement('details'); evidence.className='interview-sop-evidence';
-  const summary=document.createElement('summary'); summary.textContent=`查看证据（${(node.evidence || []).length} 条）`; evidence.append(summary);
-  (node.evidence || []).forEach((item)=>{
+  const refs = node.evidence || [];
+  const weakCount = refs.filter((ref) => ref.support_status === 'needs_review').length;
+  const summary=document.createElement('summary');
+  summary.textContent=`查看证据（${refs.length} 条${weakCount ? ` · ${weakCount} 条待核对` : ''}）`;
+  evidence.append(summary);
+  const speech = { question: '实际提问', answer: '回答', clinician_observation: '医护所见', plan: '明确安排', unknown: '发言类型待核对' };
+  const roles = { clinician: '医护', patient: '患者', caregiver: '照护者', unknown: '说话人待核对' };
+  const times = { past: '既往', current: '本次', planned: '计划' };
+  refs.forEach((item)=>{
     const p=document.createElement('p');
     const location = [item.demo_id, encounterLabel(item.encounter_id), item.segment_id].filter(Boolean).join(' · ');
-    p.textContent=`${location}：“${item.quote}”`; evidence.append(p);
+    const context = [speech[item.evidence_kind], roles[item.speaker_role], times[item.temporal_status],
+      item.support_status === 'needs_review' && '来源或语义待核对'].filter(Boolean).join(' · ');
+    p.textContent=[location, context, `“${item.quote}”`].filter(Boolean).join('\n'); evidence.append(p);
   });
   card.append(head,grid,reason,audit,evidence);
   if (node.knowledge_evidence?.length) {
@@ -1409,6 +1426,12 @@ function renderKnowledgeNotice(retrieval, generation) {
     details.push(`本次输入 ${generation.prompt_observation_count}/${generation.candidate_observation_count} 条可用观察`);
   } else if (!coverage && Number.isInteger(generation?.prompt_observation_count) && generation.prompt_observation_count < generation.reviewed_observation_count) {
     details.push(`本次输入 ${generation.prompt_observation_count}/${generation.reviewed_observation_count} 条已纳入观察`);
+  }
+  const evidenceCoverage = generation?.evidence_coverage;
+  if (evidenceCoverage) {
+    details.push(`归并输入来自 ${evidenceCoverage.input_recording_count} 份录音`,
+      `节点引文 ${evidenceCoverage.citation_count} 条 · 来自 ${evidenceCoverage.cited_recording_count} 份录音`);
+    if (evidenceCoverage.needs_review_count) details.push(`${evidenceCoverage.needs_review_count} 条引文待核对`);
   }
   const retrievedCount = retrieval?.retrieved_chunk_ids?.length || 0;
   const labels = {
@@ -1569,7 +1592,9 @@ function requestId() {
 }
 
 function simulationModeLabel(state) {
-  return state.routing_mode === 'topology' ? '拓扑分支' : '顺序问诊';
+  if (state.routing_mode === 'topology') return '拓扑分支';
+  if (state.routing_mode === 'wound_status_trial') return '伤口现状试跑';
+  return '顺序问诊';
 }
 
 async function loadSimulations(prefer = selectedSimulationId) {
@@ -1684,7 +1709,7 @@ function renderSimulation(state) {
   $('simulationProgress').innerHTML = [
     ...(branched
       ? [['已访问 / 全图节点', `${progress.visited_nodes || 0} / ${progress.total_nodes || 0}`]]
-      : [['问题已处理', `${progress.completed_nodes || 0} / ${progress.total_nodes || 0}`]]),
+      : [['问题已处理', `${progress.completed_nodes || 0} / ${progress.total_nodes || 0}${progress.reused_nodes ? ` · 复用 ${progress.reused_nodes}` : ''}`]]),
     ['字段已处理', totalConcepts ? `${progress.processed_concepts || 0} / ${totalConcepts}` : '暂无映射字段'],
     ['已有明确值', String(progress.known_concepts || 0)],
     ['待补 / 有冲突', `${progress.missing_concepts || 0} / ${progress.conflicting_concepts || 0}`],
@@ -1701,8 +1726,9 @@ function renderSimulation(state) {
     const meta = document.createElement('small');
     const responseClass = turn.response_class_label ? ` · 模型识别：${turn.response_class_label}` : '';
     const processing = turn.processing_status === 'failed' ? ' · 处理失败，原回答已保留' : '';
+    const labels = { clarification: '澄清', sop_followup: '按已知信息补问', simulated_answer: '模拟回答' };
     meta.textContent = turn.question_id
-      ? `${turn.question_id} · ${turn.kind === 'clarification' ? '澄清' : turn.role === 'patient' ? '模拟回答' : 'SOP 问题'}${responseClass}${processing}`
+      ? `${turn.question_id} · ${labels[turn.kind] || 'SOP 问题'}${responseClass}${processing}`
       : (turn.kind === 'completion' ? '流程结束' : '系统信息');
     article.append(label, body, meta);
     transcript.append(article);
@@ -1720,7 +1746,17 @@ function renderSimulationRouting(state) {
   history.replaceChildren();
   const fields = { state: '采集状态', assertion_status: '明确断言', value: '字段值' };
   const labels = new Map((state.concept_states || []).map((item) => [item.concept_id, item.label]));
+  const facts = new Map((state.facts || []).map((fact) => [fact.fact_id, fact]));
   for (const outcome of state.node_outcomes || []) {
+    if (outcome.reason === 'reused_answer') {
+      const item = document.createElement('li');
+      const source = facts.get(outcome.fact_ids?.[0]);
+      const quote = source?.original_quote ? ` · “${source.original_quote}”` : '';
+      const label = labels.get(outcome.concept_id) || outcome.concept_id;
+      item.textContent = `${outcome.question_id} 已复用 ${outcome.source_question_id} 的回答 · ${label}${quote}`;
+      history.append(item);
+      continue;
+    }
     const step = outcome.transition;
     if (!step) continue;
     const rule = step.field === 'default' ? '兜底'
@@ -1938,6 +1974,7 @@ async function startSimulation() {
   if (!currentBatch || startingSimulationBatch || !sopCanStartSimulation()) return;
   const routingMode = $('simulationRoutingMode').value;
   if (routingMode === 'topology' && !topologyEditor.available()) return;
+  if (routingMode === 'wound_status_trial' && !topologyEditor.woundStatusTrialAvailable()) return;
   const batch = currentBatch; startingSimulationBatch = batch;
   updateSimulationStart();
   try {

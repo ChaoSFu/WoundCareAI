@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from src.perception.segmentation.interview_simulation_state import WOUND_STATUS_TRIAL
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
 
 
@@ -69,6 +70,100 @@ class InterviewSimulationTests(unittest.TestCase):
             BATCH, view["session_id"], message,
             request_id=request_id, expected_revision=view["session_revision"],
         )
+
+    def start_wound_status(self, routing_mode: str = WOUND_STATUS_TRIAL) -> dict:
+        nodes = [
+            ("Q05", "伤口最近有什么变化？", "wound.change"),
+            ("Q06", "伤口疼不疼，程度如何？", "wound.pain"),
+            ("Q07", "伤口有渗液吗，颜色和量如何？", "wound.exudate"),
+            ("Q09", "您有什么最关心的问题？", "patient.goal"),
+        ]
+        draft = {"version": "synthetic-module-draft", "nodes": [
+            {"question_id": question, "candidate_question": wording, "concept_ids": [concept]}
+            for question, wording, concept in nodes
+        ]}
+        with patch.object(self.service, "get_sop", return_value={"candidate": draft}):
+            return self.service.start_simulation(BATCH, routing_mode=routing_mode)
+
+    def test_wound_status_trial_reuses_explicit_answers_with_auditable_evidence(self) -> None:
+        trial = self.start_wound_status()
+        sequential = self.start_wound_status("sequential")
+        message = "伤口没有变化，现在不疼，也没有渗液。"
+        result = self.result([
+            self.fact("wound.change", "没有变化", "没有变化"),
+            self.fact("wound.pain", None, "现在不疼", "absent", same_current_wound=True),
+            self.fact("wound.exudate", None, "没有渗液", "absent", same_current_wound=True),
+        ])
+        with patch.object(self.service, "_simulation_llm", return_value=result) as model:
+            sequential = self.submit(sequential, message, "same-answer")
+            trial = self.submit(trial, message, "same-answer")
+            replay = self.submit(trial, message, "same-answer")
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(json.loads(model.call_args.args[0][1]["content"])["additional_concept_ids"],
+                         ["wound.pain", "wound.exudate"])
+        self.assertEqual(sequential["current_question"]["question_id"], "Q06")
+        self.assertEqual(trial["current_question"]["question_id"], "Q09")
+        self.assertEqual(trial["progress"]["reused_nodes"], 2)
+        self.assertEqual(trial, replay)
+        self.assertEqual(self.service.get_simulation(BATCH, trial["session_id"]), trial)
+        facts = {fact["fact_id"]: fact for fact in trial["facts"]}
+        reused = [outcome for outcome in trial["node_outcomes"] if outcome["reason"] == "reused_answer"]
+        self.assertEqual([(item["question_id"], item["source_question_id"], facts[item["fact_ids"][0]]["original_quote"])
+                          for item in reused], [("Q06", "Q05", "现在不疼"), ("Q07", "Q05", "没有渗液")])
+
+    def test_wound_status_trial_keeps_questions_when_scope_is_unconfirmed(self) -> None:
+        cases = (
+            ("没有变化", "没有变化", True),
+            ("没有变化，另一处伤口不疼", "另一处伤口不疼", False),
+            ("没有变化，昨天不疼", "昨天不疼", False),
+        )
+        for message, quote, same_wound in cases:
+            with self.subTest(message=message):
+                trial = self.start_wound_status()
+                result = self.result([
+                    self.fact("wound.change", "没有变化", "没有变化"),
+                    self.fact("wound.pain", None, quote, "absent", same_current_wound=same_wound),
+                ])
+                with patch.object(self.service, "_simulation_llm", return_value=result):
+                    trial = self.submit(trial, message, "scope-check")
+                self.assertEqual(trial["current_question"]["question_id"], "Q06")
+                self.assertEqual(trial["progress"]["reused_nodes"], 0)
+                self.assertEqual(self.states(trial)["wound.pain"]["state"], "missing")
+
+    def test_wound_status_trial_asks_for_details_on_present_symptoms(self) -> None:
+        trial = self.start_wound_status()
+        overview = self.result([
+            self.fact("wound.change", "和之前一样", "和之前一样"),
+            self.fact("wound.pain", "还是疼", "还是疼", same_current_wound=True),
+            self.fact("wound.exudate", None, "没有渗液", "absent", same_current_wound=True),
+        ])
+        with patch.object(self.service, "_simulation_llm", return_value=overview):
+            trial = self.submit(trial, "和之前一样，还是疼，没有渗液。", "overview")
+        self.assertEqual(trial["current_question"]["question_id"], "Q06")
+        self.assertEqual(trial["turns"][-1]["kind"], "sop_followup")
+        self.assertIn("具体感觉和程度", trial["turns"][-1]["text"])
+        before, = self.active_facts(trial, "wound.pain")
+        detail = self.result([
+            self.fact("wound.pain", "轻微疼痛", "轻微疼痛", same_current_wound=True, replaces_fact_ids=[before["fact_id"]]),
+        ], same_current_wound=True)
+        with patch.object(self.service, "_simulation_llm", return_value=detail):
+            trial = self.submit(trial, "这处伤口现在是轻微疼痛。", "detail")
+        self.assertEqual(trial["current_question"]["question_id"], "Q09")
+        self.assertEqual(trial["progress"]["reused_nodes"], 1)
+        self.assertEqual(self.states(trial)["wound.pain"]["value"], "轻微疼痛")
+        self.assertEqual(next(fact for fact in trial["facts"] if fact["fact_id"] == before["fact_id"])["review_status"], "superseded")
+
+    def test_wound_status_trial_requires_scope_continuity_after_clarification(self) -> None:
+        for same_wound in (True, False):
+            with self.subTest(same_wound=same_wound):
+                trial = self.start_wound_status()
+                first = self.result([self.fact("wound.pain", None, "不疼", "absent", same_current_wound=True)])
+                followup = self.result([self.fact("wound.change", "没变化", "没变化")], same_current_wound=same_wound)
+                with patch.object(self.service, "_simulation_llm", side_effect=[first, followup]):
+                    trial = self.submit(trial, "现在不疼。", "unclear-change")
+                    trial = self.submit(trial, "这处没变化。" if same_wound else "刚才说的是另一处，这处没变化。", "scope-followup")
+                self.assertEqual(trial["current_question"]["question_id"], "Q07" if same_wound else "Q06")
+                self.assertEqual(trial["progress"]["reused_nodes"], int(same_wound))
 
     def test_partial_answer_keeps_question_open_and_does_not_fabricate_missing_fact(self) -> None:
         view = self.start()
