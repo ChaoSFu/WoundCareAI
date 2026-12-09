@@ -1,4 +1,4 @@
-import { createTopologyEditor } from './interview-topology.js?v=interview-dialogue-flow-1';
+import { createTopologyEditor } from './interview-topology.js?v=interview-sop-modules-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -147,6 +147,8 @@ function clearSopPanels() {
   $('sopReviewConflict').hidden = true;
   $('sopVersionPicker').hidden = true;
   $('sopVersionSelect').replaceChildren();
+  $('sopModulePicker').hidden = true;
+  $('sopModuleSelect').replaceChildren();
   $('sopKnowledgeNotice').hidden = true;
   renderSopDialogueFlow(null);
   renderSopExcludedNodes([]);
@@ -431,6 +433,7 @@ async function loadBatch(batchId, autoSelectStage = false) {
     if (autoSelectStage) selectWorkflowStage(nextWorkflowStage(batchState), false);
     if (!sopCandidateExists()) {
       $('sopCandidateList').replaceChildren();
+      $('sopModulePicker').hidden = true;
       $('sopEditorEmpty').hidden = false;
       $('sopReviewActions').hidden = true;
     }
@@ -1237,10 +1240,9 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
     versionSelect.value = data.archive_id || '';
     $('sopVersionPicker').hidden = !archives.length;
     $('sopEditorEmpty').hidden = Boolean(data.candidate);
-    const root = $('sopCandidateList'); root.replaceChildren();
     const nodes = data.candidate?.nodes || [];
     const concepts = data.concepts || [];
-    nodes.forEach((node, index) => root.append(renderSopNode(node, concepts, index + 1, nodes.length)));
+    renderSopReviewList(nodes, concepts, data.node_modules || []);
     renderKnowledgeNotice(data.candidate?.knowledge_retrieval, data.candidate?.generation);
     renderSopDialogueFlow(data.candidate?.dialogue_flow, concepts);
     renderSopExcludedNodes(data.candidate?.generation?.node_validation?.excluded_nodes || []);
@@ -1254,6 +1256,45 @@ async function loadSop({ archiveId = sopState?.data.archive_id, force = false } 
   } catch (error) {
     if (batch === currentBatch && token === sopLoad) toast(error.message, true);
   }
+}
+
+function filterSopModules() {
+  const moduleId = $('sopModuleSelect').value;
+  for (const section of $('sopCandidateList').children) {
+    section.hidden = Boolean(moduleId && section.dataset.moduleId !== moduleId);
+  }
+}
+
+function renderSopReviewList(nodes, concepts, modules) {
+  const root = $('sopCandidateList');
+  const select = $('sopModuleSelect');
+  const previous = select.value;
+  const byId = new Map(nodes.map((node) => [node.question_id ?? null, node]));
+  const groups = byId.size === nodes.length ? modules : [];
+  root.replaceChildren();
+  select.replaceChildren(new Option('全部模块', ''), ...groups.map(({ module_id, label }) => new Option(label, module_id)));
+  $('sopModulePicker').hidden = groups.length < 2;
+  select.value = groups.length > 1 && groups.some(({ module_id }) => module_id === previous) ? previous : '';
+  if (!groups.length) {
+    nodes.forEach((node, index) => root.append(renderSopNode(node, concepts, index + 1, nodes.length)));
+    return;
+  }
+  let position = 0;
+  for (const { module_id, label, question_ids } of groups) {
+    const section = document.createElement('section');
+    section.dataset.moduleId = module_id;
+    const heading = document.createElement('h4');
+    heading.className = 'interview-sop-module-title';
+    heading.textContent = `${label} · ${question_ids.length} 项`;
+    const cards = document.createElement('div');
+    cards.className = 'interview-sop-list';
+    for (const questionId of question_ids) {
+      cards.append(renderSopNode(byId.get(questionId), concepts, ++position, nodes.length));
+    }
+    section.append(heading, cards);
+    root.append(section);
+  }
+  filterSopModules();
 }
 
 function sopConceptPicker(selected, catalog) {
@@ -1289,7 +1330,7 @@ function renderSopNode(node, concepts, position, total) {
   const title = document.createElement('div');
   const kicker = document.createElement('span');
   kicker.textContent = `第 ${position}/${total} 项 · 节点 ${node.question_id} · ${node.answer_type || '答案类型待确认'}`;
-  const h = document.createElement('h4'); h.textContent = node.question_intent || node.question_id;
+  const h = document.createElement('h5'); h.textContent = node.question_intent || node.question_id;
   title.append(kicker, h);
   const decision = document.createElement('select'); decision.dataset.field = 'decision';
   [['','待评审'],['approve','批准'],['edit','修改'],['reject','驳回']].forEach(([v,l])=>decision.add(new Option(l,v)));
@@ -2154,6 +2195,7 @@ function bindEvents() {
   $('saveSopReviewsBtn').addEventListener('click',saveSopReviews);
   $('sopCandidateList').addEventListener('input', updateSopReviewActions);
   $('sopCandidateList').addEventListener('change', updateSopReviewActions);
+  $('sopModuleSelect').addEventListener('change', filterSopModules);
   $('reloadSopReviewsBtn').addEventListener('click', () => {
     if (mayDiscardSopReviews()) loadSop({ force: true });
   });

@@ -93,12 +93,22 @@ class InterviewSopReviewTests(TestCase):
         self.assertEqual(self.reviews()["Q02"]["decision"], "")
 
     def test_legacy_field_can_be_preserved_or_replaced_and_approved(self) -> None:
+        original = self.service.get_sop(self.batch_id)
+        self.assertEqual(original["node_modules"], [
+            {"module_id": "wound_basics", "label": "伤口基本信息", "question_ids": ["Q01"]},
+            {"module_id": "unassigned", "label": "待归类", "question_ids": ["Q02"]},
+        ])
+        original_bytes = self.candidate_path.read_bytes()
         self.save({"question_id": "Q02", "decision": "approve"})
         self.save({"question_id": "Q02", "decision": "edit", "reason": "采用目录概念", "concept_ids": ["wound.onset"]})
         self.save({"question_id": "Q02", "decision": "approve"})
         approved = self.reviews()["Q02"]
         self.assertEqual(approved["decision"], "approve")
         self.assertEqual(json.loads(approved["clinician_edit"])["concept_ids"], ["wound.onset"])
+        self.assertEqual(self.service.get_sop(self.batch_id)["node_modules"], [
+            {"module_id": "wound_basics", "label": "伤口基本信息", "question_ids": ["Q01", "Q02"]},
+        ])
+        self.assertEqual(self.candidate_path.read_bytes(), original_bytes)
         with self.assertRaisesRegex(ValueError, "未登记"):
             self.save({"question_id": "Q02", "decision": "edit", "reason": "尝试重新添加旧编号", "concept_ids": ["legacy.onset"]})
 

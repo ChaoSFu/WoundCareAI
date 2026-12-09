@@ -170,6 +170,10 @@ class InterviewTopologyWorkflowTests(TestCase):
         self.assertIn("没有可生效的回答分流", model.call_args.args[2][-1]["content"])
         self.assertEqual(suggestion["branch_node_ids"], ["Q01"])
         inputs = json.loads(model.call_args.args[2][1]["content"])
+        self.assertEqual(inputs["sop_modules"], [
+            {"module_id": "wound_basics", "label": "伤口基本信息", "question_ids": ["Q02", "Q03"]},
+            {"module_id": "patient_history", "label": "患者病史、过敏与用药", "question_ids": ["Q01"]},
+        ])
         self.assertEqual(inputs["observed_order"], [
             {"from_node_id": "Q01", "to_node_id": "Q02", "encounters": 1},
             {"from_node_id": "Q01", "to_node_id": "Q03", "encounters": 1},

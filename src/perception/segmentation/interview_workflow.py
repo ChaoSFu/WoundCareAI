@@ -32,7 +32,7 @@ from .interview_knowledge import load_knowledge_base, retrieve_knowledge
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import (
     SOP_CANDIDATE, SOP_REVIEW, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
-    sop_input_observations, sop_source_state,
+    sop_input_observations, sop_node_modules, sop_source_state,
 )
 from .interview_topology import (
     TopologyValidationError, branch_examples, choose_transition, normalize_topology, sequential_topology,
@@ -689,6 +689,7 @@ class InterviewWorkflowService:
             "reviewed_at": record.get("reviewed_at") if record else None,
             "model_suggestion": record.get("model_suggestion") if record and not stale_reason else None,
             "nodes": nodes,
+            "node_modules": sop_node_modules(nodes),
             "concepts": concepts,
         }
 
@@ -1205,6 +1206,7 @@ class InterviewWorkflowService:
             }
         return {
             "candidate": candidate,
+            "node_modules": sop_node_modules((candidate or {}).get("nodes", [])),
             "reviewed_count": sum(bool(v.get("decision")) for v in review_by_id.values()),
             "review_pack_ready": bool(review_bytes),
             "review_revision": _sop_review_revision(candidate_bytes, review_bytes),

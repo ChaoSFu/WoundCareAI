@@ -1208,8 +1208,8 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
     from src.perception.segmentation.interview_observations import _review_lock
     from src.perception.segmentation.interview_simulation_state import session_write_lock
     from src.perception.segmentation.interview_sop import (
-        SOP_CANDIDATE, SOP_REVIEW, observation_encounter, select_sop_observations,
-        sop_build_inputs, sop_input_revision, sop_source_state,
+        SOP_CANDIDATE, SOP_MODULES, SOP_REVIEW, observation_encounter, select_sop_observations,
+        sop_build_inputs, sop_input_revision, sop_node_order_key, sop_source_state,
     )
 
     root = batch_root(args.batch_id, args.project_root)
@@ -1271,6 +1271,10 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
     inputs = {
         "batch_id": args.batch_id,
         "concept_catalog": catalog,
+        "sop_modules": [
+            {"label": label, "concept_ids": [field for field in fields if field in allowed_concepts]}
+            for _, label, fields in SOP_MODULES if allowed_concepts.intersection(fields)
+        ],
         "reviewed_knowledge_chunks": [
             {key: chunk[key] for key in ("chunk_id", "title", "source_version", "locator", "text", "matched_concept_ids")}
             for chunk in retrieved
@@ -1315,7 +1319,12 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
                 "dialogue_flow 来自全批可对齐的标准问题与回答。用实录路径和常见先后辅助组织候选，"
                 "用 answer_transitions 核对不同回答的补问，用 history_contrasts 标出须结合此前信息复核的条件。"
                 "频次和顺序展示历史做法，录音末尾的后续未知。完整采集要求和结束条件由医护评审。"
-                "合并重复问法，优先保留影响信息完整性的追问线索，遇到不同做法时列为待评审事项。"
+                "按 sop_modules 的模块和字段顺序归纳有引文支持的问题。将同一字段、同一采集目的的重复问法归并，"
+                "独立采集目标各自保留。先问总体变化，再按需补问细节。"
+                "把全身用药史与伤口局部处理分开，明确区分已做过的处理、本次情况与后续安排。"
+                "分别记录明确否认和信息未知，优先保留影响信息完整性的补问线索。"
+                "在患者期望与结束核对模块整理患者关心的问题、已确认与待补充事项，有依据时提出核对问法。"
+                "遇到不同做法时列为待评审事项。"
                 "当前语料无法确定是否适用的内容，只作为待评审事项。"
                 "不要给出诊断或治疗建议、临床风险阈值或可执行流程规则。"
                 '输出 JSON：{"nodes":[{"question_id":"Q01","question_intent":"","candidate_question":"面向患者的候选问法",'
@@ -1382,6 +1391,7 @@ def cmd_build_sop(args: argparse.Namespace) -> None:
         })
     if not nodes:
         raise PipelineError("候选 SOP 没有任何可核验的逐字证据；未发布文件。")
+    nodes.sort(key=sop_node_order_key)
     new_id = uuid.uuid4().hex
     limitations = result.get("limitations")
     result = {

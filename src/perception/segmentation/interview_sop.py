@@ -1,4 +1,4 @@
-"""SOP sources and archived drafts for the interview workbench."""
+"""SOP modules, sources and archived drafts for the interview workbench."""
 
 from __future__ import annotations
 
@@ -23,6 +23,45 @@ _OBSERVATION_FIELDS = (
     "unit", "evidence",
 )
 SOP_OBSERVATION_CHAR_BUDGET = 48_000
+SOP_MODULES = (
+    ("visit_purpose", "就诊目的", ("visit.purpose",)),
+    ("wound_basics", "伤口基本信息", ("wound.location", "wound.onset", "wound.cause")),
+    ("wound_status", "伤口现状与变化", ("wound.change", "wound.pain", "wound.exudate", "wound.odor")),
+    ("patient_history", "患者病史、过敏与用药", (
+        "history.diabetes", "history.hypertension", "history.allergies", "medication.current",
+    )),
+    ("wound_care", "伤口处理与后续照护", ("care.current_treatment", "care.dressing_change", "care.support")),
+    ("unassigned", "待归类", ()),
+    ("review_close", "患者期望与结束核对", ("patient.goal",)),
+)
+_SOP_FIELD_ORDER = {
+    concept_id: (module_index, field_index)
+    for module_index, (_, _, concepts) in enumerate(SOP_MODULES)
+    for field_index, concept_id in enumerate(concepts)
+}
+_UNASSIGNED_ORDER = (next(i for i, (key, _, _) in enumerate(SOP_MODULES) if key == "unassigned"), 0)
+
+
+def sop_node_order_key(node: dict[str, Any]) -> tuple[int, int]:
+    """Sort by the collection fields, keeping ambiguous nodes together for review."""
+    concepts = node.get("concept_ids")
+    if not isinstance(concepts, list) or not concepts or any(not isinstance(field, str) for field in concepts):
+        return _UNASSIGNED_ORDER
+    positions = [_SOP_FIELD_ORDER.get(field, _UNASSIGNED_ORDER) for field in concepts]
+    first = min(positions)
+    return first if all(index == first[0] for index, _ in positions) else _UNASSIGNED_ORDER
+
+
+def sop_node_modules(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a grouped view that preserves the node IDs and the stored draft."""
+    groups: dict[int, list[str | None]] = {}
+    for node in sorted(nodes, key=sop_node_order_key):
+        module_index, _ = sop_node_order_key(node)
+        groups.setdefault(module_index, []).append(node.get("question_id"))
+    return [
+        {"module_id": module_id, "label": label, "question_ids": groups[index]}
+        for index, (module_id, label, _) in enumerate(SOP_MODULES) if index in groups
+    ]
 
 
 def sop_input_observations(state: dict[str, Any], *, include_pending: bool = False) -> list[dict[str, Any]]:

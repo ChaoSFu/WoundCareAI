@@ -255,7 +255,10 @@ class SOPProvenanceTests(unittest.TestCase):
             if "transcript_segments" not in inputs:
                 self.assertEqual(inputs["concept_encounter_counts"]["wound.exudate"], 1)
                 self.assertEqual([chunk["chunk_id"] for chunk in inputs["reviewed_knowledge_chunks"]], ["reference.exudate"])
-                return {"nodes": [self.node, last_node]}
+                module_fields = {module["label"]: module["concept_ids"] for module in inputs["sop_modules"]}
+                self.assertEqual(module_fields["伤口基本信息"], ["wound.location", "wound.onset", "wound.cause"])
+                self.assertIn("wound.exudate", module_fields["伤口现状与变化"])
+                return {"nodes": [last_node, self.node]}
             for segment in inputs["transcript_segments"]:
                 seen.setdefault((inputs["demo_id"], inputs["encounter_id"], segment["segment_id"]), []).append(segment["text"])
             if inputs["encounter_id"] == "demo_042_e002":
@@ -270,6 +273,7 @@ class SOPProvenanceTests(unittest.TestCase):
         })
         self.assertEqual({demo for demo, _, _ in seen}, {row["demo_id"] for row in self.rows})
         self.assertEqual("".join(seen["demo_042", "demo_042_e001", "s01"]), long_text)
+        self.assertEqual([node["question_id"] for node in draft["nodes"]], ["Q01", "Q02"])
         self.assertEqual(draft["nodes"][1]["evidence"][0]["encounter_id"], "demo_042_e002")
         self.assertEqual(draft["nodes"][1]["source_observation_ids"], [])
         self.assertEqual(draft["nodes"][1]["knowledge_evidence"][0]["chunk_id"], "reference.exudate")

@@ -20,8 +20,17 @@ function ruleKey(rule) {
   return JSON.stringify(ruleKeys.map((key) => rule[key] ?? null));
 }
 
-function replaceOptions(select, choices, value) {
+function replaceOptions(select, choices, value, modules = []) {
   select.replaceChildren(...choices.map(([id, label]) => new Option(label, id)));
+  if (modules.length) {
+    const options = new Map([...select.options].map((option) => [option.value, option]));
+    for (const { label, question_ids } of modules) {
+      const group = document.createElement('optgroup');
+      group.label = label;
+      group.append(...question_ids.map((id) => options.get(id)).filter(Boolean));
+      if (group.childElementCount) select.append(group);
+    }
+  }
   if (value && !choices.some(([id]) => id === value)) {
     select.add(new Option(`${value}（当前不可用）`, value));
   }
@@ -35,9 +44,9 @@ function fieldLabel(text, input) {
   return label;
 }
 
-function selectField(text, choices, value, onChange) {
+function selectField(text, choices, value, onChange, modules) {
   const select = document.createElement('select');
-  replaceOptions(select, choices, value);
+  replaceOptions(select, choices, value, modules);
   select.addEventListener('change', () => onChange(select.value));
   return fieldLabel(text, select);
 }
@@ -317,7 +326,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       .map((item) => [item.question_id, nodeLabel(item)]);
     fieldset.append(selectField('下一步', [['', endLabel], ...targets], rule.to_node_id, (target) => {
       updateRule(rule, { to_node_id: target || null });
-    }));
+    }, record?.node_modules));
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.textContent = '移除规则';
@@ -462,8 +471,8 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
   function render() {
     if (draft && nodes().length) {
       const choices = nodes().map((item) => [item.question_id, nodeLabel(item)]);
-      replaceOptions($('topologyEntry'), choices, draft.entry_node_id);
-      replaceOptions($('topologyNode'), choices, selected);
+      replaceOptions($('topologyEntry'), choices, draft.entry_node_id, record?.node_modules);
+      replaceOptions($('topologyNode'), choices, selected, record?.node_modules);
       renderGraph();
       renderRules();
     } else {

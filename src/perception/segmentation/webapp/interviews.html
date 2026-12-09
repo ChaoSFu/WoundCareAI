@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-branches-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-sop-modules-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -203,8 +203,11 @@
             <div class="interview-stage-toolbar">
               <button id="buildSopBtn" class="primary" type="button" disabled>生成 SOP 候选</button>
               <button id="buildCandidateSopBtn" class="primary" type="button" hidden disabled>用全批脱敏文本生成试审草案</button>
-              <label id="sopVersionPicker" class="interview-sop-version-picker" hidden>
+              <label id="sopVersionPicker" class="interview-sop-picker" hidden>
                 SOP 版本 <select id="sopVersionSelect"></select>
+              </label>
+              <label id="sopModulePicker" class="interview-sop-picker" hidden>
+                问诊模块 <select id="sopModuleSelect"></select>
               </label>
             </div>
             <p id="sopDraftNotice" class="interview-inline-note" role="status">生成草案后可评审并开始模拟。</p>
@@ -352,6 +355,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-dialogue-flow-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-sop-modules-1"></script>
 </body>
 </html>
