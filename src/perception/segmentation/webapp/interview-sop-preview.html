@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>闭源 SOP 流程预览</title>
+  <title>SOP 流程对照</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="/static/styles.css?v=interview-sop-modules-1" />
-  <link rel="stylesheet" href="/static/interview-sop-preview.css" />
+  <link rel="stylesheet" href="/static/interview-sop-preview.css?v=paired-sop-1" />
 </head>
 <body class="interview-body sop-preview-body">
   <header>
-    <div class="header-copy"><h1>闭源 SOP 流程预览</h1></div>
+    <div class="header-copy"><h1>SOP 流程对照</h1></div>
     <nav class="top-nav" aria-label="主导航">
       <a class="nav-pill" href="/interviews">返回问诊工作台</a>
       <button class="nav-pill nav-logout" type="button" data-logout>退出</button>
@@ -21,42 +21,23 @@
     <div id="previewContent" hidden>
       <section class="card sop-preview-overview" aria-labelledby="previewTitle">
         <div>
-          <p id="previewSource" class="sop-preview-source"></p>
-          <h2 id="previewTitle"></h2>
+          <h2 id="previewTitle">伤口问诊试审草案</h2>
           <p id="previewReference" class="interview-inline-note"></p>
         </div>
-        <dl class="sop-preview-counts">
-          <div><dt>问诊模块</dt><dd id="previewModuleCount"></dd></div>
-          <div><dt>通用采集字段</dt><dd id="previewFieldCount"></dd></div>
-          <div><dt>条件步骤</dt><dd id="previewConditionCount"></dd></div>
-        </dl>
-      </section>
-      <div class="sop-preview-layout">
-        <nav class="card sop-preview-navigation" aria-labelledby="previewModulesTitle">
-          <h2 id="previewModulesTitle">问诊模块</h2>
-          <ul id="previewModules"></ul>
-        </nav>
-        <div>
-          <section aria-label="问诊流程和分支">
-            <div id="previewFlow" class="sop-preview-flow"></div>
-          </section>
-          <section id="previewClosing" class="card sop-preview-closing" aria-labelledby="previewClosingTitle">
-            <h2 id="previewClosingTitle">结束核对</h2>
-            <p id="previewSummaryPrompt" class="sop-preview-question"></p>
-            <dl class="sop-preview-endings">
-              <div><dt>采集完整</dt><dd id="previewComplete"></dd></div>
-              <div><dt>仍有待核项</dt><dd id="previewUnresolved"></dd></div>
-            </dl>
-          </section>
-          <details id="previewReview" class="card sop-preview-review" hidden>
-            <summary>试审时核对</summary>
-            <ul id="previewReviewNotes"></ul>
-          </details>
+        <div class="sop-preview-controls">
+          <label id="previewViewControl" hidden>展示方式
+            <select id="previewView"><option value="both">并排对照</option></select>
+          </label>
+          <label>模块定位
+            <select id="previewModule"><option value="start">流程起点</option></select>
+          </label>
+          <button id="previewJump" type="button">定位</button>
         </div>
-      </div>
+      </section>
+      <div id="previewColumns" class="sop-preview-columns" aria-label="模型问诊流程"></div>
     </div>
   </main>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interview-sop-preview.js"></script>
+  <script type="module" src="/static/interview-sop-preview.js?v=paired-sop-1"></script>
 </body>
 </html>
