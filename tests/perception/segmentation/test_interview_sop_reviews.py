@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from scripts.interviews.offline_sop_pipeline import save_manifest, write_json
 from src.perception.segmentation.interview_simulation_state import SimulationConflict
+from src.perception.segmentation.interview_sop import SOP_PREVIEW
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService, _sop_review_revision
 
 
@@ -48,6 +49,36 @@ class InterviewSopReviewTests(TestCase):
     def save(self, *nodes: dict, **kwargs) -> dict:
         kwargs.setdefault("expected_revision", self.revision())
         return self.service.save_sop_reviews(self.batch_id, list(nodes), **kwargs)
+
+    def test_imported_preview_preserves_conditions_and_current_sop(self) -> None:
+        before = self.revision()
+        self.assertIsNone(self.service.get_sop_preview(self.batch_id))
+        self.assertFalse(self.service.get_batch(self.batch_id)["sop_preview_available"])
+
+        conditions = [{"field": "care.dressing_change", "test": "present"},
+                      {"field": "care.support", "test": "detail_missing"}]
+        stored = {
+            "model": "Codex", "source_sop_version": "0.1-draft-test",
+            "draft": {
+                "schema": "sop-comparison/v1", "title": "条件补问试审稿",
+                "steps": [{"module": "wound_care", "kind": "detail", "reuse_confirmed": False,
+                           "prompts": {"care.support": "谁能协助？"}, "when": conditions}],
+                "closing": {"summary_prompt": "有什么遗漏吗？", "complete": "提交核对。",
+                            "unresolved": "列出待核项。"},
+            },
+        }
+        write_json(self.root / SOP_PREVIEW, stored)
+        preview = self.service.get_sop_preview(self.batch_id)
+        self.assertEqual(preview["draft"], stored["draft"])
+        self.assertEqual(preview["concept_labels"]["care.support"], "居家照护支持")
+        self.assertTrue(self.service.get_batch(self.batch_id)["sop_preview_available"])
+        self.assertEqual(before, self.revision())
+
+        conditions[0]["test"] = "invalid"
+        write_json(self.root / SOP_PREVIEW, stored)
+        with self.assertRaisesRegex(ValueError, "触发条件无效"):
+            self.service.get_sop_preview(self.batch_id)
+        self.assertEqual(before, self.revision())
 
     def test_stale_window_cannot_replace_earlier_review(self) -> None:
         original_revision = self.service.get_sop(self.batch_id)["review_revision"]

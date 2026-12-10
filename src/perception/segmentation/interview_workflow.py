@@ -32,8 +32,8 @@ from .interview_encounters import encounter_suggestion_messages, validate_sugges
 from .interview_knowledge import load_knowledge_base, retrieve_knowledge
 from .interview_observations import load_concept_catalog, get_observations, save_observation_reviews
 from .interview_sop import (
-    SOP_CANDIDATE, SOP_REVIEW, qualify_sop_evidence, sop_archive_metadata, sop_archive_paths, sop_build_inputs,
-    sop_input_observations, sop_node_modules, sop_source_state,
+    SOP_CANDIDATE, SOP_PREVIEW, SOP_REVIEW, qualify_sop_evidence, sop_archive_metadata, sop_archive_paths,
+    sop_build_inputs, sop_input_observations, sop_node_modules, sop_preview_payload, sop_source_state,
 )
 from .interview_topology import (
     WOUND_DETAILS_PROFILE, TopologyValidationError, branch_examples, choose_transition, normalize_workbench_topology,
@@ -375,6 +375,7 @@ class InterviewWorkflowService:
             "sop_stale_reason": source_state["reason"],
             "sop_provenance_status": source_state["status"],
             "sop_archive_count": len(sop_archive_paths(root)),
+            "sop_preview_available": (root / SOP_PREVIEW).is_file(),
             "sop_review_pack_ready": candidate_exists and review_pack_path.is_file(),
             "job": job,
             "demos": [
@@ -1201,6 +1202,13 @@ class InterviewWorkflowService:
             shutil.rmtree(archive, ignore_errors=True)
             raise
         return archive.name
+
+    def get_sop_preview(self, batch_id: str) -> dict[str, Any] | None:
+        self._manifest(batch_id)
+        path = self._root(batch_id) / SOP_PREVIEW
+        if not path.is_file():
+            return None
+        return sop_preview_payload(read_json(path), load_concept_catalog(self.project_root)["concepts"])
 
     def get_sop(self, batch_id: str, archive_id: str | None = None) -> dict[str, Any]:
         self._manifest(batch_id)

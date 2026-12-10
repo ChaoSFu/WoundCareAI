@@ -1444,6 +1444,10 @@ def create_app(state: AnnotationServerState) -> FastAPI:
     def interviews_page() -> FileResponse:
         return FileResponse(WEBAPP_DIR / "interviews.html")
 
+    @app.get("/interviews/sop-preview")
+    def interview_sop_preview_page() -> FileResponse:
+        return FileResponse(WEBAPP_DIR / "interview-sop-preview.html")
+
     @app.get("/api/interviews/batches")
     def list_interview_batches() -> JSONResponse:
         return JSONResponse({"batches": app.state.interview_workflow.list_batches()})
@@ -1646,6 +1650,16 @@ def create_app(state: AnnotationServerState) -> FastAPI:
             return JSONResponse({"job": job}, status_code=202)
         except Exception as exc:
             _raise_bad_request(exc)
+
+    @app.get("/api/interviews/batches/{batch_id}/sop/preview")
+    def get_interview_sop_preview(batch_id: str) -> JSONResponse:
+        try:
+            preview = app.state.interview_workflow.get_sop_preview(batch_id)
+        except Exception as exc:
+            _raise_bad_request(exc)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="当前批次暂无已上传的 SOP 预览。")
+        return JSONResponse(preview)
 
     @app.get("/api/interviews/batches/{batch_id}/sop")
     def get_interview_sop(batch_id: str, archive_id: str | None = None) -> JSONResponse:

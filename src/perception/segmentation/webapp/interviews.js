@@ -306,6 +306,9 @@ async function refreshBatches(prefer = '', autoSelectStage = true) {
 
 function updateSummary() {
   if (!batchState) return;
+  const previewLink = $('sopPreviewLink');
+  previewLink.hidden = !batchState.sop_preview_available;
+  previewLink.href = `/interviews/sop-preview?batch_id=${encodeURIComponent(batchState.batch_id)}`;
   const total = batchState.file_count;
   const sopExists = sopCandidateExists();
   const needsRebuild = Boolean(batchState.sop_needs_rebuild);

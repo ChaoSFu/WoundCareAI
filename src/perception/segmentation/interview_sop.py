@@ -16,6 +16,7 @@ from .interview_observations import accepted_observations, get_observations, obs
 SOP_CANDIDATE = Path("sop_candidates/sop_candidate_v0.1.json")
 SOP_REVIEW = Path("review/sop_review.csv")
 SOP_REVISIONS = Path("review/sop_revisions")
+SOP_PREVIEW = Path("review/sop_preview.json")
 REDACTION_REVISIONS = Path("review/redaction_revisions")
 _OBSERVATION_FIELDS = (
     "observation_id", "demo_id", "kind", "concept_id", "observation", "question_intent",
@@ -69,6 +70,46 @@ def sop_node_modules(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {"module_id": module_id, "label": label, "question_ids": groups[index]}
         for index, (module_id, label, _) in enumerate(SOP_MODULES) if index in groups
     ]
+
+
+def sop_preview_payload(value: object, concepts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate a read-only imported flow and attach the catalog's display labels."""
+    if not isinstance(value, dict) or not isinstance(value.get("draft"), dict):
+        raise ValueError("SOP 预览文件格式无效。")
+    draft = value["draft"]
+    steps = draft.get("steps")
+    closing = draft.get("closing")
+    if (draft.get("schema") != "sop-comparison/v1" or not isinstance(steps, list) or not steps
+            or not isinstance(closing, dict)):
+        raise ValueError("SOP 预览须含有采集步骤和结束核对。")
+    text_fields = [value.get("model"), value.get("source_sop_version"), draft.get("title"),
+                   *(closing.get(key) for key in ("summary_prompt", "complete", "unresolved"))]
+    if any(not isinstance(item, str) or not item.strip() for item in text_fields):
+        raise ValueError("SOP 预览缺少来源版本、标题或结束核对内容。")
+    modules = {key: label for key, label, _ in SOP_MODULES}
+    fields = {item["concept_id"]: item["label"] for item in concepts}
+    allowed_tests = (
+        "present", "absent", "uncertain", "unknown", "declined", "conflicting", "not_applicable",
+        "missing", "known", "needs_clarification", "detail_missing",
+    )
+    for position, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            raise ValueError(f"SOP 预览第 {position} 步格式无效。")
+        prompts = step.get("prompts")
+        conditions = step.get("when")
+        if (step.get("module") not in tuple(modules) or step.get("kind") not in ("collect", "detail", "clarify")
+                or not isinstance(prompts, dict) or not prompts or not isinstance(conditions, list)
+                or type(step.get("reuse_confirmed")) is not bool):
+            raise ValueError(f"SOP 预览第 {position} 步的模块、问法或条件格式无效。")
+        if any(field not in fields or not isinstance(prompt, str) or not prompt.strip()
+               for field, prompt in prompts.items()):
+            raise ValueError(f"SOP 预览第 {position} 步的采集字段或问法无效。")
+        if any(not isinstance(condition, dict) or not isinstance(condition.get("field"), str)
+               or condition["field"] not in fields or condition.get("test") not in allowed_tests
+               for condition in conditions):
+            raise ValueError(f"SOP 预览第 {position} 步的触发条件无效。")
+    return {"model": value["model"], "source_sop_version": value["source_sop_version"], "draft": draft,
+            "module_labels": modules, "concept_labels": fields}
 
 
 def sop_input_observations(state: dict[str, Any], *, include_pending: bool = False) -> list[dict[str, Any]]:
