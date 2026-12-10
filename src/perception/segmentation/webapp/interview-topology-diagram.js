@@ -118,7 +118,9 @@ export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, b
     card.style.setProperty('--node-width', `${cardWidth}px`);
     card.style.setProperty('--node-height', `${cardHeight}px`);
     const label = document.createElement('b');
-    label.textContent = node ? `${id}${id === entry ? ' · 入口' : ''}${branchNodes.has(id) ? ' · 分流' : ''}` : '结束模拟';
+    label.textContent = node
+      ? `${id}${id === entry ? ' · 入口' : ''}${branchNodes.has(id) ? ' · 分流' : ''}${node.refines_question_id ? ' · 补问' : ''}`
+      : '结束问诊';
     card.append(label);
     if (node) {
       card.type = 'button';

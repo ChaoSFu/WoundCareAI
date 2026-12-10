@@ -83,10 +83,12 @@ def concept_states(session: dict[str, Any], *, question_ids: set[str] | None = N
     for concept in concepts:
         matching = [fact for fact in facts if fact.get("concept_id") == concept]
         approved = [fact for fact in matching if fact.get("review_status") == "approved"]
+        refined = {(fact["refines_question_id"], fact.get("assertion_status"))
+                   for fact in matching if fact.get("refines_question_id")}
         # A reviewed fact remains visible alongside conflicting new candidates.
         signatures = {json.dumps([fact.get("value"), fact.get("collection_status")
                                   or fact.get("assertion_status")], sort_keys=True, ensure_ascii=False)
-                      for fact in matching}
+                      for fact in matching if (fact.get("question_id"), fact.get("assertion_status")) not in refined}
         latest = (approved or matching or [{}])[-1]
         assertion = latest.get("collection_status") or latest.get("assertion_status")
         if len(signatures) > 1:

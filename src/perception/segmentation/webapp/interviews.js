@@ -1,4 +1,4 @@
-import { createTopologyEditor } from './interview-topology.js?v=interview-wound-status-trial-1';
+import { createTopologyEditor } from './interview-topology.js?v=interview-detail-topology-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -120,6 +120,12 @@ function updateSimulationStart() {
   const ready = sopCanStartSimulation();
   const hasTopology = topologyEditor.available();
   const hasTrial = topologyEditor.woundStatusTrialAvailable();
+  if (!simulationState) {
+    const badge = $('simulationStageBadge');
+    badge.textContent = batchState?.sop_needs_rebuild ? '等待新版 SOP'
+      : hasTopology ? '当前拓扑可回放' : ready ? '待完成问诊拓扑' : '等待 SOP 候选';
+    badge.className = `status-chip ${hasTopology ? 'ready' : sopCandidateExists() ? 'progress' : ''}`;
+  }
   mode.querySelector('[value="topology"]').disabled = !hasTopology;
   mode.querySelector('[value="wound_status_trial"]').disabled = !hasTrial;
   mode.disabled = !ready || Boolean(startingSimulationBatch);
@@ -132,7 +138,7 @@ function updateSimulationStart() {
   } else {
     $('simulationRoutingNotice').textContent = hasTopology
       ? '新建会话将固定所选方式和当时的草案版本。'
-      : '当前未批准可用的拓扑。可按草案顺序开始，或到「SOP 优化 → 问诊拓扑」完成审批。';
+      : '先在「SOP 优化 → 问诊拓扑」核对分流、合流和终点。拓扑评审后可回放完整流程。';
   }
 }
 
@@ -372,8 +378,6 @@ function updateSummary() {
     : sopExists ? (batchState.sop_review_pack_ready ? 'SOP 候选已生成' : '补齐 SOP 评审表') : '生成 SOP 候选';
   updateSimulationStart();
   topologyEditor.updateControls();
-  $('simulationStageBadge').textContent = needsRebuild ? '等待新版 SOP' : sopCanStartSimulation() ? '当前草案可模拟' : '等待 SOP 候选';
-  $('simulationStageBadge').className = `status-chip ${sopExists ? 'progress' : ''}`;
   updateSopReviewActions();
   renderDemoLists();
   renderJob();
@@ -1616,7 +1620,7 @@ async function loadSimulations(prefer = selectedSimulationId) {
       $('simulationEmpty').textContent = batchState?.sop_needs_rebuild
         ? '观察来源或结论已变化。生成新版 SOP 后可开启新模拟。'
         : sopCanStartSimulation()
-          ? '尚无模拟会话。点击“开始新模拟”按当前 SOP 快照开始。'
+          ? '尚无模拟会话。完成拓扑评审后，可按当前版本回放完整流程。'
           : '生成 SOP 候选后，可以在这里开始一段隔离的问诊模拟。';
       return;
     }

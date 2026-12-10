@@ -8,12 +8,20 @@ from itertools import combinations, groupby
 from math import isfinite
 from typing import Any, Sequence
 
+from .interview_simulation_state import WOUND_STATUS_FOLLOWUPS
+
 
 FIELD_STATES = (
     "known", "missing", "conflicting", "uncertain", "unknown", "declined", "not_applicable",
 )
 KNOWN_ASSERTIONS = ("present", "absent")
 CONDITION_FIELDS = ("state", "assertion_status", "value")
+WOUND_DETAILS_PROFILE = "wound_details"
+_PRESENCE_QUESTIONS = {
+    "wound.pain": "这处伤口现在有疼痛或不适吗？",
+    "wound.exudate": "这处伤口现在有渗液吗？",
+}
+_DETAIL_INTENTS = {"wound.pain": "补问疼痛或不适的感觉和程度", "wound.exudate": "补问渗液的颜色和量"}
 
 
 class TopologyValidationError(ValueError):
@@ -59,6 +67,91 @@ def sequential_topology(nodes: Sequence[dict[str, Any]]) -> dict[str, Any]:
             for source, target in zip(question_ids, [*question_ids[1:], None])
         ],
     }
+
+
+def wound_detail_topology(
+    nodes: list[dict[str, Any]], concepts: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """Keep all SOP questions on the main path and split out symptom details."""
+    defined = {field["concept_id"] for field in concepts if "present" in field.get("allowed_states", [])}
+    ids = {node["question_id"] for node in nodes}
+    questions = []
+    additions = []
+    topology = sequential_topology(nodes)
+    for node, fallback in zip(nodes, topology["rules"]):
+        fields = node["concept_ids"]
+        if len(fields) != 1 or fields[0] not in _PRESENCE_QUESTIONS or fields[0] not in defined:
+            questions.append(node)
+            continue
+        concept, = fields
+        detail_id = f'{node["question_id"]}.detail'
+        if detail_id in ids:
+            questions.append(node)
+            continue
+        ids.add(detail_id)
+        questions.extend([
+            {**node, "candidate_question": _PRESENCE_QUESTIONS[concept], "review_decision": "pending"},
+            {
+                **node, "question_id": detail_id, "question_intent": _DETAIL_INTENTS[concept],
+                "candidate_question": WOUND_STATUS_FOLLOWUPS[concept], "answer_type": "string",
+                "review_decision": "pending", "refines_question_id": node["question_id"],
+            },
+        ])
+        additions.extend([
+            {**fallback, "field": "assertion_status", "operator": "eq", "value": "present",
+             "concept_id": concept, "priority": 1, "to_node_id": detail_id},
+            {**fallback, "from_node_id": detail_id},
+        ])
+    if not additions:
+        return None
+    topology["rules"].extend(additions)
+    return questions, {**topology, "detail_profile": WOUND_DETAILS_PROFILE}
+
+
+def questions_on_every_path(topology: dict[str, Any]) -> set[str]:
+    """Return questions common to all routes in a validated, acyclic graph."""
+    edges = defaultdict(set)
+    for rule in topology["rules"]:
+        edges[rule["from_node_id"]].add(rule["to_node_id"])
+    shared: dict[str | None, set[str]] = {None: set()}
+
+    def common(node: str | None) -> set[str]:
+        if node not in shared:
+            shared[node] = {node} | set.intersection(*(common(target) for target in edges[node]))
+        return shared[node]
+
+    return common(topology["entry_node_id"])
+
+
+def normalize_workbench_topology(
+    topology: Any, nodes: list[dict[str, Any]], concepts: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    profile = topology.get("detail_profile") if isinstance(topology, dict) else None
+    if profile is None:
+        return normalize_topology(topology, nodes, concepts), nodes
+    if profile != WOUND_DETAILS_PROFILE:
+        raise TopologyValidationError(["拓扑引用了未知的补问配置。"])
+    proposal = wound_detail_topology(nodes, concepts)
+    if proposal is None:
+        raise TopologyValidationError(["当前 SOP 已无可用于该拓扑的疼痛或渗液问题。"])
+    expanded, _ = proposal
+    normalized = normalize_topology(topology, expanded, concepts)
+    common = questions_on_every_path(normalized)
+    skipped = [node["question_id"] for node in nodes if node["question_id"] not in common]
+    if skipped:
+        raise TopologyValidationError([f"有路径会绕过主干问题 {'、'.join(skipped)}，请调整分流后回到主干。"])
+    detail_nodes = {node["question_id"]: node for node in expanded if node.get("refines_question_id")}
+    for rule in normalized["rules"]:
+        detail = detail_nodes.get(rule["to_node_id"])
+        if detail and (rule["from_node_id"], rule["concept_id"], rule["field"], rule["value"]) != (
+            detail["refines_question_id"], detail["concept_ids"][0], "assertion_status", "present",
+        ):
+            raise TopologyValidationError([f'{detail["question_id"]} 须在对应症状明确肯定后进入。'])
+    examples = branch_examples(normalized, concepts)
+    reachable_details = {example["to_node_id"] for cases in examples.values() for example in cases}
+    if set(detail_nodes) - reachable_details:
+        raise TopologyValidationError(["有条件补问被其他规则挡住，请调整分支优先级。"])
+    return {**normalized, "detail_profile": profile}, expanded
 
 
 def _rule_errors(

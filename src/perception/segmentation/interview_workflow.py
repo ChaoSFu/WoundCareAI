@@ -36,7 +36,8 @@ from .interview_sop import (
     sop_input_observations, sop_node_modules, sop_source_state,
 )
 from .interview_topology import (
-    TopologyValidationError, branch_examples, choose_transition, normalize_topology, sequential_topology,
+    WOUND_DETAILS_PROFILE, TopologyValidationError, branch_examples, choose_transition, normalize_workbench_topology,
+    questions_on_every_path, sequential_topology, wound_detail_topology,
 )
 from .interview_topology_suggestion import (
     TOPOLOGY_COMPARISONS, normalize_topology_suggestion, read_topology_input,
@@ -652,15 +653,21 @@ class InterviewWorkflowService:
             nodes, excluded_nodes = self._select_sop_nodes(candidate)
         candidate_revision = _json_revision([sop.get("review_revision"), nodes, concepts]) if isinstance(candidate, dict) else None
         topology = record["topology"] if record else sequential_topology(nodes)
+        detail_plan = wound_detail_topology(nodes, concepts)
+        has_details = isinstance(topology, dict) and topology.get("detail_profile") == WOUND_DETAILS_PROFILE
+        displayed_nodes = detail_plan[0] if has_details and detail_plan else nodes
         errors = []
         examples = None
+        bypassed = []
         if nodes:
             try:
-                topology = normalize_topology(topology, nodes, concepts)
+                topology, displayed_nodes = normalize_workbench_topology(topology, nodes, concepts)
             except TopologyValidationError as exc:
                 errors = exc.errors
             else:
                 examples = branch_examples(topology, concepts)
+                common = questions_on_every_path(topology)
+                bypassed = [node["question_id"] for node in nodes if node["question_id"] not in common]
         else:
             errors = ["当前批次没有可用于拓扑配置的 SOP 节点。"]
         stale_reason = ""
@@ -689,8 +696,11 @@ class InterviewWorkflowService:
             "reviewer": record.get("reviewer") if record else None,
             "reviewed_at": record.get("reviewed_at") if record else None,
             "model_suggestion": record.get("model_suggestion") if record and not stale_reason else None,
-            "nodes": nodes,
-            "node_modules": sop_node_modules(nodes),
+            "nodes": displayed_nodes,
+            "node_modules": sop_node_modules(displayed_nodes),
+            **({"core_nodes": nodes} if displayed_nodes is not nodes else {}),
+            "bypassed_sop_node_ids": bypassed,
+            "can_build_wound_details": bool(detail_plan and not sop.get("needs_rebuild")),
             "concepts": concepts,
             "wound_status_trial_available": bool(nodes and not sop.get("needs_rebuild") and wound_status_trial_plan(nodes)),
         }
@@ -705,7 +715,7 @@ class InterviewWorkflowService:
         current = self._topology_view(path, sop)
         if expected_revision is not None and expected_revision != current["editing_revision"]:
             raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再生成。")
-        nodes = current["nodes"]
+        nodes = current.get("core_nodes", current["nodes"])
         if not nodes or sop.get("needs_rebuild"):
             raise ValueError("请先生成当前批次的有效 SOP 草案。")
         if len(nodes) < 2 or not any(node["concept_ids"] for node in nodes):
@@ -738,10 +748,28 @@ class InterviewWorkflowService:
         base_url, model = self._llm_settings()
         with self._llm_lock:
             topology, notes, _, generation = request_topology_suggestion(
-                topology_suggestion_messages(inputs), current["nodes"], current["concepts"], inputs["sources"],
+                topology_suggestion_messages(inputs), current.get("core_nodes", current["nodes"]),
+                current["concepts"], inputs["sources"],
                 lambda messages: local_chat(base_url, model, messages, 120, 5000),
             )
         return self._stage_topology_suggestion(batch_id, current, topology, model, notes, {**generation, **counts})
+
+    def build_topology(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
+        self._ensure_idle()
+        current = self.get_topology(batch_id)
+        if expected_revision != current["editing_revision"]:
+            raise SimulationConflict("拓扑或 SOP 已更新，请重新加载后再建图。")
+        if not current["can_build_wound_details"]:
+            raise ValueError("请先准备包含独立疼痛或渗液问题的有效 SOP 草案。")
+        core = current.get("core_nodes", current["nodes"])
+        _, topology = wound_detail_topology(core, current["concepts"])
+        topology, _ = normalize_workbench_topology(topology, core, current["concepts"])
+        notes = [{
+            "rule": rule, "reason": "明确有该症状时补问细节，随后返回通用采集顺序。", "sources": [],
+        } for rule in topology["rules"] if rule["field"] != "default"]
+        return self._stage_topology_suggestion(batch_id, current, topology, "按采集字段建图", notes, {
+            "source": "wound_details", "branch_examples": branch_examples(topology, current["concepts"]),
+        })
 
     def preview_topology_baseline(self, batch_id: str, expected_revision: str | None) -> dict[str, Any]:
         self._ensure_idle()
@@ -775,7 +803,8 @@ class InterviewWorkflowService:
                 rules.append({**rule, "reason": note.get("reason"),
                               "evidence_ids": [source["source_id"] for source in note.get("sources", [])]})
             topology, notes, _, generation = normalize_topology_suggestion(
-                {**stored, "rules": rules}, current["nodes"], current["concepts"], packet["inputs"]["sources"],
+                {**stored, "rules": rules}, current.get("core_nodes", current["nodes"]),
+                current["concepts"], packet["inputs"]["sources"],
             )
             metadata = {**packet["counts"], **generation, "source": "qwen_baseline",
                         "input_revision": packet["input_revision"],
@@ -806,7 +835,14 @@ class InterviewWorkflowService:
             **{key: value for key, value in metadata.items() if key.endswith("_count")},
         })
         examples = metadata["branch_examples"]
-        return {"topology": topology, "branch_node_ids": list(examples), "branch_examples": examples, "model_suggestion": proposal}
+        core = current.get("core_nodes", current["nodes"])
+        _, display_nodes = normalize_workbench_topology(topology, core, current["concepts"])
+        common = questions_on_every_path(topology)
+        return {
+            "topology": topology, "branch_node_ids": list(examples), "branch_examples": examples, "model_suggestion": proposal,
+            "nodes": display_nodes, "node_modules": sop_node_modules(display_nodes),
+            "bypassed_sop_node_ids": [node["question_id"] for node in core if node["question_id"] not in common],
+        }
 
     def save_topology(
         self, batch_id: str, topology: object, expected_revision: str | None, action: str,
@@ -831,9 +867,9 @@ class InterviewWorkflowService:
             if not current["nodes"] or sop.get("needs_rebuild"):
                 raise ValueError("请在当前批次生成来源有效的 SOP 草案后再编辑拓扑。")
             try:
-                topology = normalize_topology(topology, current["nodes"], current["concepts"])
+                topology, _ = normalize_workbench_topology(topology, current.get("core_nodes", current["nodes"]), current["concepts"])
             except TopologyValidationError:
-                if action == "approve":
+                if action == "approve" or topology.get("detail_profile") is not None:
                     raise
             record = {
                 "schema_version": 1,
@@ -1493,8 +1529,8 @@ class InterviewWorkflowService:
             view = self._topology_view(self._root(batch_id) / SOP_TOPOLOGY, sop)
             if not view["available"]:
                 raise ValueError("请先完成当前 SOP 草案的拓扑审核。" + view["stale_reason"])
-            topology = normalize_topology(view["topology"], snapshot["nodes"], catalog["concepts"])
-            snapshot.update({"topology": topology, "topology_revision": view["topology_revision"]})
+            topology, topology_nodes = normalize_workbench_topology(view["topology"], snapshot["nodes"], catalog["concepts"])
+            snapshot.update({"topology": topology, "topology_revision": view["topology_revision"], "nodes": topology_nodes})
             first_index = next(index for index, node in enumerate(snapshot["nodes"])
                                if node["question_id"] == topology["entry_node_id"])
         elif routing_mode == WOUND_STATUS_TRIAL:
@@ -1592,6 +1628,9 @@ class InterviewWorkflowService:
             assertion = str(item.get("assertion_status") or "uncertain")
             if not evidence or assertion not in ASSERTIONS:
                 continue
+            parent_id = node.get("refines_question_id")
+            if parent_id and assertion not in {"present", "absent"}:
+                continue
             concept = item["concept_id"]
             from_overview = concept in additional_fields
             same_wound = item.get("same_current_wound") is True
@@ -1621,12 +1660,16 @@ class InterviewWorkflowService:
             if duplicate:
                 # Re-extraction of earlier context is not a new factual claim.
                 continue
-            replacements = item.get("replaces_fact_ids", [])
+            requested_replacements = item.get("replaces_fact_ids", [])
+            replacements = requested_replacements if isinstance(requested_replacements, list) else []
             can_refine_overview = same_wound and trial.get("target_question_ids", {}).get(concept) == node["question_id"]
-            replaceable = [fact for fact in existing if fact.get("fact_id") in replacements
-                           and (fact.get("question_id") == node["question_id"]
-                                or (can_refine_overview and fact.get("wound_status_overview")))
-                           and fact.get("review_status") == "pending_clinician_review"] if isinstance(replacements, list) else []
+            replaceable = [fact for fact in existing if fact.get("review_status") == "pending_clinician_review" and (
+                (parent_id and fact.get("question_id") == parent_id and fact.get("assertion_status") == assertion)
+                or (fact.get("fact_id") in replacements and (
+                    fact.get("question_id") == node["question_id"]
+                    or (can_refine_overview and fact.get("wound_status_overview"))
+                ))
+            )]
             # Refinement must cite the new answer; all replaced candidates remain in history.
             if not any(ref["source_turn_id"] == turn_id for ref in evidence):
                 replaceable = []
@@ -1652,6 +1695,8 @@ class InterviewWorkflowService:
             }
             if from_overview:
                 fact["wound_status_overview"] = True
+            if parent_id:
+                fact["refines_question_id"] = parent_id
             if replaceable:
                 fact["supersedes_fact_ids"] = [old["fact_id"] for old in replaceable]
                 for old in replaceable:
@@ -1808,6 +1853,12 @@ class InterviewWorkflowService:
                     "正在补问已提到的疼痛程度或渗液细节时，可在确认同一处伤口后用 replaces_fact_ids 补全先前候选。"
                     "如果当前回答仍明确针对总体问题所指的同一处伤口和当前时间，输出顶层 same_current_wound=true，"
                     "有歧义或已切换话题时填 false。若补问只得到细节不明，沿用先前明确存在的事实。"
+                )
+            if node.get("refines_question_id"):
+                scope_rules += (
+                    "这是此前明确有该症状后的细节补问。保留已经确认的症状状态。"
+                    "仅在患者给出本处伤口的具体细节时，引用该回答并记录 value 和 present。"
+                    "细节不知道、拒答或涉及其他伤口时返回空 facts。"
                 )
             missing = [concept for concept in node.get("concept_ids", [])
                        if states_before[concept]["state"] in {"missing", "conflicting"}]

@@ -238,10 +238,12 @@
             <p id="topologyNodeCoverage" class="interview-inline-note" hidden></p>
             <div id="topologyEditor" hidden>
               <div class="interview-stage-toolbar">
+                <button id="buildTopologyBtn" class="primary" type="button" hidden>建立分流草案</button>
                 <button id="suggestTopologyBtn" type="button">模型生成拓扑草案</button>
                 <button id="previewTopologyBaselineBtn" type="button">载入 Qwen 对照</button>
                 <span id="topologySuggestionSummary" class="interview-inline-note" hidden></span>
               </div>
+              <p id="topologyPathCoverage" class="interview-inline-note" hidden></p>
               <div class="interview-topology-entry">
                 <label class="interview-topology-field">入口问题 <select id="topologyEntry"></select></label>
                 <label class="interview-topology-field">查看和编辑问题的分支 <select id="topologyNode"></select></label>
@@ -356,6 +358,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-wound-status-trial-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-detail-topology-1"></script>
 </body>
 </html>

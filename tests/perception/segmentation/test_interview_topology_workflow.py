@@ -15,7 +15,7 @@ from scripts.interviews.offline_sop_pipeline import save_manifest, write_json, w
 from src.perception.segmentation.interview_knowledge import KNOWLEDGE_BASE_ENV, KNOWLEDGE_BASE_PATH, load_knowledge_base
 from src.perception.segmentation.interview_simulation_state import SimulationConflict
 from src.perception.segmentation.interview_sop import SOP_CANDIDATE, SOP_REVIEW
-from src.perception.segmentation.interview_topology import choose_transition
+from src.perception.segmentation.interview_topology import TopologyValidationError, choose_transition, questions_on_every_path
 from src.perception.segmentation.interview_workflow import InterviewWorkflowService
 
 
@@ -90,6 +90,62 @@ class InterviewTopologyWorkflowTests(TestCase):
                 self.assertEqual(session["status"], "completed")
                 self.assertIsNone(session["node_outcomes"][-1]["transition"]["to_node_id"])
                 self.assertEqual(session["progress"]["missing_concepts"], 0)
+
+    def test_build_topology_rejoins_every_path_with_all_fifteen_sop_questions(self) -> None:
+        fields = [
+            ("Q01", "visit.purpose"), ("Q02", "wound.location"), ("Q03", "wound.onset"), ("Q04", "wound.cause"),
+            ("Q05", "wound.change"), ("Q06", "wound.pain"), ("Q07", "wound.exudate"),
+            ("Q09", "history.diabetes"), ("Q10", "history.hypertension"), ("Q11", "history.allergies"),
+            ("Q12", "medication.current"), ("Q13", "care.current_treatment"), ("Q14", "care.dressing_change"),
+            ("Q15", "care.support"), ("Q16", "patient.goal"),
+        ]
+        self.draft["nodes"] = [{"question_id": qid, "candidate_question": "合成问题", "concept_ids": [concept]}
+                               for qid, concept in fields]
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        proposal = self.service.build_topology(self.batch, current["editing_revision"])
+        graph = proposal["topology"]
+        self.assertEqual(proposal["branch_node_ids"], ["Q06", "Q07"])
+        self.assertEqual(len(proposal["nodes"]), 17)
+        self.assertEqual(questions_on_every_path(graph), {question for question, _ in fields})
+        for pain in ("present", "absent", "unknown"):
+            for exudate in ("present", "absent", "unknown"):
+                with self.subTest(pain=pain, exudate=exudate):
+                    states = [{"concept_id": field, "state": "unknown" if status == "unknown" else "known",
+                               "assertion_status": status} for field, status in (("wound.pain", pain), ("wound.exudate", exudate))]
+                    path = topology_comparison.replay_path(graph, states)
+                    self.assertEqual([node for node in path if not node.endswith(".detail")], [question for question, _ in fields])
+                    self.assertEqual("Q06.detail" in path, pain == "present")
+                    self.assertEqual("Q07.detail" in path, exudate == "present")
+                    self.assertEqual(path[-1], "Q16")
+        broken = deepcopy(graph)
+        broken["rules"].append({
+            "from_node_id": "Q01", "concept_id": "visit.purpose", "field": "state", "operator": "eq",
+            "value": "unknown", "priority": 1, "to_node_id": "Q16",
+        })
+        with self.assertRaisesRegex(TopologyValidationError, "绕过主干问题"):
+            self.service.save_topology(self.batch, broken, current["editing_revision"], "save")
+        self.assertEqual(self.service.get_topology(self.batch)["status"], "missing")
+        saved = self.service.save_topology(self.batch, graph, current["editing_revision"], "save",
+                                           suggestion_id=proposal["model_suggestion"]["suggestion_id"])
+        self.assertEqual(saved["status"], "draft")
+        self.assertFalse(saved["available"])
+        self.assertEqual(saved["bypassed_sop_node_ids"], [])
+        self.assertEqual(self.service.get_topology(self.batch), saved)
+
+    def test_reviewed_detail_path_returns_to_the_core_question_sequence(self) -> None:
+        self.draft["nodes"][0].update(candidate_question="伤口疼不疼？", concept_ids=["wound.pain"])
+        write_json(self.root / SOP_CANDIDATE, self.draft)
+        current = self.service.get_topology(self.batch)
+        proposed = self.service.build_topology(self.batch, current["editing_revision"])
+        self.service.save_topology(self.batch, proposed["topology"], current["editing_revision"], "approve")
+        session = self.service.start_simulation(self.batch, "topology")
+        session = self.submit(session, "有点疼", "wound.pain", "有痛", "present")
+        self.assertEqual(session["current_question"]["question_id"], "Q01.detail")
+        session = self.submit(session, "偶尔轻微刺痛", "wound.pain", "轻微刺痛", "present")
+        self.assertEqual(session["current_question"]["question_id"], "Q02")
+        pain, = [state for state in session["concept_states"] if state["concept_id"] == "wound.pain"]
+        self.assertEqual((pain["state"], pain["value"]), ("known", "轻微刺痛"))
 
     def test_draft_does_not_enable_topology_and_legacy_default_is_sequential(self) -> None:
         view = self.service.get_topology(self.batch)
