@@ -1,4 +1,6 @@
-import { renderTopologyDiagram } from './interview-topology-diagram.js?v=interview-detail-topology-1';
+import {
+  renderTopologyDiagram, renderTopologyFlow, topologyFields, topologyLayout,
+} from './interview-topology-diagram.js?v=interview-topology-flow-1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -72,6 +74,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
   let revision = null;
   let candidateRevision = '';
   let selected = '';
+  let flowView = 'detail';
   let loadToken = 0;
   let saving = false;
   let generating = '';
@@ -136,27 +139,11 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     return `${rule.priority || '—'} · ${label} / ${ruleFields[rule.field] || '条件'} = ${ruleValueText(rule)}`;
   }
 
-  function renderGraph() {
-    const graph = $('topologyGraph');
-    graph.replaceChildren();
+  function renderBranchExamples() {
+    const checked = validated?.topology === JSON.stringify(draft);
+    const examples = checked ? validated.examples?.[selected] || [] : [];
     const definitions = concepts();
-    const grouped = new Map(nodes().map((node) => [node.question_id, []]));
-    draft.rules.forEach((rule) => grouped.get(rule.from_node_id)?.push(rule));
-    const matchesValidation = validated?.topology === JSON.stringify(draft);
-    const branchNodes = matchesValidation ? validated.branchNodes : null;
-    $('topologyBranchStatus').textContent = !branchNodes ? '分流待校验'
-      : branchNodes.length ? `${branchNodes.length} 个可分流节点`
-        : '当前为顺序流程 · 0 个可分流节点';
-    $('topologyBranchNodes').replaceChildren(...(branchNodes || []).map((id) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.textContent = id;
-      button.setAttribute('aria-label', `查看 ${id} 的分流条件`);
-      button.setAttribute('aria-pressed', String(id === selected));
-      button.addEventListener('click', () => chooseNode(id, true));
-      return button;
-    }));
-    const examples = matchesValidation ? validated.examples?.[selected] || [] : [];
+    const byId = new Map(nodes().map((node) => [node.question_id, node]));
     $('topologyBranchExamples').hidden = !examples.length;
     $('topologyBranchExampleList').replaceChildren(...examples.map(({ states, to_node_id: target }) => {
       const item = document.createElement('li');
@@ -168,67 +155,66 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
           : ruleStates[state.state];
         return `${label} ${value}`;
       }).join(' · ');
-      item.textContent = `${answer} → ${target || endLabel}`;
+      const destination = byId.get(target);
+      item.textContent = `${answer} → ${destination ? nodeLabel(destination) : target || endLabel}`;
       return item;
     }));
-    renderTopologyDiagram($('topologyDiagram'), {
-      nodes: nodes(), grouped, entry: draft.entry_node_id, selected,
-      branchNodes: new Set(branchNodes || []),
-      choose: (id) => chooseNode(id, true), describe: (rule) => ruleCondition(rule, definitions),
-    });
-    for (const node of nodes()) {
-      const id = node.question_id;
-      const card = document.createElement('div');
-      card.className = 'interview-topology-node';
-      card.dataset.selected = String(id === selected);
-      const title = document.createElement('button');
-      title.type = 'button';
-      title.setAttribute('aria-pressed', String(id === selected));
-      const label = document.createElement('span');
-      label.textContent = nodeLabel(node);
-      title.append(label);
-      if (id === draft.entry_node_id) {
-        const entry = document.createElement('span');
-        entry.className = 'interview-topology-entry-mark';
-        entry.textContent = '入口';
-        title.append(entry);
-      }
-      title.addEventListener('click', () => chooseNode(id, true));
-      card.append(title);
-      const rules = grouped.get(id);
-      if (rules.length) {
-        const list = document.createElement('ul');
-        list.className = 'interview-topology-edges';
-        const priority = (rule) => rule.field === 'default' ? Infinity : rule.priority || Infinity;
-        for (const rule of [...rules].sort((a, b) => priority(a) - priority(b))) {
-          const edge = document.createElement('li');
-          const condition = document.createElement('span');
-          condition.textContent = `${ruleCondition(rule, definitions)} →`;
-          edge.append(condition);
-          if (grouped.has(rule.to_node_id)) {
-            const target = document.createElement('button');
-            target.type = 'button';
-            target.textContent = rule.to_node_id;
-            target.setAttribute('aria-label', `查看 ${rule.to_node_id} 的分支`);
-            target.addEventListener('click', () => chooseNode(rule.to_node_id, true));
-            edge.append(target);
-          } else {
-            const target = document.createElement('b');
-            target.textContent = rule.to_node_id ? `${rule.to_node_id}（不可用）` : endLabel;
-            edge.append(target);
-          }
-          list.append(edge);
-        }
-        card.append(list);
-      }
-      if (!rules.some((rule) => rule.field === 'default')) {
-        const missing = document.createElement('p');
-        missing.className = 'interview-topology-missing';
-        missing.textContent = '缺少兜底分支';
-        card.append(missing);
-      }
-      graph.append(card);
+  }
+
+  function renderGraph() {
+    const definitions = concepts();
+    const grouped = new Map(nodes().map((node) => [node.question_id, []]));
+    draft.rules.forEach((rule) => grouped.get(rule.from_node_id)?.push(rule));
+    const layout = topologyLayout(nodes(), grouped, draft.entry_node_id);
+    const moduleById = new Map();
+    const groups = (modules() || []).filter(({ question_ids }) => question_ids.some((id) => grouped.has(id)));
+    for (const { label, question_ids } of groups) {
+      question_ids.forEach((id) => moduleById.set(id, label));
     }
+    const selectedModule = groups.find(({ question_ids }) => question_ids.includes(selected));
+    const moduleSelect = $('topologyModuleSelect');
+    const destinations = groups.map(({ module_id, label, question_ids }) => {
+      const option = new Option(label, module_id);
+      option.dataset.nodeId = layout.order.find((id) => question_ids.includes(id));
+      return option;
+    });
+    moduleSelect.replaceChildren(new Option('选择模块', ''), ...destinations);
+    moduleSelect.value = selectedModule?.module_id || '';
+    $('topologyModulePicker').hidden = groups.length < 2;
+
+    const matchesValidation = validated?.topology === JSON.stringify(draft);
+    const branchNodes = matchesValidation ? validated.branchNodes : null;
+    $('topologyBranchStatus').textContent = !branchNodes ? '分流待校验'
+      : branchNodes.length ? `${branchNodes.length} 个可分流节点`
+        : '当前为顺序流程 · 0 个可分流节点';
+    $('topologyBranchNodes').replaceChildren(...(branchNodes || []).map((id) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.nodeId = id;
+      button.textContent = id;
+      button.setAttribute('aria-label', `查看 ${id} 的分流条件`);
+      button.setAttribute('aria-pressed', String(id === selected));
+      button.addEventListener('click', () => chooseNode(id, { reveal: true, focus: true }));
+      return button;
+    }));
+    renderBranchExamples();
+
+    const overview = flowView === 'overview';
+    $('topologyGraph').hidden = overview;
+    $('topologyOverview').hidden = !overview;
+    $('topologyDetailViewBtn').setAttribute('aria-pressed', String(!overview));
+    $('topologyOverviewBtn').setAttribute('aria-pressed', String(overview));
+    const graph = $(overview ? 'topologyDiagram' : 'topologyGraph');
+    const { scrollTop, scrollLeft } = graph;
+    const renderFlow = overview ? renderTopologyDiagram : renderTopologyFlow;
+    renderFlow(graph, {
+      layout, grouped, moduleById, concepts: definitions, entry: draft.entry_node_id, selected, endLabel,
+      branchNodes: new Set(branchNodes || []),
+      choose: (id, reveal = false) => chooseNode(id, { reveal, focus: true }),
+      describe: (rule) => ruleCondition(rule, definitions),
+    });
+    graph.scrollTop = scrollTop;
+    graph.scrollLeft = scrollLeft;
   }
 
   function updateRule(rule, changes, redraw = false) {
@@ -355,8 +341,14 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
   function renderRules() {
     const root = $('topologyRules');
     root.replaceChildren();
+    const context = $('topologySelectedContext');
+    context.replaceChildren();
     const node = nodes().find((item) => item.question_id === selected);
+    context.hidden = !node;
     if (!node) return;
+    const title = document.createElement('strong');
+    title.textContent = nodeLabel(node);
+    context.append(title, topologyFields(node, concepts()));
     const rules = draft.rules.filter((rule) => rule.from_node_id === selected);
     if (!rules.length) {
       const empty = document.createElement('p');
@@ -373,13 +365,35 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     return Math.max(0, ...priorities) + 1;
   }
 
-  function chooseNode(nodeId, focus = false) {
+  function positionSelectedNode({ reveal = false, focus = false } = {}) {
+    if (!reveal && !focus) return;
+    const root = $(flowView === 'overview' ? 'topologyDiagram' : 'topologyGraph');
+    const card = [...root.querySelectorAll('button[data-node-id]')].find((item) => item.dataset.nodeId === selected);
+    if (!card) return;
+    if (reveal) {
+      const frame = root.getBoundingClientRect();
+      const bounds = card.getBoundingClientRect();
+      root.scrollTop += bounds.top - frame.top - 12;
+      if (flowView === 'overview') root.scrollLeft += bounds.left - frame.left - (frame.width - bounds.width) / 2;
+    }
+    if (focus) card.focus({ preventScroll: true });
+  }
+
+  function chooseNode(nodeId, navigation) {
     selected = nodeId;
     $('topologyNode').value = nodeId;
-    renderGraph();
+    const module = (modules() || []).find(({ question_ids }) => question_ids.includes(nodeId));
+    $('topologyModuleSelect').value = module?.module_id || '';
+    for (const button of $('topologyEditor').querySelectorAll('button[data-node-id]')) {
+      const active = String(button.dataset.nodeId === nodeId);
+      button.setAttribute('aria-pressed', active);
+      const card = button.closest('.interview-topology-node, .interview-topology-diagram-node');
+      if (card) card.dataset.selected = active;
+    }
+    renderBranchExamples();
     renderRules();
     updateControls();
-    if (focus) $('topologyNode').focus();
+    positionSelectedNode(navigation);
   }
 
   function addRule() {
@@ -504,6 +518,8 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       $('topologyBranchExamples').hidden = true;
       $('topologyBranchExampleList').replaceChildren();
       $('topologyRules').replaceChildren();
+      $('topologySelectedContext').hidden = true;
+      $('topologySelectedContext').replaceChildren();
     }
     updateControls();
   }
@@ -547,6 +563,7 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
       modelSuggestion = next.model_suggestion;
       selected = next.branch_node_ids?.[0] || draft.entry_node_id;
       render();
+      positionSelectedNode({ reveal: true });
     } catch (err) {
       if (batch !== getBatch() || token !== loadToken) return;
       const previous = hasChanges() ? '图中显示当前编辑的草案'
@@ -600,7 +617,20 @@ export function createTopologyEditor({ api, toast, getBatch, canEdit, isBusy, on
     renderGraph();
     updateControls();
   });
-  $('topologyNode').addEventListener('change', (event) => chooseNode(event.target.value));
+  function showFlow(view) {
+    if (!draft || view === flowView) return;
+    flowView = view;
+    renderGraph();
+    positionSelectedNode({ reveal: true });
+  }
+
+  $('topologyNode').addEventListener('change', (event) => chooseNode(event.target.value, { reveal: true }));
+  $('topologyModuleSelect').addEventListener('change', (event) => {
+    const target = event.target.selectedOptions[0]?.dataset.nodeId;
+    if (target) chooseNode(target, { reveal: true });
+  });
+  $('topologyDetailViewBtn').addEventListener('click', () => showFlow('detail'));
+  $('topologyOverviewBtn').addEventListener('click', () => showFlow('overview'));
   $('addTopologyRuleBtn').addEventListener('click', addRule);
   $('removeOrphanTopologyRulesBtn').addEventListener('click', () => {
     if (controlsLocked()) return;

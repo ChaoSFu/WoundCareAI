@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>问诊语料与 SOP 工作台</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="/static/styles.css?v=interview-sop-modules-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=interview-topology-flow-1" />
 </head>
 <body class="interview-body">
   <header>
@@ -251,23 +251,32 @@
               </div>
               <div class="interview-topology-layout">
                 <section class="interview-topology-panel" aria-labelledby="topologyGraphTitle">
-                  <h5 id="topologyGraphTitle">流程图</h5>
+                  <div class="interview-topology-head">
+                    <h5 id="topologyGraphTitle">问诊流程</h5>
+                    <div class="interview-topology-views" role="group" aria-label="流程展示方式">
+                      <button id="topologyDetailViewBtn" type="button" aria-pressed="true">详细流程</button>
+                      <button id="topologyOverviewBtn" type="button" aria-pressed="false">拓扑总览</button>
+                    </div>
+                  </div>
                   <div class="interview-topology-branches">
                     <strong id="topologyBranchStatus" role="status"></strong>
                     <div id="topologyBranchNodes" class="interview-topology-branch-list"></div>
                   </div>
-                  <div id="topologyDiagram" class="interview-topology-diagram" tabindex="0" aria-label="连接各问题和结束节点的流程图"></div>
-                  <p class="interview-inline-note">实线是条件分支，虚线是兜底。点击节点可编辑对应规则。</p>
-                  <details class="interview-sop-evidence">
-                    <summary>查看分支清单</summary>
-                    <div id="topologyGraph" class="interview-topology-graph"></div>
-                  </details>
+                  <label id="topologyModulePicker" class="interview-topology-module-picker interview-topology-field" hidden>
+                    模块定位 <select id="topologyModuleSelect" aria-label="定位问诊模块"></select>
+                  </label>
+                  <div id="topologyGraph" class="interview-topology-graph" tabindex="0" role="region" aria-label="详细问诊流程"></div>
+                  <div id="topologyOverview" hidden>
+                    <div id="topologyDiagram" class="interview-topology-diagram" tabindex="0" aria-label="连接各问题和结束节点的流程图"></div>
+                    <p class="interview-inline-note">实线是条件分支，虚线是兜底。点击节点查看对应规则。</p>
+                  </div>
                 </section>
                 <section class="interview-topology-panel" aria-labelledby="topologyRuleTitle">
                   <div class="interview-topology-head">
                     <h5 id="topologyRuleTitle">分支规则</h5>
                     <button id="addTopologyRuleBtn" type="button">添加规则</button>
                   </div>
+                  <div id="topologySelectedContext" class="interview-topology-selected" hidden></div>
                   <div id="topologyRules" class="interview-topology-rules"></div>
                   <div id="topologyBranchExamples" class="interview-sop-evidence" hidden>
                     <strong>分流试例 · 当前节点</strong>
@@ -359,6 +368,6 @@
 
   <div id="interviewToast" class="interview-toast" role="status" aria-live="polite"></div>
   <script type="module" src="/static/auth.js"></script>
-  <script type="module" src="/static/interviews.js?v=interview-sop-preview-1"></script>
+  <script type="module" src="/static/interviews.js?v=interview-topology-flow-1"></script>
 </body>
 </html>

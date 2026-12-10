@@ -35,7 +35,7 @@ function layoutLayers(questionIds, edges, entry) {
   return layers;
 }
 
-export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, branchNodes, choose, describe }) {
+export function topologyLayout(nodes, grouped, entry) {
   const nodesById = new Map(nodes.map((node) => [node.question_id, node]));
   const edges = [];
   for (const [id, rules] of grouped) {
@@ -48,10 +48,33 @@ export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, b
     for (const [to, conditions] of targets) edges.push({ from: id, to, conditions });
   }
   const layers = layoutLayers([...nodesById.keys()], edges, entry);
+  const reachable = new Set();
+  const pending = nodesById.has(entry) ? [entry] : [];
+  while (pending.length) {
+    const id = pending.pop();
+    if (reachable.has(id)) continue;
+    reachable.add(id);
+    for (const rule of grouped.get(id)) {
+      if (nodesById.has(rule.to_node_id)) pending.push(rule.to_node_id);
+    }
+  }
+  const incoming = new Map();
+  for (const edge of edges) {
+    if (edge.to !== null && reachable.has(edge.from)) {
+      incoming.set(edge.to, (incoming.get(edge.to) || 0) + 1);
+    }
+  }
+  const sorted = (layers?.flat() || [...new Set([entry, ...nodesById.keys()])]).filter((id) => nodesById.has(id));
+  const order = [...sorted.filter((id) => reachable.has(id)), ...sorted.filter((id) => !reachable.has(id))];
+  return { nodesById, edges, layers, order, reachable, incoming };
+}
+
+export function renderTopologyDiagram(root, { layout, entry, selected, branchNodes, choose, describe, endLabel }) {
+  const { nodesById, edges, layers } = layout;
   if (!layers) {
     const message = document.createElement('p');
     message.className = 'interview-empty';
-    message.textContent = '流程存在循环。调整分支清单中的规则后，可重新查看连线图。';
+    message.textContent = '流程存在循环。切换到详细流程可查看并调整分支规则。';
     root.replaceChildren(message);
     return;
   }
@@ -120,10 +143,11 @@ export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, b
     const label = document.createElement('b');
     label.textContent = node
       ? `${id}${id === entry ? ' · 入口' : ''}${branchNodes.has(id) ? ' · 分流' : ''}${node.refines_question_id ? ' · 补问' : ''}`
-      : '结束问诊';
+      : endLabel;
     card.append(label);
     if (node) {
       card.type = 'button';
+      card.dataset.nodeId = id;
       card.dataset.selected = String(id === selected);
       card.title = node.candidate_question || node.question_intent || '';
       card.setAttribute('aria-pressed', String(id === selected));
@@ -135,4 +159,114 @@ export function renderTopologyDiagram(root, { nodes, grouped, entry, selected, b
     board.append(card);
   }
   root.replaceChildren(board);
+}
+
+function element(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value) node.textContent = value;
+  return node;
+}
+
+export function topologyFields(node, concepts) {
+  const list = element('ul', 'interview-topology-field-chips');
+  const ids = node.concept_ids || [];
+  for (const id of ids) list.append(element('li', '', concepts.get(id)?.label || id));
+  if (!ids.length) list.append(element('li', '', '待配置'));
+  const fields = element('div', 'interview-topology-collection');
+  fields.append(element('span', '', '采集字段'), list);
+  return fields;
+}
+
+function questionText(node) {
+  return node.candidate_question || node.question_intent || '未填写问题';
+}
+
+function flowRoutes(rules, nodesById, describe, choose, endLabel) {
+  const list = element('ul', 'interview-topology-edges');
+  const priority = (rule) => rule.field === 'default' ? Infinity : rule.priority || Infinity;
+  const ordered = [...rules].sort((a, b) => priority(a) - priority(b));
+  const hasConditions = ordered.some((rule) => rule.field !== 'default');
+  for (const rule of ordered) {
+    const fallback = rule.field === 'default';
+    const route = element('li');
+    route.dataset.route = fallback ? 'fallback' : 'condition';
+    const condition = fallback ? (hasConditions ? '未命中条件 · 兜底' : '下一步') : describe(rule);
+    route.append(element('span', 'interview-topology-route-condition', condition));
+    const target = nodesById.get(rule.to_node_id);
+    if (target) {
+      const link = element('button', 'interview-topology-route-target');
+      link.type = 'button';
+      link.append(element('span', '', `→ ${target.question_id}`),
+        element('span', 'interview-topology-route-question', questionText(target)));
+      link.addEventListener('click', () => choose(target.question_id, true));
+      route.append(link);
+    } else {
+      const label = rule.to_node_id === null ? endLabel : `${rule.to_node_id || '下一步'}（不可用）`;
+      route.append(element('p', 'interview-topology-route-terminal', `→ ${label}`));
+    }
+    list.append(route);
+  }
+  return list;
+}
+
+export function renderTopologyFlow(root, { layout, grouped, moduleById, concepts, entry, selected,
+  branchNodes, describe, choose, endLabel }) {
+  const { nodesById, edges, order, reachable, incoming } = layout;
+  const expanded = new Set([...root.querySelectorAll('details[open]')].map((item) => item.dataset.nodeId));
+  const flow = document.createDocumentFragment();
+  let group;
+  let lastSection;
+  for (const id of order) {
+    const node = nodesById.get(id);
+    const inFlow = reachable.has(id);
+    const sectionLabel = moduleById.get(id) || '待归类';
+    const section = `${inFlow} ${sectionLabel}`;
+    if (section !== lastSection) {
+      group = element('section', 'interview-topology-flow-module');
+      group.append(element('h6', '', sectionLabel));
+      flow.append(group);
+      lastSection = section;
+    }
+
+    const card = element('article', 'interview-topology-node');
+    card.dataset.selected = String(id === selected);
+    const title = element('button', 'interview-topology-question');
+    title.type = 'button';
+    title.dataset.nodeId = id;
+    title.setAttribute('aria-pressed', String(id === selected));
+    const labels = [id];
+    if (id === entry) labels.push('入口');
+    if (branchNodes.has(id)) labels.push('分流');
+    if (incoming.get(id) > 1) labels.push('合流');
+    if (node.refines_question_id) labels.push(`补问 ${node.refines_question_id}`);
+    if (!inFlow) labels.push('入口未连通');
+    title.append(element('span', 'interview-topology-node-label', labels.join(' · ')),
+      element('strong', '', questionText(node)));
+    title.addEventListener('click', () => choose(id));
+    card.append(title, topologyFields(node, concepts));
+
+    const definitions = (node.concept_ids || []).map((field) => concepts.get(field)).filter((field) => field?.definition);
+    if (definitions.length) {
+      const requirements = element('details', 'interview-topology-requirements');
+      requirements.dataset.nodeId = id;
+      requirements.open = expanded.has(id);
+      requirements.append(element('summary', '', '记录要求'),
+        ...definitions.map((field) => element('p', '', `${field.label} · ${field.definition}`)));
+      card.append(requirements);
+    }
+
+    const rules = grouped.get(id);
+    if (rules.length) card.append(flowRoutes(rules, nodesById, describe, choose, endLabel));
+    if (!rules.some((rule) => rule.field === 'default')) {
+      card.append(element('p', 'interview-topology-missing', '缺少兜底分支'));
+    }
+    group.append(card);
+  }
+  if (edges.some((edge) => edge.to === null)) {
+    const terminal = element('div', 'interview-topology-end');
+    terminal.append(element('span', '', '终点'), element('strong', '', endLabel));
+    flow.append(terminal);
+  }
+  root.replaceChildren(flow);
 }
