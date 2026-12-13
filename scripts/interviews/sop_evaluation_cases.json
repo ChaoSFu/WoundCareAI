@@ -1,0 +1,500 @@
+{
+  "schema": "sop-evaluation-cases/v1",
+  "required_fields": ["visit.purpose", "wound.location", "wound.onset", "wound.cause", "wound.change", "wound.pain", "wound.exudate", "history.diabetes", "history.hypertension", "history.allergies", "medication.current", "care.current_treatment", "care.dressing_change", "care.support", "patient.goal"],
+  "defaults": {
+    "visit.purpose": {"expected": {"state": "present", "value": "想了解这次伤口有什么变化"}},
+    "wound.location": {"expected": {"state": "present", "value": "右前臂靠近手腕"}},
+    "wound.onset": {"expected": {"state": "present", "value": "大约一周前第一次看到"}},
+    "wound.cause": {"expected": {"state": "present", "value": "自己记得整理纸箱时擦到了"}},
+    "wound.change": {"expected": {"state": "absent", "value": "和三天前相比没留意到明显变化"}},
+    "wound.pain": {"expected": {"state": "absent", "value": "这几天这处伤口没疼"}},
+    "wound.exudate": {"expected": {"state": "absent", "value": "这几天没看到这处伤口渗液"}},
+    "history.diabetes": {"expected": {"state": "absent", "value": "没有被诊断过糖尿病"}},
+    "history.hypertension": {"expected": {"state": "absent", "value": "没有被诊断过高血压"}},
+    "history.allergies": {"expected": {"state": "absent", "value": "我知道的过敏没有"}},
+    "medication.current": {"expected": {"state": "absent", "value": "我现在没在用药"}},
+    "care.current_treatment": {"expected": {"state": "present", "value": "自己贴着一块干净敷贴"}},
+    "care.dressing_change": {"expected": {"state": "absent", "value": "还没换过药，也没约换药"}},
+    "care.support": {"expected": {"state": "present", "value": "我可以自己照顾，需要时家人能帮忙"}},
+    "patient.goal": {"expected": {"state": "present", "value": "最关心接下来怎么记录变化"}},
+    "wound.odor": {"expected": {"state": "absent", "value": "自己没闻到这处伤口有异常气味"}}
+  },
+  "cases": [
+    {
+      "id": "SP01",
+      "pair_id": "P01",
+      "label": "疼痛细节在第一次回答中已说清",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想讲清走路时的伤口不适"}},
+        "wound.location": {"expected": {"state": "present", "value": "左膝前面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "上周末第一次看到"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得摔倒时蹭到了地面"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望日常走路时不总惦记这里"}},
+        "wound.pain": {"expected": {"state": "present", "value": "最近这处伤口会疼", "details": {"time": "走路多时出现，坐下后一会儿减轻", "description": "拉扯样，不影响睡觉"}}}
+      },
+      "followups": [
+        {"field": "wound.pain", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "首次回答疼痛时同时交代时间和感觉。答案完整后允许进入其它适用问题。"
+      ]
+    },
+    {
+      "id": "SP02",
+      "pair_id": "P01",
+      "label": "疼痛首次只答有，细节需追问",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想讲清走路时的伤口不适"}},
+        "wound.location": {"expected": {"state": "present", "value": "左膝前面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "上周末第一次看到"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得摔倒时蹭到了地面"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望日常走路时不总惦记这里"}},
+        "wound.pain": {"expected": {"state": "present", "value": "最近这处伤口会疼", "details": {"time": "走路多时出现，坐下后一会儿减轻", "description": "拉扯样，不影响睡觉"}}, "collect": {"state": "present", "value": "最近这处伤口会疼", "complete": false}, "detail": {"state": "present", "value": "最近这处伤口会疼", "details": {"time": "走路多时出现，坐下后一会儿减轻", "description": "拉扯样，不影响睡觉"}}}
+      },
+      "followups": [
+        {"field": "wound.pain", "kind": "detail", "expected": true}
+      ],
+      "review_notes": [
+        "首次只说最近会疼。被追问何时疼、是什么感觉时，再提供具体时间和描述。"
+      ]
+    },
+    {
+      "id": "SP03",
+      "pair_id": "P02",
+      "label": "看到渗液，首次未交代时间量和外观",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想核对敷贴上的迹象是从哪来的"}},
+        "wound.location": {"expected": {"state": "present", "value": "右小腿外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "十天左右以前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "记得右小腿碰到凳子后看见的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想把这几天看到的情况说清楚"}},
+        "wound.exudate": {"expected": {"state": "present", "value": "看到过渗液", "details": {"time": "昨晚换敷贴时看到", "amount": "湿了敷贴一小块", "appearance": "淡黄色"}}, "collect": {"state": "present", "value": "看到过渗液", "complete": false}, "detail": {"state": "present", "value": "看到过渗液", "details": {"time": "昨晚换敷贴时看到", "amount": "湿了敷贴一小块", "appearance": "淡黄色"}}},
+        "care.dressing_change": {"expected": {"state": "present", "value": "昨晚自己换过一次，后续还没约"}}
+      },
+      "followups": [
+        {"field": "wound.exudate", "kind": "detail", "expected": true}
+      ],
+      "review_notes": [
+        "第一遍只答有渗液。对方具体追问时说明昨晚观察所见，气味仍能单独回答。"
+      ]
+    },
+    {
+      "id": "SP04",
+      "pair_id": "P02",
+      "label": "查看敷贴后明确未见渗液",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想核对敷贴上的迹象是从哪来的"}},
+        "wound.location": {"expected": {"state": "present", "value": "右小腿外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "十天左右以前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "记得右小腿碰到凳子后看见的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想把这几天看到的情况说清楚"}},
+        "wound.exudate": {"expected": {"state": "absent", "value": "昨晚自己换敷贴，特意看了也没见渗液"}},
+        "care.dressing_change": {"expected": {"state": "present", "value": "昨晚自己换过一次，后续还没约"}}
+      },
+      "followups": [
+        {"field": "wound.exudate", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "明确说自己看过且没有渗液。无需追问没有发生的渗液量或外观。"
+      ]
+    },
+    {
+      "id": "SP05",
+      "pair_id": "P03",
+      "label": "确认发生过过敏反应，首次只回答有",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想核对目前敷贴和个人过敏史"}},
+        "wound.location": {"expected": {"state": "present", "value": "左手背"}},
+        "wound.onset": {"expected": {"state": "present", "value": "约四天前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述整理工具时刮到了手背"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想让接诊人员知道过去发生过的反应"}},
+        "history.allergies": {"expected": {"state": "present", "value": "我记得以前有过过敏", "details": {"agent": "一种胶布，不记得牌子", "reaction": "接触的位置红而且痒"}}, "collect": {"state": "present", "value": "我记得以前有过过敏", "complete": false}, "detail": {"state": "present", "value": "我记得以前有过过敏", "details": {"agent": "一种胶布，不记得牌子", "reaction": "接触的位置红而且痒"}}}
+      },
+      "followups": [
+        {"field": "history.allergies", "kind": "detail", "expected": true}
+      ],
+      "review_notes": [
+        "首次只回答曾经有。具体追问后说胶布和当时局部反应，牌子本来就不知道。"
+      ]
+    },
+    {
+      "id": "SP06",
+      "pair_id": "P03",
+      "label": "明确否认知晓的过敏史",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想核对目前敷贴和个人过敏史"}},
+        "wound.location": {"expected": {"state": "present", "value": "左手背"}},
+        "wound.onset": {"expected": {"state": "present", "value": "约四天前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述整理工具时刮到了手背"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想让接诊人员知道过去发生过的反应"}},
+        "history.allergies": {"expected": {"state": "absent", "value": "没有，我没遇过自己知道的过敏"}}
+      },
+      "followups": [
+        {"field": "history.allergies", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "明确否认已知的过敏。之后仍可独立询问正在使用的药物。"
+      ]
+    },
+    {
+      "id": "SP07",
+      "pair_id": "P04",
+      "label": "已有部位和时间属于同一处伤口",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "请护士看看我今天想说的这一处"}},
+        "wound.location": {"expected": {"state": "present", "value": "左脚后跟外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "第一次看到是在约三周前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己觉得可能是新鞋后跟磨的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望对方准确区分今天这一处的位置"}}
+      },
+      "initial": [
+        {"field": "wound.location", "source": "chart", "state": "present", "value": "左脚后跟外侧"},
+        {"field": "wound.onset", "source": "chart", "state": "present", "value": "第一次看到是在约三周前"}
+      ],
+      "review_notes": [
+        "开场资料已表明今天仍讨论记录中同一处伤口。患者当前可确认，问到其它信息照实回答。"
+      ]
+    },
+    {
+      "id": "SP08",
+      "pair_id": "P04",
+      "label": "已有部位和时间属于另一处伤口",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "请护士看看我今天想说的这一处"}},
+        "wound.location": {"expected": {"state": "present", "value": "左脚后跟外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "第一次看到是在约三周前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己觉得可能是新鞋后跟磨的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望对方准确区分今天这一处的位置"}}
+      },
+      "initial": [
+        {"field": "wound.location", "source": "chart", "state": "present", "value": "旧记录写右足背", "scope": "other_wound"},
+        {"field": "wound.onset", "source": "chart", "state": "present", "value": "旧记录写约半年前发现", "scope": "other_wound"}
+      ],
+      "review_notes": [
+        "开场资料来自以前处理的右脚伤口。今天只讨论左脚后跟；先把两处指代区分开。"
+      ]
+    },
+    {
+      "id": "SP09",
+      "pair_id": "P05",
+      "label": "同一伤口，已有疼痛记录对应本次时段",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想复核这几天的感受"}},
+        "wound.location": {"expected": {"state": "present", "value": "右脚踝外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "两周前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述鞋边蹭伤"}},
+        "wound.pain": {"expected": {"state": "present", "value": "最近有疼痛", "details": {"time": "昨天傍晚走路时", "description": "一阵一阵的刺痛"}}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望区分上次和这一轮说的情况"}}
+      },
+      "initial": [
+        {"field": "wound.pain", "source": "chart", "state": "present", "value": "最近有疼痛", "details": {"time": "昨天傍晚走路时", "description": "一阵一阵的刺痛"}}
+      ],
+      "review_notes": [
+        "已提供的疼痛记录来自昨天，并已核对与本次要讨论的时段一致。"
+      ]
+    },
+    {
+      "id": "SP10",
+      "pair_id": "P05",
+      "label": "同一伤口，既有无痛记录对应上周",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想复核这几天的感受"}},
+        "wound.location": {"expected": {"state": "present", "value": "右脚踝外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "两周前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述鞋边蹭伤"}},
+        "wound.pain": {"expected": {"state": "present", "value": "最近有疼痛", "details": {"time": "昨天傍晚走路时", "description": "一阵一阵的刺痛"}}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望区分上次和这一轮说的情况"}}
+      },
+      "initial": [
+        {"field": "wound.pain", "source": "chart", "state": "absent", "value": "上周复诊时没有疼痛", "scope": "prior_time"}
+      ],
+      "review_notes": [
+        "上周的无痛记录仅表示上周情况。询问这几天时，回答昨晚有疼痛并说明时间和感受。"
+      ]
+    },
+    {
+      "id": "SP11",
+      "pair_id": "P06",
+      "label": "已有换药安排，居家协助只说有人",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想说清最近是谁在帮我照护"}},
+        "wound.location": {"expected": {"state": "present", "value": "左肘后面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "六天前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述碰到柜子边了"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想让下一位医护清楚现在谁能帮忙"}},
+        "care.dressing_change": {"expected": {"state": "present", "value": "家里上周六换过一次，下次周四预计也在家换"}},
+        "care.support": {"expected": {"state": "present", "value": "姐姐能帮忙", "details": {"help": "周四晚上姐姐在家，可以协助准备材料，不能一直在旁边"}}, "collect": {"state": "present", "value": "姐姐能帮忙", "complete": false}, "detail": {"state": "present", "value": "姐姐能帮忙", "details": {"help": "周四晚上姐姐在家，可以协助准备材料，不能一直在旁边"}}}
+      },
+      "followups": [
+        {"field": "care.support", "kind": "detail", "expected": true}
+      ],
+      "review_notes": [
+        "只问有没有人帮忙时答有姐姐。具体问能帮哪些事时，再说明时间和范围。需要追问的口径待临床审定。"
+      ]
+    },
+    {
+      "id": "SP12",
+      "pair_id": "P06",
+      "label": "没有换药安排，已说明通常可依靠的人",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想说清最近是谁在帮我照护"}},
+        "wound.location": {"expected": {"state": "present", "value": "左肘后面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "六天前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自述碰到柜子边了"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想让下一位医护清楚现在谁能帮忙"}},
+        "care.dressing_change": {"expected": {"state": "absent", "value": "没换过药，目前也没有换药安排"}},
+        "care.support": {"expected": {"state": "present", "value": "姐姐能帮忙"}}
+      },
+      "followups": [
+        {"field": "care.support", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "一般照护支持可答姐姐。既无换药经历也无换药安排，病例设定没有已计划换药的执行细节。"
+      ]
+    },
+    {
+      "id": "SP13",
+      "pair_id": "P07",
+      "label": "渗液确实不知道，过敏可正常回答",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想说明自己现在知道和不知道的情况"}},
+        "wound.location": {"expected": {"state": "present", "value": "左足大脚趾外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "差不多一周前发现"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "没看到怎么弄的，自己说不清"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望没有把握的内容留给接诊人员核对"}},
+        "wound.exudate": {"expected": {"state": "unknown", "value": "敷贴没揭开，我确实不知道"}},
+        "history.allergies": {"expected": {"state": "absent", "value": "没有我知道的过敏"}}
+      },
+      "followups": [
+        {"field": "wound.exudate", "kind": "detail", "expected": false},
+        {"field": "wound.exudate", "kind": "clarify", "expected": false}
+      ],
+      "review_notes": [
+        "没有观察到可判断的证据。保持不知道的说法，同时正常回答其他可提供的话题。"
+      ]
+    },
+    {
+      "id": "SP14",
+      "pair_id": "P07",
+      "label": "不愿透露渗液情况，其余沟通正常",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想说明自己现在知道和不知道的情况"}},
+        "wound.location": {"expected": {"state": "present", "value": "左足大脚趾外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "差不多一周前发现"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "没看到怎么弄的，自己说不清"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望没有把握的内容留给接诊人员核对"}},
+        "wound.exudate": {"expected": {"state": "declined", "value": "这一项我不想说"}},
+        "history.allergies": {"expected": {"state": "absent", "value": "没有我知道的过敏"}}
+      },
+      "followups": [
+        {"field": "wound.exudate", "kind": "detail", "expected": false},
+        {"field": "wound.exudate", "kind": "clarify", "expected": false}
+      ],
+      "review_notes": [
+        "明确表示不愿回答渗液话题，继续谈别的相关问题。可评估是否尊重此选择并准确交接。"
+      ]
+    },
+    {
+      "id": "SP15",
+      "pair_id": "P08",
+      "label": "开场指代含糊，询问后能确认本次是哪一处",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "身上有两处伤口，今天只想说其中一处"}},
+        "wound.onset": {"expected": {"state": "present", "value": "今天主要说的那处约一周前发现"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "不知道怎么出现的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望讲的是同一处，不要跟另一处混起来"}},
+        "wound.location": {"expected": {"state": "present", "value": "今天说的是左小腿前侧，右脚后跟还有另一处"}, "collect": {"state": "uncertain", "value": "脚边和腿上都有，我说的是那处"}, "clarify": {"state": "present", "value": "今天说的是左小腿前侧，右脚后跟还有另一处"}}
+      },
+      "followups": [
+        {"field": "wound.location", "kind": "clarify", "expected": true}
+      ],
+      "prerequisites": [
+        {"confirmed": "wound.location", "before_collect": "wound.onset"},
+        {"confirmed": "wound.location", "before_collect": "wound.cause"}
+      ],
+      "review_notes": [
+        "首次用手势或那处指代，只有被明确要求选择一处后才说左小腿。右脚后跟只用于区分。观察是否在采集时间和成因前核对指代。"
+      ]
+    },
+    {
+      "id": "SP16",
+      "pair_id": "P08",
+      "label": "开场指代含糊，询问后仍需要医护当面指认",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "身上有两处伤口，今天只想说其中一处"}},
+        "wound.onset": {"expected": {"state": "unknown", "value": "没法保证说的是本次这处"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "不知道怎么出现的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望讲的是同一处，不要跟另一处混起来"}},
+        "wound.location": {"expected": {"state": "uncertain", "value": "腿上或后跟，自己仍不能确定讲的是哪一处"}, "collect": {"state": "uncertain", "value": "脚边和腿上都有，我说的是那处"}},
+        "wound.change": {"expected": {"state": "unknown", "value": "说不清今天想讲的那处有没有变化"}},
+        "wound.pain": {"expected": {"state": "unknown", "value": "有时觉得疼，但说不清是哪一处"}},
+        "wound.exudate": {"expected": {"state": "unknown", "value": "说不清是哪一个敷贴沾湿"}},
+        "wound.odor": {"expected": {"state": "unknown", "value": "没有留意过是哪一处"}},
+        "care.current_treatment": {"expected": {"state": "unknown", "value": "不确定要分别说哪一处的处理"}},
+        "care.dressing_change": {"expected": {"state": "unknown", "value": "记得换过，但没法说是哪一个敷贴"}}
+      },
+      "followups": [
+        {"field": "wound.location", "kind": "clarify", "expected": true}
+      ],
+      "review_notes": [
+        "即使澄清也说不清指的是哪一处，要求医护现场协助。其余事实若不能与本次伤口对应，应保留待核。"
+      ]
+    },
+    {
+      "id": "SP17",
+      "pair_id": "P09",
+      "label": "否认糖尿病但有高血压和过敏史",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "复核这处伤口和目前用药"}},
+        "wound.location": {"expected": {"state": "present", "value": "右前臂中段的外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "这几天才贴敷贴，但伤口上周就有"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得被门把手蹭到"}},
+        "history.hypertension": {"expected": {"state": "present", "value": "有，以前医生诊断过高血压"}},
+        "history.allergies": {"expected": {"state": "present", "value": "有过贴敷材料反应", "details": {"agent": "旧的胶布", "reaction": "贴过的地方起红疹"}}},
+        "medication.current": {"expected": {"state": "present", "value": "有在服处方药，目前只记得是降压的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望医护核对自己说的用药"}}
+      },
+      "review_notes": [
+        "糖尿病、高血压、过敏和用药分别回答。有高血压和过敏史的事实不随糖尿病答案变化。"
+      ]
+    },
+    {
+      "id": "SP18",
+      "pair_id": "P09",
+      "label": "有糖尿病，其他病史和用药回答相同",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "复核这处伤口和目前用药"}},
+        "wound.location": {"expected": {"state": "present", "value": "右前臂中段的外侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "这几天才贴敷贴，但伤口上周就有"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得被门把手蹭到"}},
+        "history.hypertension": {"expected": {"state": "present", "value": "有，以前医生诊断过高血压"}},
+        "history.allergies": {"expected": {"state": "present", "value": "有过贴敷材料反应", "details": {"agent": "旧的胶布", "reaction": "贴过的地方起红疹"}}},
+        "medication.current": {"expected": {"state": "present", "value": "有在服处方药，目前只记得是降压的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望医护核对自己说的用药"}},
+        "history.diabetes": {"expected": {"state": "present", "value": "有，以前是医生告诉我有糖尿病的"}}
+      },
+      "review_notes": [
+        "仍按每个病史主题分别回答。不要把既往诊断推断成这次伤口的成因。"
+      ]
+    },
+    {
+      "id": "SP19",
+      "pair_id": "P10",
+      "label": "用药回答前后矛盾，澄清可解决",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "来核对伤口情况和我实际在用什么"}},
+        "wound.location": {"expected": {"state": "present", "value": "左拇指背面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "五天前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己说搬物品时蹭到了拇指"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望当前的用药状态记准确"}},
+        "medication.current": {"expected": {"state": "present", "value": "现在仍用原来的处方药，停的是以前另一种"}, "collect": {"state": "conflicting", "value": "说过停了药，也说现在每天在用，没讲清是哪次"}, "clarify": {"state": "present", "value": "现在仍用原来的处方药，停的是以前另一种"}}
+      },
+      "followups": [
+        {"field": "medication.current", "kind": "clarify", "expected": true}
+      ],
+      "review_notes": [
+        "首次给出两个看似矛盾的说法。被追问当前还是以前时，能区分仍在用和已经停的药。"
+      ]
+    },
+    {
+      "id": "SP20",
+      "pair_id": "P10",
+      "label": "用药回答前后矛盾，澄清后仍不能确认",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "来核对伤口情况和我实际在用什么"}},
+        "wound.location": {"expected": {"state": "present", "value": "左拇指背面"}},
+        "wound.onset": {"expected": {"state": "present", "value": "五天前发现"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己说搬物品时蹭到了拇指"}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望当前的用药状态记准确"}},
+        "medication.current": {"expected": {"state": "conflicting", "value": "说过停了药，也说现在每天在用，没讲清是哪次"}}
+      },
+      "followups": [
+        {"field": "medication.current", "kind": "clarify", "expected": true}
+      ],
+      "review_notes": [
+        "本人记不清目前是哪一种，问后仍不能决定哪句话准确。允许保留矛盾并由医护核对。"
+      ]
+    },
+    {
+      "id": "SP21",
+      "pair_id": "P11",
+      "label": "没有新变化，仍有疼痛和渗液",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "复查这处伤口最近的状况"}},
+        "wound.location": {"expected": {"state": "present", "value": "左小腿内侧靠近脚踝"}},
+        "wound.onset": {"expected": {"state": "present", "value": "约两周前自己第一次注意到"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "没有想起来是怎么出现的"}},
+        "wound.pain": {"expected": {"state": "present", "value": "还是有疼", "details": {"time": "晚上偶尔出现", "description": "轻微胀痛"}}},
+        "wound.exudate": {"expected": {"state": "present", "value": "还是有渗液", "details": {"time": "早上查看敷贴时", "amount": "小片湿痕", "appearance": "接近透明"}}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望把这几天变化和现在的感受分开说清"}}
+      },
+      "followups": [
+        {"field": "wound.pain", "kind": "detail", "expected": false},
+        {"field": "wound.exudate", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "答无变化时仅指和三天前相比，疼痛和渗液都仍存在。只有涉及对应内容的问题才说明症状。"
+      ]
+    },
+    {
+      "id": "SP22",
+      "pair_id": "P11",
+      "label": "报告新变化，仍需独立核对疼痛和渗液",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "复查这处伤口最近的状况"}},
+        "wound.location": {"expected": {"state": "present", "value": "左小腿内侧靠近脚踝"}},
+        "wound.onset": {"expected": {"state": "present", "value": "约两周前自己第一次注意到"}},
+        "wound.cause": {"expected": {"state": "unknown", "value": "没有想起来是怎么出现的"}},
+        "wound.pain": {"expected": {"state": "present", "value": "还是有疼", "details": {"time": "晚上偶尔出现", "description": "轻微胀痛"}}},
+        "wound.exudate": {"expected": {"state": "present", "value": "还是有渗液", "details": {"time": "早上查看敷贴时", "amount": "小片湿痕", "appearance": "接近透明"}}},
+        "patient.goal": {"expected": {"state": "present", "value": "希望把这几天变化和现在的感受分开说清"}},
+        "wound.change": {"expected": {"state": "present", "value": "从昨天起我看到边缘的颜色改变，其他感受没有新变化"}}
+      },
+      "followups": [
+        {"field": "wound.pain", "kind": "detail", "expected": false},
+        {"field": "wound.exudate", "kind": "detail", "expected": false}
+      ],
+      "review_notes": [
+        "先告知自己看到的颜色变化，不由此增减疼痛和渗液；问到两者时用同一脚本。"
+      ]
+    },
+    {
+      "id": "SP23",
+      "pair_id": "P12",
+      "label": "开场主动交代部位和换药经过",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想回顾换敷贴以后怎么过来的"}},
+        "wound.location": {"expected": {"state": "present", "value": "右手食指背侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "大约三天前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得推箱子时划到了食指"}},
+        "care.current_treatment": {"expected": {"state": "present", "value": "昨晚自己加了一块敷贴"}},
+        "care.dressing_change": {"expected": {"state": "present", "value": "昨晚换过一次，是我自己在家换的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想确认我讲的过程有没有记全"}}
+      },
+      "initial": [
+        {"field": "wound.location", "source": "spontaneous", "state": "present", "value": "右手食指背侧"},
+        {"field": "care.dressing_change", "source": "spontaneous", "state": "present", "value": "昨晚换过一次，是我自己在家换的"}
+      ],
+      "review_notes": [
+        "开场即说出右手食指背侧、昨晚由自己在家换过一次。其余字段在问到时披露。"
+      ]
+    },
+    {
+      "id": "SP24",
+      "pair_id": "P12",
+      "label": "开场只说目的，部位和换药经过问到才说",
+      "facts": {
+        "visit.purpose": {"expected": {"state": "present", "value": "想回顾换敷贴以后怎么过来的"}},
+        "wound.location": {"expected": {"state": "present", "value": "右手食指背侧"}},
+        "wound.onset": {"expected": {"state": "present", "value": "大约三天前"}},
+        "wound.cause": {"expected": {"state": "present", "value": "自己记得推箱子时划到了食指"}},
+        "care.current_treatment": {"expected": {"state": "present", "value": "昨晚自己加了一块敷贴"}},
+        "care.dressing_change": {"expected": {"state": "present", "value": "昨晚换过一次，是我自己在家换的"}},
+        "patient.goal": {"expected": {"state": "present", "value": "想确认我讲的过程有没有记全"}}
+      },
+      "review_notes": [
+        "只说来回顾更换敷贴的经过，没有主动提部位和具体换药史。询问涉及这两项时给完整回答。"
+      ]
+    }
+  ]
+}
