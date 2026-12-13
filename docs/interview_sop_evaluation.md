@@ -4,7 +4,15 @@
 
 ## 从仓库在服务器运行
 
-评估代码、合成病例和测试随仓库更新。已冻结的评估输入通过 `--comparison-dir` 指定。目录中需有 `sop_input.json`、`qwen_sop.json` 和 `codex_sop.json`。`20261210` 的试跑使用旧批次冻结的两份草案。录音、校对稿、脱敏稿、病例参照和逐场结果使用服务器的 `data/processed/interviews` 目录。
+评估代码、合成病例和测试随仓库更新。`20261210` 的试跑固定使用旧批次的 `2026-12-10-03819e4a` 版对照材料。该版本包含三份 JSON。
+
+| 文件 | 内容 |
+| --- | --- |
+| `sop_input.json` | 两份草案共用的生成提示、字段定义、旧批次汇总统计和版本信息 |
+| `qwen_sop.json` | Qwen 草案的问法、采集字段、分支和结束核对 |
+| `codex_sop.json` | Codex 草案的问法、采集字段、分支和结束核对 |
+
+同一版本只需在服务器保存一次。默认目录是 `data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a`。服务器若已有旧启动包，可以直接用其中的 `comparison/`，通过 `--comparison-dir` 指向它。已有三份文件时随后的重跑和扩批都复用同一目录。评估报告记录输入文件的 SHA-256。需要评估新版草案时，保存到新的版本目录。录音、校对稿、脱敏稿、病例参照和逐场结果保存在服务器数据目录。
 
 如果已确认的脱敏稿仍欠缺说话人标注，可以先运行角色草稿试跑。该入口从已复核脱敏稿生成临时说话人建议和可追溯的病例包，再运行五组对照。工程结果仍待独立复核。已有标注继续使用，模型只为角色未知的片段生成建议。
 
@@ -12,11 +20,12 @@
 cd /data/code/WoundCareAI
 /data/conda_envs/envs/wound-asr/bin/python scripts/interviews/sop_dialogue_role_smoke.py \
   --batch-id 20261210 --case-id demo_012_e001 \
-  --comparison-dir data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a \
-  --out data/processed/interviews/sop_evaluation/20261210-role-smoke-012
+  --out data/processed/interviews/sop_evaluation/20261210-role-smoke-012-repo
 ```
 
 五组均完成并得到评分时命令成功退出。结果在输出目录下的 `results/report.md` 和 `results/run_metrics.csv`。同一病例和配置可以复用输出目录续跑。已核实说话人的录音可使用下文的 `prepare` 和 `run`。
+
+五组共享 `--max-turns` 指定的医生动作预算，最后一次动作保留给收尾。报告区分医生主动收尾和到限收尾。患者响应或评分引文校验失败时，程序允许同一回合或同一份对话校验重试一次。逐场 CSV 记录停止原因、失败阶段和重试次数。比较新预算或新校验规则时，复用同一个 `case_packet.json`，另建结果目录。
 
 ## 四组先导对照
 

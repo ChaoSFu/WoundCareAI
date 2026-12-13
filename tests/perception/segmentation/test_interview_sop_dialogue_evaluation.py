@@ -1,5 +1,6 @@
 """Check paired natural-dialogue input isolation and evidence-based scoring."""
 
+import csv
 import json
 import tempfile
 import unittest
@@ -61,10 +62,18 @@ class InterviewSopDialogueEvaluationTest(unittest.TestCase):
             root = Path(temporary)
             report = run_paired([self.case], self.source, self.draft,
                                 {"doctor": self.doctor, "patient": self.patient, "judge": self.judge}, root,
-                                {"repeats": 1, "max_turns": 3, "source_independence": "same_generation_batch"})
+                                {"repeats": 1, "max_turns": 2, "source_independence": "same_generation_batch"})
             self.assertEqual(report["arms"]["without_sop"]["capture_rate"], 0)
             self.assertEqual(report["arms"]["with_sop"]["capture_rate"], 1)
+            self.assertEqual(report["arms"]["without_sop"]["natural_finishes"], 1)
+            self.assertEqual(report["arms"]["with_sop"]["budget_finishes"], 1)
+            self.assertEqual(report["arms"]["with_sop"]["dialogues_completed"], 1)
             self.assertEqual(report["paired"]["capture_rate"]["difference_pp"], 100)
+            with (root / "run_metrics.csv").open(encoding="utf-8-sig", newline="") as file:
+                rows = {row["arm"]: row for row in csv.DictReader(file)}
+            self.assertEqual(rows["with_sop"]["stop_reason"], "budget_forced_close")
+            self.assertEqual(rows["with_sop"]["patient_validation_retries"], "0")
+            self.assertEqual(rows["with_sop"]["judge_validation_retries"], "0")
             self.assertNotIn("走路的时候疼", (root / "report.json").read_text())
             self.assertIn("走路的时候疼", (root / "review/0001-01-with_sop.json").read_text())
 

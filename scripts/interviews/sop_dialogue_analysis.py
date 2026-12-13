@@ -14,6 +14,9 @@ from scripts.interviews.offline_sop_pipeline import secure_write
 
 
 MEASURES = ("capture_rate", "record_rate")
+RUN_NUMBERS = ("case", "repeat", "scoring_failure", "questions", "run_seconds",
+               "patient_validation_retries", "judge_validation_retries")
+RUN_CODES = ("arm", "status", "stop_reason", "failure_stage")
 RUN_COLUMNS = ("case", "repeat", "arm", "status", "scoring_failure", "questions", "run_seconds")
 MEASURE_COLUMNS = (
     "eligible", "correct_capture", "partial_capture", "correct_record", *MEASURES,
@@ -135,15 +138,17 @@ def compare_arms(
 def write_run_metrics_csv(path: Path, rows: list[dict]) -> None:
     """Export codes and compiled metrics with no dialogue or source identifiers."""
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=[*RUN_COLUMNS, *MEASURE_COLUMNS])
+    writer = csv.DictWriter(buffer, fieldnames=[
+        *RUN_COLUMNS, *MEASURE_COLUMNS, "stop_reason", "failure_stage",
+        "patient_validation_retries", "judge_validation_retries",
+    ])
     writer.writeheader()
     for row in rows:
         metrics = row.get("measures") or {}
         safe_row = {
-            key: row[key] for key in RUN_COLUMNS
-            if key in row and type(row[key]) in {int, float, bool} and key not in {"arm", "status"}
+            key: row[key] for key in RUN_NUMBERS if type(row.get(key)) in {int, float, bool}
         }
-        safe_row.update({key: row[key] for key in ("arm", "status")
+        safe_row.update({key: row[key] for key in RUN_CODES
                          if isinstance(row.get(key), str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", row[key])})
         safe_row.update({key: metrics[key] for key in MEASURE_COLUMNS if type(metrics.get(key)) in {int, float}})
         writer.writerow(safe_row)

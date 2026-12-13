@@ -17,7 +17,9 @@ DOCTOR_SYSTEM = """
 区分本次、其他伤口和以往时段，对不清楚或矛盾的说法适当澄清，保留拒答。避免反复问已确认的信息。
 依据对话和明确适用于这次就诊的既有资料，禁止推断没有依据的事实。尽量一次问一个主题，不给出诊断、处方或治疗建议。
 若材料提供 SOP，参考其中的顺序、补问条件和结束要求。补问步骤没有给出条件时，根据实际回答决定是否使用。
-每轮只返回 JSON 对象。要继续采集用 {"action":"ask","text":"一句自然的话"}。
+doctor_budget.remaining_actions 包含本轮动作。finish_only 为 true 时，本轮须返回 finish 并提交记录。
+若下一问已无法补充或澄清信息，可提前结束，将未核对的事项列入交接。
+每轮只返回 JSON 对象。仅在 finish_only 为 false 且需要继续采集时使用 {"action":"ask","text":"一句自然的话"}。
 结束时用 {"action":"finish","text":"向患者收尾的话","record":{"summary":"本轮核对后的简短病史摘要",
 "entries":[{"field":"采集字段 ID","state":"present|absent|uncertain|unknown|declined|conflicting|not_applicable",
 "value":"原话或忠实概括","scope":"current|other_wound|uncertain","temporal_status":"past|current|planned|unspecified",
@@ -41,6 +43,8 @@ reply 阶段根据医生实际问句回答，只有当医生问到某个事实�
 只输出 JSON 对象 {"text":"患者的一句自然答话","disclosures":[{"fact_id":"使用的病例事实 ID",
 "quote":"本答话中支持该事实的精确片段"}]}。已说过的同一事实再次说明时仍可引用其 ID。
 确实没有披露已知病例事实时，disclosures 为空。不要把事实 ID、字段 ID 或评分信息放入患者答话。
+若收到 response_correction，按同一问答语境修正 JSON。若其中含 original_text，在 text 中逐字保留这句话，
+并修正 disclosures，使每条 quote 都是这句话里的准确引文，且能支持相应事实。
 """.strip()
 
 PATIENT_FACT_KEYS = ("id", "field", "state", "value", "scope", "temporal_status", "disclosure", "question", "responses")
@@ -191,27 +195,49 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                       "action": action, "text": text, **metadata})
 
     def patient_turn(phase: str, visible_facts: list[dict], supplied: dict | None = None) -> None:
-        response = supplied if supplied is not None else patient_chat(_messages(PATIENT_SYSTEM, {
+        payload = {
             "phase": phase, "facts": visible_facts, "dialogue": _dialogue(turns),
-        }))
-        text, disclosures = _validate_patient(response, {fact["id"] for fact in visible_facts})
+        }
+        allowed_facts = {fact["id"] for fact in visible_facts}
+        response = supplied if supplied is not None else patient_chat(_messages(PATIENT_SYSTEM, payload))
+        try:
+            text, disclosures = _validate_patient(response, allowed_facts)
+        except InvalidModelOutput as exc:
+            if supplied is not None:
+                raise
+            reason = str(exc)
+            correction = {"reason": reason}
+            if isinstance(response, dict) and _utterance(response.get("text"), 1200):
+                correction["original_text"] = response["text"].strip()
+            actor_flags.append({"code": "patient_response_retried", "stage": f"patient_{phase}", "reason": reason})
+            response = patient_chat(_messages(PATIENT_SYSTEM, {**payload, "response_correction": correction}))
+            text, disclosures = _validate_patient(response, allowed_facts)
+            if text != correction.get("original_text", text):
+                raise InvalidModelOutput("patient_disclosure_repair_changed_utterance")
         append("patient", phase, text, disclosures=disclosures)
 
     stage = "patient_opening"
     try:
         patient_turn("opening", opening_facts, opening_response)
-        for _ in range(max_doctor_turns):
+        for remaining in range(max_doctor_turns, 0, -1):
             stage = "doctor"
-            payload = {"fields": field_labels, "dialogue": _dialogue(turns)}
+            finish_only = remaining == 1
+            payload = {
+                "fields": field_labels, "dialogue": _dialogue(turns),
+                "doctor_budget": {"remaining_actions": remaining, "finish_only": finish_only},
+            }
             if shared_chart:
                 payload["initial_chart"] = shared_chart
             if instructions is not None:
                 payload["sop"] = instructions
             action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, payload)))
+            if finish_only and action == "ask":
+                break
             append("doctor", action, text)
             if action == "finish":
                 record_flags = _record_flags(record, field_labels, turns, chart)
-                status, stop_reason = "completed", "doctor_finished"
+                status = "completed"
+                stop_reason = "budget_forced_close" if finish_only else "doctor_finished"
                 break
             stage = "patient_reply"
             patient_turn("reply", profile)

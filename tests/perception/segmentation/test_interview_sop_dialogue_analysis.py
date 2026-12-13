@@ -56,14 +56,20 @@ class InterviewSopDialogueAnalysisTest(unittest.TestCase):
     def test_csv_keeps_only_public_metrics(self):
         row = {**run_row(1, 1, "sop", 0.5, 0), "case_id": "private-original-id",
                "stop_reason": "private details", "trace": "病史原文", "scoring_failure": False}
+        failed = {**run_row(1, 2, "control", None), "stop_reason": "patient_response_shape",
+                  "failure_stage": "patient_reply", "patient_validation_retries": 1}
         with tempfile.TemporaryDirectory() as directory:
             csv_file = Path(directory) / "runs.csv"
-            write_run_metrics_csv(csv_file, [row, run_row(1, 2, "control", None)])
+            write_run_metrics_csv(csv_file, [row, failed])
             with csv_file.open(encoding="utf-8-sig", newline="") as stream:
                 initial, second = list(csv.DictReader(stream))
             self.assertEqual(initial["record_rate"], "0")
+            self.assertEqual(initial["stop_reason"], "")
             self.assertEqual(second["capture_rate"], "")
-            self.assertFalse({"case_id", "stop_reason", "trace"} & set(initial))
+            self.assertEqual(second["stop_reason"], "patient_response_shape")
+            self.assertEqual(second["failure_stage"], "patient_reply")
+            self.assertEqual(second["patient_validation_retries"], "1")
+            self.assertFalse({"case_id", "trace"} & set(initial))
             self.assertEqual(stat.S_IMODE(csv_file.stat().st_mode), 0o600)
 
 

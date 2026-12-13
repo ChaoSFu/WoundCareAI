@@ -71,6 +71,8 @@ def summarize(rows: list[dict]) -> dict:
     return {
         "planned": len(rows), "attempts": len(attempted),
         "dialogues_completed": sum(row["status"] == "completed" for row in attempted),
+        "natural_finishes": sum(row.get("stop_reason") == "doctor_finished" for row in attempted),
+        "budget_finishes": sum(row.get("stop_reason") == "budget_forced_close" for row in attempted),
         "scored": len(capture), "capture_rate": mean(capture) if capture else None,
         "record_rate": mean(record) if record else None,
         "patient_unsupported": sum(row["measures"]["patient_unsupported"] for row in scored),
@@ -78,6 +80,8 @@ def summarize(rows: list[dict]) -> dict:
         "patient_deviation_runs": sum(row["measures"]["patient_unsupported"] > 0 for row in scored),
         "chart_supported_record": sum(row["measures"].get("chart_supported_record", 0) for row in scored),
         "scoring_failures": sum(row["scoring_failure"] for row in attempted),
+        "patient_validation_retries": sum(row.get("patient_validation_retries", 0) for row in attempted),
+        "judge_validation_retries": sum(row.get("judge_validation_retries", 0) for row in attempted),
         "median_questions": median(row["questions"] for row in attempted) if attempted else None,
     }
 
@@ -137,12 +141,12 @@ def save_report(output: Path, report: dict) -> None:
     state = "全部场次已记录" if report["phase"] == "finished" else "试验进行中或尚有场次未运行"
     lines = ["# 双模型问诊对照评估", "", state, note, reference_note,
              denominator + " 对话采集、医生最终记录和患者模拟偏差分别记录。", "",
-             "| 条件 | 计划 | 已尝试 | 对话完成 | 可评分 | 对话覆盖 | 记录覆盖 | 提问中位数 | 患者偏离场次 | 总结无据陈述 |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| 条件 | 计划 | 已尝试 | 自然收尾 | 到限收尾 | 可评分 | 对话覆盖 | 记录覆盖 | 提问中位数 | 患者偏离场次 | 总结无据陈述 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for arm, metrics in report["arms"].items():
         questions = "—" if metrics["median_questions"] is None else str(metrics["median_questions"])
         lines.append(f"| {ARM_LABELS[arm]} | {metrics['planned']} | {metrics['attempts']} | "
-                     f"{metrics['dialogues_completed']} | {metrics['scored']} | "
+                     f"{metrics['natural_finishes']} | {metrics['budget_finishes']} | {metrics['scored']} | "
                      f"{rate(metrics['capture_rate'])} | {rate(metrics['record_rate'])} | "
                      f"{questions} | {metrics['patient_deviation_runs']} | {metrics['summary_unsupported']} |")
     lines.extend(["", "## 同病例配对差", "",
@@ -223,11 +227,14 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                                                  {key: turns[0][key] for key in ("text", "disclosures")})
                 scoring = None
                 scoring_error = None
+                judge_validation_retries = 0
                 if turns:
                     try:
                         scoring = score_dialogue(case, dialogue, chats["judge"])
+                        judge_validation_retries = scoring.get("judge_validation_retries", 0)
                     except (PipelineError, ValueError, TypeError, KeyError) as exc:
                         scoring_error = str(exc)
+                        judge_validation_retries = getattr(exc, "validation_retries", 0)
                 measures = None if scoring is None else {
                     "eligible": scoring["eligible"], "capture_rate": scoring["capture_rate"],
                     "record_rate": scoring["record_rate"],
@@ -239,7 +246,11 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                 }
                 row = {
                     "case": case_number, "repeat": repeat, "arm": arm, "status": dialogue["status"],
-                    "stop_reason": dialogue["stop_reason"], "scoring_failure": scoring_error is not None,
+                    "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue["failure_stage"],
+                    "patient_validation_retries": sum(flag["code"] == "patient_response_retried"
+                                                      for flag in dialogue["actor_flags"]),
+                    "judge_validation_retries": judge_validation_retries,
+                    "scoring_failure": scoring_error is not None,
                     "measures": measures,
                     "questions": dialogue["doctor_questions"],
                     "run_seconds": round(monotonic() - started, 3),
@@ -297,12 +308,14 @@ def main() -> None:
     run.add_argument("--sop", choices=("qwen", "codex", "fixed_checklist"), default="qwen")
     run.add_argument("--suite", choices=("pair", "study"), default="pair")
     run.add_argument("--repeats", type=int, default=1)
-    run.add_argument("--max-turns", type=int, default=22)
+    run.add_argument("--max-turns", type=int, default=22, help="医生动作上限，最后一次保留给收尾。")
     run.add_argument("--order-seed", type=int, default=20261213)
     run.add_argument("--resume", action="store_true", help="按原计划续跑，保留已完成和失败场次。")
     args = parser.parse_args()
     if args.command != "prepare-standardized" and (args.timeout < 1 or (args.limit is not None and args.limit < 1)):
         parser.error("超时和病例上限须为正数。")
+    if args.command == "run" and args.max_turns < 1:
+        parser.error("医生动作上限须为正数。")
 
     def chat(model: str, max_tokens: int, base_url: str):
         return lambda messages: local_chat(base_url, model, messages, args.timeout, max_tokens)

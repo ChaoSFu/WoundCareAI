@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 
+from scripts.interviews.offline_sop_pipeline import PipelineError
+
 
 STATUSES = {"correct", "partial", "missing", "unknown", "wrong"}
 CLAIM_KINDS = {"unsupported", "contradiction"}
@@ -21,6 +23,8 @@ status 允许 correct（完整准确）、partial（确认了部分内容但缺�
 患者主动提供和被问到后提供的信息都可计分。否认只有在患者明确否认时成立，提问本身、含糊与拒答都不能计作否认。
 按会话末尾可核实的信息评分。后续明确更正可以替代前面的不准确信息。把伤口、时段、说话者和已发生及计划对应准确。
 对话证据必须逐字摘自 patient 的话。记录证据必须逐字摘自相应记录的 text、value 或 state。可用多个引文，最多三条，每条尽量短。
+在每项事实的 record.evidence 中，结构化记录的 field 必须与该参照事实的 field 一致。
+若没有同字段的支持条目，可引用 record_id 为 summary 的逐字证据。若两处都没有相关证据，记录评分填 missing，evidence 留空。
 记录的准确性按参照事实判定，并另报无对话依据的记录。医生的问题只用于消歧，不能代替患者确认。
 审查患者是否新增参照录音未支持的医学事实，或把原事实说错。也审查医护记录中无患者陈述支持或与陈述冲突的内容。
 无依据的事实用 unsupported，明确矛盾用 contradiction。贴确切引文，能对应参照事实时标相同 fact_id，否则填 null。
@@ -46,6 +50,8 @@ CHART_INSTRUCTIONS = """
 
 class DialogueScoringError(ValueError):
     """The blinded scorer returned a result that cannot be verified."""
+
+    validation_retries: int = 0
 
 
 def _indexed(rows: list[dict], key: str, label: str) -> dict[str, dict]:
@@ -96,7 +102,7 @@ def _check_quote(pointer: object, id_key: str, items: dict[str, dict], field: st
     if not item or not isinstance(quote, str) or not quote.strip() or len(quote) > 400:
         raise DialogueScoringError(f"评分引文缺失或来源编号无效（{id_key}）。")
     if field and item.get("field", field) != field:
-        raise DialogueScoringError("评分引用了其他字段的结构化记录。")
+        raise DialogueScoringError(f"评分引用了其他字段的结构化记录（{identifier}）。")
     content = [str(item[key]) for key in ("text", "value", "state") if key in item]
     if not any(quote in segment for segment in content):
         raise DialogueScoringError(f"评分引文未出现在引用位置 {identifier}。")
@@ -188,7 +194,6 @@ def score_dialogue(case: dict, dialogue: dict, judge_chat: Callable[[list[dict[s
     turns_by_id = _indexed(turns, "turn_id", "对话轮")
     patients = {identifier: turn for identifier, turn in turns_by_id.items() if turn["role"] == "patient"}
     records_by_id = _indexed(records, "record_id", "记录")
-    eligible = {identifier for identifier, fact in facts_by_id.items() if fact["scorable"] is True}
     payload = {"reference_facts": reference, "dialogue": turns, "final_record": records}
     system = SYSTEM_PROMPT
     if chart:
@@ -199,6 +204,24 @@ def score_dialogue(case: dict, dialogue: dict, judge_chat: Callable[[list[dict[s
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     response = judge_chat(messages)
+    try:
+        scores = _score_response(response, facts_by_id, patients, records_by_id, chart)
+    except DialogueScoringError as exc:
+        correction = (f"{system}\n\n上一份评分未通过校验。{exc}"
+                      "请对照原始材料，按同一口径重新返回完整评分 JSON。")
+        try:
+            response = judge_chat([{"role": "system", "content": correction}, messages[1]])
+            scores = _score_response(response, facts_by_id, patients, records_by_id, chart)
+        except (DialogueScoringError, PipelineError) as retry_error:
+            retry_error.validation_retries = 1
+            raise retry_error from exc
+        return {**scores, "judge_validation_retries": 1}
+    return {**scores, "judge_validation_retries": 0}
+
+
+def _score_response(response: object, facts_by_id: dict[str, dict], patients: dict[str, dict],
+                    records_by_id: dict[str, dict], chart: dict[str, dict]) -> dict:
+    eligible = {identifier for identifier, fact in facts_by_id.items() if fact["scorable"] is True}
     if (not isinstance(response, Mapping) or set(response) != {"facts", "patient_claim_issues", "record_claim_issues"}
             or not isinstance(response["facts"], list)):
         raise DialogueScoringError("盲评结果的顶层格式无效。")
