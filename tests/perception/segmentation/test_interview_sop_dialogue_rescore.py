@@ -1,5 +1,6 @@
 """Check that retrying an invalid judge rating reuses the frozen interview."""
 
+import csv
 import hashlib
 import json
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 from scripts.interviews import sop_dialogue_evaluation as evaluation
 from scripts.interviews.offline_sop_pipeline import PipelineError
 from scripts.interviews.sop_dialogue_evaluation import rescore_saved_dialogues, run_paired
+from scripts.interviews.sop_dialogue_reference import export_reference_review
 
 
 class InterviewSopDialogueRescoreTest(unittest.TestCase):
@@ -153,6 +155,59 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
         self.assertEqual(report["rescore"]["attempted"], 2)
         self.assertEqual(report["rescore"]["scored"], 2)
         self.assertEqual(report["rescore"]["recovered"], 1)
+
+    def test_reviewed_reference_applies_to_each_arm_without_regenerating_dialogue(self):
+        reference_review = self.output.parent / "reference_review.csv"
+        export_reference_review(reference_review, [self.case])
+        with reference_review.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        rows[0].update(decision="context", reviewer="R01")
+        with reference_review.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+        def judge(messages):
+            payload = json.loads(messages[1]["content"])
+            self.assertEqual([(fact["id"], fact["scorable"]) for fact in payload["reference_facts"]], [("F1", False)])
+            return {"facts": [], "patient_claim_issues": [], "record_claim_issues": []}
+
+        blind_judge = Mock(side_effect=judge)
+        report = rescore_saved_dialogues(self.source, self.output, blind_judge, all_dialogues=True,
+                                         reference_review=reference_review)
+
+        self.assert_source_unchanged()
+        self.assertEqual(blind_judge.call_count, 2)
+        self.assertEqual(report["rescore"]["reference_review"], {
+            "sha256": hashlib.sha256(reference_review.read_bytes()).hexdigest(), "cases_without_core": 1,
+        })
+        self.assertEqual(report["rescore"]["scored"], 0)
+        self.assertEqual(report["paired"]["capture_rate"]["planned_pairs"], 1)
+        for name in (self.reviewed_name, self.scored_name):
+            review = json.loads((self.output / name).read_text())
+            self.assertEqual(review["dialogue"], json.loads(self.before[name])["dialogue"])
+            self.assertEqual(review["reference_review"]["context"], 1)
+            self.assertFalse(review["reference_facts"][0]["scorable"])
+            self.assertEqual(review["metrics"]["measures"]["eligible"], 0)
+        self.assertIn("话轮来自原病例包运行", (self.output / "report.md").read_text())
+
+    def test_revised_reference_requires_all_arms_to_share_source_facts(self):
+        reference_review = self.output.parent / "reference_review.csv"
+        export_reference_review(reference_review, [self.case])
+        judge = Mock()
+        with self.assertRaisesRegex(ValueError, "须加 --all"):
+            rescore_saved_dialogues(self.source, self.output, judge, reference_review=reference_review)
+
+        checkpoint = self.source / self.scored_name
+        record = json.loads(checkpoint.read_text())
+        record["reference_facts"][0]["value"] = "不同事实"
+        checkpoint.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "各场的原参考事实不一致"):
+            rescore_saved_dialogues(self.source, self.output, judge, all_dialogues=True,
+                                     reference_review=reference_review)
+
+        judge.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_cli_requires_all_to_use_a_revised_scorer(self):
         args = ["evaluation", "rescore", "--report-dir", str(self.source), "--out", str(self.output),

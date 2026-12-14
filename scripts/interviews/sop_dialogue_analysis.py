@@ -19,6 +19,7 @@ DIAGNOSTIC_COLUMNS = (
     "patient_disclosures_discarded", "doctor_validation_retries", "patient_repeat_retries",
     "patient_repeat_persisted", "doctor_finish_question_retries", "doctor_record_flags_count",
     "doctor_repeat_question_retries", "doctor_repeat_replan_questions", "doctor_repeat_close_attempts",
+    "judge_shared_evidence_warnings",
 )
 RUN_NUMBERS = ("case", "repeat", "scoring_failure", "questions", "run_seconds", *DIAGNOSTIC_COLUMNS)
 RUN_CODES = ("arm", "status", "stop_reason", "failure_stage")

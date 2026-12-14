@@ -157,6 +157,40 @@ class InterviewSopDialogueScoringTest(unittest.TestCase):
         self.assertEqual(score_dialogue(self.case, self.dialogue, judge)["judge_validation_retries"], 0)
         judge.assert_called_once()
 
+    def test_shared_evidence_is_flagged_without_changing_ratings(self):
+        self.dialogue["turns"][0]["text"] += "。疼得没睡好。"
+        self.dialogue["turns"].append({"turn_id": "T002", "role": "patient", "text": self.quote})
+        self.dialogue["doctor_record"]["summary"] = self.dialogue["turns"][0]["text"]
+        self.dialogue["doctor_record"]["entries"].append({"field": "wound.pain", "value": self.quote})
+        verdict = self.rating("summary")
+        for number, field, turn_id, record_id, quote, status in (
+            (2, "wound.pain", "T001", "summary", self.quote + "。", "partial"),
+            (3, "wound.pain", "T001", "summary", "疼得没睡好", "correct"),
+            (4, "wound.change", "T001", "summary", self.quote, "correct"),
+            (5, "wound.pain", "T002", "entry_02", self.quote, "correct"),
+        ):
+            fact_id = f"F{number}"
+            self.case["facts"].append({"id": fact_id, "field": field, "value": quote, "scorable": True})
+            verdict["facts"].append({
+                "fact_id": fact_id,
+                "dialogue": {"status": status, "evidence": [{"turn_id": turn_id, "quote": quote}]},
+                "record": {"status": status, "evidence": [{"record_id": record_id, "quote": quote}]},
+            })
+        judge = Mock(return_value=verdict)
+
+        scores = score_dialogue(self.case, self.dialogue, judge)
+
+        judge.assert_called_once()
+        self.assertEqual(scores["eligible"], 5)
+        self.assertEqual(scores["correct_capture"], 4)
+        self.assertEqual(scores["partial_capture"], 1)
+        self.assertEqual(scores["correct_record"], 4)
+        common = {"fields": ["wound.change", "wound.pain"], "quote": self.quote, "fact_ids": ["F1", "F2", "F4"]}
+        self.assertEqual(scores["scoring_warnings"], [
+            {**common, "kind": "shared_dialogue_evidence", "turn_id": "T001"},
+            {**common, "kind": "shared_record_evidence", "record_id": "summary"},
+        ])
+
     def test_model_request_error_is_not_retried_as_validation_failure(self):
         judge = Mock(side_effect=PipelineError("模型服务不可用"))
 
