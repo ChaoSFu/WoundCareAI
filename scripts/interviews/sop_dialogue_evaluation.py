@@ -266,6 +266,8 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                     "doctor_validation_retries": len(doctor_retries),
                     "doctor_finish_question_retries": sum(flag["reason"] == "doctor_finish_contains_question"
                                                           for flag in doctor_retries),
+                    "doctor_repeat_question_retries": sum(flag["reason"] == "doctor_repeated_question"
+                                                          for flag in doctor_retries),
                     "doctor_record_flags_count": len(dialogue.get("doctor_record_flags", [])),
                     **assessment,
                     "questions": dialogue["doctor_questions"],

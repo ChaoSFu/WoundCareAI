@@ -133,6 +133,71 @@ class InterviewSopDialogueRuntimeTest(unittest.TestCase):
         self.assertEqual(dialogue["doctor_flags"], [{"code": "doctor_response_retried", "stage": "doctor",
                                                      "reason": "doctor_finish_contains_question"}])
 
+    def test_period_ending_request_to_confirm_cannot_close(self):
+        request = {**self.finish, "text": "其他信息已记录，请确认是否有遗漏或需要更正的地方。"}
+        handoff = {**self.finish, "text": "请您稍候，后续医护会核对是否有遗漏。"}
+        doctor = Mock(side_effect=[request, handoff])
+        patient = Mock(return_value=self.opening)
+
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=1)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["turns"][-1]["text"], handoff["text"])
+        self.assertEqual(dialogue["doctor_flags"][0]["reason"], "doctor_finish_contains_question")
+        patient.assert_called_once()
+
+    def test_third_identical_question_requires_a_repair(self):
+        compound = {"action": "ask", "text": "请问目前有没有用药，或者有没有糖尿病、高血压病史？"}
+        focused = {"action": "ask", "text": "请问您目前在服用药物吗？"}
+        doctor = Mock(side_effect=[compound, compound, compound, focused, self.finish])
+        patient = Mock(side_effect=[self.opening, *[
+            {"text": text, "disclosures": []} for text in ("没有。", "这我说不准。", "目前没有用药。")
+        ]])
+
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=4)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["doctor_questions"], 3)
+        self.assertEqual([turn["text"] for turn in dialogue["turns"] if turn["action"] == "ask"],
+                         [compound["text"], compound["text"], focused["text"]])
+        self.assertEqual(dialogue["doctor_flags"][0]["reason"], "doctor_repeated_question")
+        rejected, correction = [json.loads(call.args[0][1]["content"]) for call in doctor.call_args_list[2:4]]
+        self.assertEqual(correction.pop("response_correction"), {"reason": "doctor_repeated_question"})
+        self.assertEqual(correction, rejected)
+
+    def test_records_flag_shared_short_denial_and_uncertain_anchors_for_review(self):
+        fields = {name: name for name in (
+            "wound.exudate", "wound.odor", "history.diabetes", "history.hypertension", "medication.current",
+        )}
+        entries = [
+            {"field": name, "state": state, "value": value, "scope": "current", "turn_ids": [turn_id]}
+            for name, state, value, turn_id in (
+                ("wound.exudate", "absent", "无渗液", "T003"),
+                ("wound.odor", "absent", "无异味", "T003"),
+                ("history.diabetes", "absent", "否认", "T005"),
+                ("history.hypertension", "declined", "拒答", "T005"),
+                ("medication.current", "uncertain", "待核对", "T005"),
+            )
+        ]
+        doctor = Mock(side_effect=[
+            {"action": "ask", "text": "最近有没有渗液或异味？"},
+            {"action": "ask", "text": "用药情况和既往病史能否确认？"},
+            {**self.finish, "record": {**self.finish["record"], "entries": entries}},
+        ])
+        patient = Mock(side_effect=[self.opening, {"text": "没有。", "disclosures": []},
+                                    {"text": "这我说不准。", "disclosures": []}])
+
+        dialogue = run_dialogue(self.case, fields, None, doctor, patient, max_doctor_turns=3)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["doctor_record"]["entries"], entries)
+        self.assertEqual(dialogue["doctor_record_flags"], [
+            {"code": "record_denial_or_decline_only_anchored_to_uncertainty", "entry": 3},
+            {"code": "record_denial_or_decline_only_anchored_to_uncertainty", "entry": 4},
+            {"code": "record_fields_share_bare_denial", "entry": 1, "turn_id": "T003"},
+            {"code": "record_fields_share_bare_denial", "entry": 2, "turn_id": "T003"},
+        ])
+
     def test_substantive_reply_repeated_after_a_new_question_is_retried(self):
         ask_pain = {"action": "ask", "text": "疼痛在什么时候出现？"}
         doctor = Mock(side_effect=[ask_pain, self.question, self.finish])

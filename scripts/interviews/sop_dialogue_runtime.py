@@ -19,13 +19,16 @@ DOCTOR_SYSTEM = """
 区分本次、其他伤口和以往时段。每次只问一个焦点，避免反复问已确认的信息。
 某事项澄清一次后仍答非所问或说不清，转到其他主题或列为待核对。
 患者明确否认才记为 absent，明确拒答才记为 declined。缺少细节或未得到回答时，将事项保留为待核对。
+同一事项有前后不同的说法时保留各自的范围、时间和证据。区分已经开立、实际发生和计划中的处理。
 侧别、成因等记录为患者已确认的信息，需要引用明确支持它的患者话轮。摘要和记录只写对话或适用既有资料支持的内容。
+已记为 uncertain、unknown 或 conflicting 的信息在摘要中保留不确定性。一个“没有”若回答多个事项组成的问题，先分开核对其指向。
 不提供诊断、处方或治疗建议。
 若材料提供 SOP，参考其中的顺序、补问条件和结束要求。补问步骤没有给出条件时，根据实际回答决定是否使用。
 doctor_budget.remaining_actions 包含本轮动作。finish_only 为 true 时，本轮须返回 finish 并提交记录。
+observed_repetition 表示上一轮澄清后仍出现重复答话。此时把未确认的事项列为待核对，转向其他有必要的主题或收尾。
 若下一问已无法补充或澄清信息，可提前结束，将未核对的事项列入交接。向患者收尾时不提模拟预算。
 每轮只返回 JSON 对象。仅在 finish_only 为 false 且需要继续采集时使用 {"action":"ask","text":"一句自然的话"}。
-finish 的 text 只用于收尾；仍需患者作答的问题使用 ask。
+finish 的 text 用陈述句收尾。请患者现在核对、补充或更正也属于提问，仍需作答时使用 ask。
 结束时用 {"action":"finish","text":"向患者收尾的话","record":{"summary":"本轮核对后的简短病史摘要",
 "entries":[{"field":"采集字段 ID","state":"present|absent|uncertain|unknown|declined|conflicting|not_applicable",
 "value":"原话或忠实概括","scope":"current|other_wound|uncertain","temporal_status":"past|current|planned|unspecified",
@@ -35,12 +38,15 @@ turn_ids 填支持该事实的患者话轮编号。复用适用于当前伤口�
 未问到的事项可以交接，将未决内容和已确认事实分开。
 没有记录项或待核对项时对应数组留空。
 若收到 response_correction，上一版输出未通过校验。按相同对话和预算重新提交本轮的完整 JSON。
+若 reason 为 doctor_repeated_question，请将当前事项拆成单一具体问题，或把未核实的部分交接并转向其他主题。
 """.strip()
 
 PATIENT_SYSTEM = """
 扮演伤口门诊患者，只依据提供的脱敏病例事实，用第一人称说自然、简短的中文。
 value 有时是录音原话，如「没有」或「三年」，须结合字段和 question 理解。保留事实的肯定、否定、不确定、
 拒答、范围和时间。区别已有的处理和未来计划，其他伤口和本次伤口。不要添加病例中没有的事实、诊断或细节。
+用第一人称说自己的经历。转述医护建议或他人陈述时，明确是谁说的，并保留其建议或转述的性质。
+只在当前问题与该陈述有关时转述。缺少当前所问的信息时，如实说不清楚。
 opening 阶段只可从 disclosure 为 opening 的事实中主动说明就诊目的或问题。若没有允许开场说出的事实，只打招呼。
 reply 阶段根据医生实际问句回答，只有当医生问到某个事实或明确就该事实求核对时才说出相关 on_request 事实。
 若事实提供 responses，首次回答该主题时使用 first，之后按实际问句使用 detail 或 clarify。opening 版本只在开场使用。
@@ -61,10 +67,15 @@ STATES = {"present", "absent", "uncertain", "unknown", "declined", "conflicting"
 SCOPES = {"current", "other_wound", "uncertain"}
 TEMPORAL_STATES = {"past", "current", "planned", "unspecified"}
 QUOTED_TEXT = re.compile(r'''“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<!\w)'[^']*'(?!\w)''')
+CLOSING_RESPONSE_REQUEST = re.compile(
+    r"(?:^|[。！？；，,.!?;\n])\s*(?:请问|(?:请|麻烦)(?:您|你)?(?:再|先|帮忙)?"
+    r"(?:确认|核对|更正|补充|回答|告诉我|说明)|(?:您|你)(?:看)?(?:有没有|是否|能否|能不能))"
+)
 REPLY_UNCERTAINTY = re.compile(
     r"(?:(?:这个|那个)(?:情况)?|这|具体情况)?我?(?:也|真的?)?"
     r"(?:不(?:太)?(?:清楚|知道|了解|记得)|说不准|说不好|记不清)(?:了|呢|呀|啊)?"
 )
+BARE_DENIALS = {"没有", "没", "无", "不是", "否", "没有的"}
 
 
 class InvalidModelOutput(ValueError):
@@ -163,7 +174,8 @@ def _validate_doctor(response: Any) -> tuple[str, str, dict | None]:
         return action, text, None
     if action != "finish" or set(response) != {"action", "text", "record"}:
         raise InvalidModelOutput("doctor_action_shape")
-    if re.search(r"[?？]", QUOTED_TEXT.sub("", text)):
+    closing = QUOTED_TEXT.sub("", text)
+    if re.search(r"[?？]", closing) or CLOSING_RESPONSE_REQUEST.search(closing):
         raise InvalidModelOutput("doctor_finish_contains_question")
     record = response["record"]
     if (not isinstance(record, dict) or set(record) != {"summary", "entries", "handoff"}
@@ -188,19 +200,42 @@ def _validate_doctor(response: Any) -> tuple[str, str, dict | None]:
     return action, text, record
 
 
+def _validate_doctor_turn(response: Any, turns: list[dict], finish_only: bool) -> tuple[str, str, dict | None]:
+    action, text, record = _validate_doctor(response)
+    if action == "ask" and not finish_only and len(turns) >= 5:
+        question = _comparison_text(text)
+        if all(turn["action"] == "ask" and _comparison_text(turn["text"]) == question
+               for turn in turns[-4:-1:2]):
+            raise InvalidModelOutput("doctor_repeated_question")
+    return action, text, record
+
+
 def _record_flags(record: dict, fields: dict[str, str], turns: list[dict], chart: list[dict]) -> list[dict]:
-    patient_turns = {turn["turn_id"] for turn in turns if turn["role"] == "patient"}
+    patient_text = {turn["turn_id"]: turn["text"] for turn in turns if turn["role"] == "patient"}
+    patient_turns = patient_text.keys()
     chart_by_id = {entry["chart_id"]: entry for entry in chart}
     flags = []
+    short_denials = {}
     for index, entry in enumerate(record["entries"], 1):
         if entry["field"] not in fields:
             flags.append({"code": "record_field_unknown", "entry": index})
         references = set(entry["turn_ids"])
         if not references or not references <= patient_turns | chart_by_id.keys():
             flags.append({"code": "record_patient_anchor_missing_or_invalid", "entry": index})
+        if (entry["state"] in {"absent", "declined"} and references and references <= patient_turns
+                and all(REPLY_UNCERTAINTY.fullmatch(_comparison_text(patient_text[cited])) for cited in references)):
+            flags.append({"code": "record_denial_or_decline_only_anchored_to_uncertainty", "entry": index})
+        if entry["state"] == "absent" and len(references) == 1:
+            cited, = references
+            if cited in patient_text and _comparison_text(patient_text[cited]) in BARE_DENIALS:
+                short_denials.setdefault(cited, []).append((index, entry["field"]))
         if any(chart_by_id[cited]["field"] != entry["field"] or not chart_by_id[cited]["applicable_to_current_visit"]
                for cited in references & chart_by_id.keys()):
             flags.append({"code": "record_chart_anchor_mismatch", "entry": index})
+    for cited, entries in short_denials.items():
+        if len({field for _, field in entries}) > 1:
+            flags.extend({"code": "record_fields_share_bare_denial", "entry": index, "turn_id": cited}
+                         for index, _ in entries)
     for index, item in enumerate(record["handoff"], 1):
         if not set(item["turn_ids"]) <= patient_turns | chart_by_id.keys():
             flags.append({"code": "handoff_patient_anchor_invalid", "entry": index})
@@ -232,7 +267,7 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
         turns.append({"turn_id": f"T{len(turns) + 1:03d}", "role": role,
                       "action": action, "text": text, **metadata})
 
-    def patient_turn(phase: str, visible_facts: list[dict], supplied: dict | None = None) -> None:
+    def patient_turn(phase: str, visible_facts: list[dict], supplied: dict | None = None) -> bool:
         payload = {
             "phase": phase, "facts": visible_facts, "dialogue": _dialogue(turns),
         }
@@ -251,6 +286,7 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
             correction = {**payload, "response_correction": {"reason": reason}}
             response = patient_chat(_messages(PATIENT_SYSTEM, correction))
             text, disclosures, rejected = _validate_patient(response, allowed_facts)
+        persist_reason = None
         repeated = _repeated_patient_reply(turns, text)
         if repeated:
             persist_reason = "schema_retry_used"
@@ -273,10 +309,12 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
         actor_flags.extend({"code": "patient_disclosure_discarded", "stage": patient_stage, "reason": reason}
                            for reason in rejected)
         append("patient", phase, text, disclosures=disclosures)
+        return persist_reason is not None
 
     stage = "patient_opening"
     try:
         patient_turn("opening", opening_facts, opening_response)
+        consecutive_repeats = 0
         for remaining in range(max_doctor_turns, 0, -1):
             stage = "doctor"
             finish_only = remaining == 1
@@ -284,17 +322,22 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                 "fields": field_labels, "dialogue": _dialogue(turns),
                 "doctor_budget": {"remaining_actions": remaining, "finish_only": finish_only},
             }
+            if consecutive_repeats:
+                payload["observed_repetition"] = {"reply_turn_id": turns[-1]["turn_id"],
+                                                  "consecutive_count": consecutive_repeats}
             if shared_chart:
                 payload["initial_chart"] = shared_chart
             if instructions is not None:
                 payload["sop"] = instructions
             try:
-                action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, payload)))
+                action, text, record = _validate_doctor_turn(doctor_chat(_messages(DOCTOR_SYSTEM, payload)),
+                                                             turns, finish_only)
             except (InvalidModelOutput, LLMOutputError) as exc:
                 reason = "llm_output_error" if isinstance(exc, LLMOutputError) else str(exc)
                 doctor_flags.append({"code": "doctor_response_retried", "stage": stage, "reason": reason})
                 correction = {**payload, "response_correction": {"reason": reason}}
-                action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, correction)))
+                action, text, record = _validate_doctor_turn(doctor_chat(_messages(DOCTOR_SYSTEM, correction)),
+                                                             turns, finish_only)
             if finish_only and action == "ask":
                 break
             append("doctor", action, text)
@@ -304,7 +347,7 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                 stop_reason = "budget_forced_close" if finish_only else "doctor_finished"
                 break
             stage = "patient_reply"
-            patient_turn("reply", profile)
+            consecutive_repeats = consecutive_repeats + 1 if patient_turn("reply", profile) else 0
     except InvalidModelOutput as exc:
         status, stop_reason, failure_stage = "failed", str(exc), stage
         if stage.startswith("patient_"):
