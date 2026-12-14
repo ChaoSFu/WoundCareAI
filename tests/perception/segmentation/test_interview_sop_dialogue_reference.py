@@ -4,8 +4,13 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from scripts.interviews.sop_dialogue_reference import apply_reference_review, export_reference_review
+from scripts.interviews.sop_dialogue_reference import (
+    apply_reference_review,
+    complete_reference_review,
+    export_reference_review,
+)
 
 
 def fact(identifier, *, scorable=True):
@@ -68,6 +73,41 @@ class InterviewSopDialogueReferenceTest(unittest.TestCase):
         self.modify(lambda rows: rows[2].update(decision="core"))
         with self.assertRaisesRegex(ValueError, "不能作为核心评分项"):
             apply_reference_review(self.path, self.cases)
+
+    def test_terminal_review_resumes_saved_decisions_and_rejects_ineligible_core(self):
+        selected = self.cases[:1]
+        with patch("builtins.input", side_effect=["core", "q"]), patch("builtins.print"):
+            self.assertFalse(complete_reference_review(self.path, selected, "R01"))
+
+        with self.path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([(row["decision"], row["reviewer"]) for row in rows],
+                         [("core", "R01"), ("", ""), ("", ""), ("", "")])
+
+        with patch("builtins.input", side_effect=["context", "core", "remove"]) as prompt, patch("builtins.print"):
+            self.assertTrue(complete_reference_review(self.path, selected, "R02"))
+        self.assertEqual(prompt.call_count, 3)
+        reviewed, = apply_reference_review(self.path, selected)
+        self.assertEqual(reviewed["reference_review"]["decisions"], [
+            {"fact_id": "keep", "decision": "core", "reviewer": "R01"},
+            {"fact_id": "ask", "decision": "context", "reviewer": "R02"},
+            {"fact_id": "remove", "decision": "remove", "reviewer": "R02"},
+        ])
+
+    def test_terminal_review_preserves_all_rows_when_input_ends_before_selection(self):
+        original = self.path.read_bytes()
+        with patch("builtins.input", side_effect=EOFError), patch("builtins.print"):
+            self.assertFalse(complete_reference_review(self.path, self.cases, "R01"))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_terminal_review_rejects_changed_facts_before_prompting(self):
+        self.modify(lambda rows: rows[2].update(reference_value="改写原话", decision=""))
+        original = self.path.read_bytes()
+        with patch("builtins.input") as prompt, patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "原始列已改动"):
+                complete_reference_review(self.path, self.cases, "R01")
+        prompt.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
 
 
 if __name__ == "__main__":

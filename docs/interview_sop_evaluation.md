@@ -117,6 +117,8 @@ cd /data/code/WoundCareAI
 
 `case_packet.json` 含证据链接，`reference_review.csv` 为本机审核表。审阅原脱敏录音事实后，把直接可证实且对该病例重要的事实填 `core`，可用于演员背景的事实填 `context`，需要移出角色材料的事实填 `remove`。候选事实均需填写决定和审核人编号。对于转写或抽取遗漏，先核对原稿并保存修订后的参考事实。录音缺失的事实留给独立标准化病例验证。审核表、话轮和证据位于项目受控目录。
 
+也可用 `sop_dialogue_evaluation.py review-reference --case-packet <病例包> --reference-review <已有审核表> --reviewer <实际审核人代号>` 在终端逐条填写。可重复指定 `--case-id` 只审核选中病例。每条决定立即保存，输入 `q` 暂停，重新运行会继续填写待审核条目。
+
 ```bash
 /data/conda_envs/envs/wound-asr/bin/python scripts/interviews/sop_dialogue_evaluation.py run \
   --case-packet data/processed/interviews/sop_evaluation/dialogue_case_smoke/case_packet.json \

@@ -22,7 +22,11 @@ if str(ROOT) not in sys.path:
 from scripts.interviews.offline_sop_pipeline import PipelineError, batch_root, local_chat, secure_write
 from scripts.interviews.sop_dialogue_analysis import DIAGNOSTIC_COLUMNS, compare_arms, write_run_metrics_csv
 from scripts.interviews.sop_dialogue_cases import compile_case, load_approved_encounters
-from scripts.interviews.sop_dialogue_reference import apply_reference_review, export_reference_review
+from scripts.interviews.sop_dialogue_reference import (
+    apply_reference_review,
+    complete_reference_review,
+    export_reference_review,
+)
 from scripts.interviews.sop_dialogue_runtime import run_dialogue
 from scripts.interviews.sop_dialogue_scoring import score_dialogue
 from scripts.interviews.sop_dialogue_standardized import prepare_standardized_packet
@@ -422,6 +426,16 @@ def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", required=True, type=Path, help="新的输出目录。")
 
 
+def _select_cases(cases: list[dict], case_ids: list[str] | None) -> list[dict]:
+    if not case_ids:
+        return cases
+    requested = set(case_ids)
+    invalid = requested - {case["case_id"] for case in cases}
+    if invalid:
+        raise ValueError(f"病例包缺少 {len(invalid)} 个指定病例。")
+    return [case for case in cases if case["case_id"] in requested]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -449,6 +463,11 @@ def main() -> None:
     run.add_argument("--max-turns", type=int, default=22, help="医生动作上限，最后一次保留给收尾。")
     run.add_argument("--order-seed", type=int, default=20261213)
     run.add_argument("--resume", action="store_true", help="按原计划续跑，保留已完成和失败场次。")
+    review = subparsers.add_parser("review-reference", help="逐条填写已有事实审核表，无需调用模型。")
+    review.add_argument("--case-packet", type=Path, required=True)
+    review.add_argument("--reference-review", type=Path, required=True, help="已有参考事实审核表。")
+    review.add_argument("--reviewer", required=True, help="实际审核人代号。")
+    review.add_argument("--case-id", action="append", help="可重复。只填写选中的问诊病例。")
     rescore = subparsers.add_parser("rescore", help="复评已保存的对话。")
     rescore.add_argument("--report-dir", type=Path, required=True)
     rescore.add_argument("--out", type=Path, required=True)
@@ -469,6 +488,19 @@ def main() -> None:
         chat(model, 128, base_url)([{"role": "user", "content": '仅返回 JSON 对象 {"ready":true}。'}])
 
     try:
+        if args.command == "review-reference":
+            packet, _ = read_frozen(args.case_packet)
+            if packet.get("schema") != CASE_SCHEMA:
+                raise ValueError("参考病例包格式不匹配。")
+            cases = _select_cases(packet["cases"], args.case_id)
+            if not cases:
+                raise ValueError("参考病例包没有选中的病例。")
+            if not complete_reference_review(args.reference_review, cases, args.reviewer):
+                print("审核已暂停，先前填写的决定已保存。", flush=True)
+                sys.exit(1)
+            apply_reference_review(args.reference_review, cases)
+            print("所选病例的审核表已通过复评校验。", flush=True)
+            return
         if args.command == "rescore":
             plan, _ = read_frozen(args.report_dir / "run_plan.json")
             setup = plan["setup"]
@@ -514,13 +546,7 @@ def main() -> None:
         packet, hashes["case_packet.json"] = read_frozen(args.case_packet)
         if packet.get("schema") != CASE_SCHEMA or packet.get("comparison_input_sha256") != input_hash:
             raise ValueError("参考病例包与当前比较材料不匹配。")
-        cases = packet["cases"]
-        if args.case_id:
-            invalid = set(args.case_id) - {case["case_id"] for case in cases}
-            if invalid:
-                raise ValueError(f"病例包缺少 {len(invalid)} 个指定病例。")
-            cases = [case for case in cases if case["case_id"] in args.case_id]
-        cases = cases[:args.limit]
+        cases = _select_cases(packet["cases"], args.case_id)[:args.limit]
         status = packet.get("review_status")
         speaker_role_status = packet.get("speaker_role_status")
         if status == "model_inferred_speakers_engineering_trial":
