@@ -148,22 +148,84 @@ class InterviewSopDialogueRuntimeTest(unittest.TestCase):
 
     def test_third_identical_question_requires_a_repair(self):
         compound = {"action": "ask", "text": "请问目前有没有用药，或者有没有糖尿病、高血压病史？"}
-        focused = {"action": "ask", "text": "请问您目前在服用药物吗？"}
-        doctor = Mock(side_effect=[compound, compound, compound, focused, self.finish])
+        new_topic = {"action": "ask", "text": "请问这个伤口出现多久了？"}
+        doctor = Mock(side_effect=[compound, compound, compound, new_topic, self.finish])
         patient = Mock(side_effect=[self.opening, *[
-            {"text": text, "disclosures": []} for text in ("没有。", "这我说不准。", "目前没有用药。")
+            {"text": text, "disclosures": []} for text in ("没有。", "这我说不准。", "前天出现的。")
         ]])
 
         dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=4)
 
         self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["stop_reason"], "budget_forced_close")
         self.assertEqual(dialogue["doctor_questions"], 3)
         self.assertEqual([turn["text"] for turn in dialogue["turns"] if turn["action"] == "ask"],
-                         [compound["text"], compound["text"], focused["text"]])
-        self.assertEqual(dialogue["doctor_flags"][0]["reason"], "doctor_repeated_question")
-        rejected, correction = [json.loads(call.args[0][1]["content"]) for call in doctor.call_args_list[2:4]]
+                         [compound["text"], compound["text"], new_topic["text"]])
+        self.assertEqual(dialogue["doctor_flags"], [
+            {"code": "doctor_response_retried", "stage": "doctor", "reason": "doctor_repeated_question"},
+            {"code": "doctor_repeat_replanned", "stage": "doctor", "turn_id": "T006", "blocked_turn_id": "T004"},
+        ])
+        rejected_call, replan_call = [call.args[0] for call in doctor.call_args_list[2:4]]
+        rejected, correction = [json.loads(call[1]["content"]) for call in (rejected_call, replan_call)]
+        self.assertNotEqual(rejected_call[0], replan_call[0])
         self.assertEqual(correction.pop("response_correction"), {"reason": "doctor_repeated_question"})
+        self.assertEqual(correction.pop("blocked_question"), {"turn_id": "T004", "text": compound["text"]})
         self.assertEqual(correction, rejected)
+
+    def test_repeated_question_recovery_closes_with_preserved_evidence(self):
+        entries = [{"field": "wound.onset", "state": "present", "scope": "current",
+                    "value": "前天", "turn_ids": ["T003"]}]
+        finish = {**self.finish, "record": {**self.finish["record"], "summary": "伤口前天出现。", "entries": entries}}
+        for replan_reply, close_reason in ((finish, None), (self.question, "doctor_repeated_question"),
+                                           (LLMOutputError("invalid JSON"), "llm_output_error")):
+            with self.subTest(close_reason=close_reason):
+                replies = [self.question] * 3 + [replan_reply]
+                if close_reason:
+                    replies.append(finish)
+                doctor = Mock(side_effect=replies)
+                patient = Mock(side_effect=[self.opening, {"text": "前天。", "disclosures": []},
+                                            {"text": "说不准。", "disclosures": []}])
+
+                dialogue = run_dialogue(self.case, {"wound.onset": "出现时间"}, None, doctor, patient,
+                                        max_doctor_turns=4)
+
+                self.assertEqual(dialogue["status"], "completed")
+                self.assertEqual(dialogue["stop_reason"], "repeat_guard_close")
+                self.assertEqual(dialogue["doctor_questions"], 2)
+                self.assertEqual(dialogue["doctor_record"], finish["record"])
+                self.assertEqual(dialogue["doctor_record_flags"], [])
+                self.assertEqual(patient.call_count, 3)
+                self.assertEqual(doctor.call_count, len(replies))
+                if close_reason:
+                    self.assertEqual(dialogue["doctor_flags"][-1], {
+                        "code": "doctor_repeat_close_requested", "stage": "doctor", "reason": close_reason,
+                        "blocked_turn_id": "T004",
+                    })
+                    replan, close = [call.args[0] for call in doctor.call_args_list[-2:]]
+                    self.assertNotEqual(replan[0], close[0])
+                    replan_payload, close_payload = [json.loads(call[1]["content"]) for call in (replan, close)]
+                    self.assertEqual(close_payload["doctor_budget"], {"remaining_actions": 2, "finish_only": True})
+                    self.assertEqual(close_payload["dialogue"], replan_payload["dialogue"])
+                    self.assertNotIn("facts", close_payload)
+
+    def test_repeated_question_with_invalid_close_keeps_partial_dialogue(self):
+        for closing in (self.question, {"action": "finish"}, PipelineError("unreachable")):
+            with self.subTest(closing=closing):
+                doctor = Mock(side_effect=[self.question] * 4 + [closing])
+                patient = Mock(side_effect=[self.opening] * 3)
+
+                dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=4)
+
+                self.assertEqual(dialogue["status"], "failed")
+                stop_reason = ("model_call_failed_PipelineError" if isinstance(closing, PipelineError)
+                               else "doctor_repeat_close_failed")
+                self.assertEqual(dialogue["stop_reason"], stop_reason)
+                self.assertEqual(dialogue["failure_stage"], "doctor")
+                self.assertEqual(dialogue["doctor_questions"], 2)
+                self.assertEqual(dialogue["turns"][-1]["action"], "reply")
+                self.assertIsNone(dialogue["doctor_record"])
+                self.assertEqual(doctor.call_count, 5)
+                self.assertEqual(patient.call_count, 3)
 
     def test_records_flag_shared_short_denial_and_uncertain_anchors_for_review(self):
         fields = {name: name for name in (

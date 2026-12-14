@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts.interviews.sop_dialogue_adjudication import export_blind_review
-from scripts.interviews.sop_dialogue_evaluation import run_experiment, run_paired, study_arms
+from scripts.interviews.sop_dialogue_evaluation import run_experiment, run_paired, study_arms, summarize
 from scripts.interviews.sop_dialogue_runtime import run_dialogue
 from scripts.interviews.sop_dialogue_scoring import DialogueScoringError, score_dialogue
 
@@ -108,6 +108,19 @@ class InterviewSopDialogueEvaluationTest(unittest.TestCase):
 
         with self.assertRaises(DialogueScoringError):
             score_dialogue(self.case, dialogue, bad_judge)
+
+    def test_repeat_guard_finishes_are_counted_separately(self):
+        row = {"status": "completed", "stop_reason": "repeat_guard_close", "questions": 2,
+               "scoring_failure": False, "doctor_repeat_close_attempts": 1,
+               "measures": {"capture_rate": 0.5, "record_rate": 0.5,
+                            "patient_unsupported": 0, "summary_unsupported": 0}}
+        report = summarize([row])
+        self.assertEqual(report["dialogues_completed"], 1)
+        self.assertEqual(report["completed_and_scored"], 1)
+        self.assertEqual(report["repeat_guard_finishes"], 1)
+        self.assertEqual(report["natural_finishes"], 0)
+        self.assertEqual(report["budget_finishes"], 0)
+        self.assertEqual(report["doctor_repeat_close_attempts"], 1)
 
     def test_study_shares_opening_and_removes_only_conditions(self):
         draft = {**self.draft, "steps": [{"id": "follow", "kind": "detail", "prompts": {"wound.pain": "哪里疼？"},

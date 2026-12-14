@@ -38,7 +38,17 @@ turn_ids 填支持该事实的患者话轮编号。复用适用于当前伤口�
 未问到的事项可以交接，将未决内容和已确认事实分开。
 没有记录项或待核对项时对应数组留空。
 若收到 response_correction，上一版输出未通过校验。按相同对话和预算重新提交本轮的完整 JSON。
-若 reason 为 doctor_repeated_question，请将当前事项拆成单一具体问题，或把未核实的部分交接并转向其他主题。
+""".strip()
+
+DOCTOR_REPEAT_REPLAN = """
+本轮是重复问句后的改问。blocked_question 是刚才已经问过两次的问题。将其中仍未核实的事项留待交接。
+下一问必须换到对话中尚未核实的其他主题，只问一个焦点。不要改写或拆分 blocked_question 后继续问。
+若没有合适的新问题，直接按 finish 格式提交已有信息和待核对事项。只返回完整 JSON。
+""".strip()
+
+DOCTOR_REPEAT_FINISH = """
+改问未通过校验，本轮只收尾。返回 action 为 finish 的完整 JSON，包含收尾话术和结构化记录。
+记录只依据已有对话和适用既有资料，明确区分已确认事实和待核对事项。收尾话术用陈述句，不再向患者提问。
 """.strip()
 
 PATIENT_SYSTEM = """
@@ -210,6 +220,30 @@ def _validate_doctor_turn(response: Any, turns: list[dict], finish_only: bool) -
     return action, text, record
 
 
+def _replan_repeated_question(doctor_chat: Chat, correction: dict, turns: list[dict],
+                             doctor_flags: list[dict]) -> tuple[str, str, dict | None]:
+    try:
+        reply = doctor_chat(_messages(f"{DOCTOR_SYSTEM}\n\n{DOCTOR_REPEAT_REPLAN}", correction))
+        return _validate_doctor_turn(reply, turns, finish_only=False)
+    except (InvalidModelOutput, LLMOutputError) as exc:
+        reason = "llm_output_error" if isinstance(exc, LLMOutputError) else str(exc)
+        doctor_flags.append({"code": "doctor_repeat_close_requested", "stage": "doctor", "reason": reason,
+                             "blocked_turn_id": correction["blocked_question"]["turn_id"]})
+
+    closing = {**correction, "doctor_budget": {**correction["doctor_budget"], "finish_only": True},
+               "response_correction": {"reason": "doctor_repeat_close_requested"}}
+    try:
+        reply = doctor_chat(_messages(f"{DOCTOR_SYSTEM}\n\n{DOCTOR_REPEAT_FINISH}", closing))
+        result = _validate_doctor(reply)
+        if result[0] != "finish":
+            raise InvalidModelOutput("doctor_repeat_close_requires_finish")
+    except (InvalidModelOutput, LLMOutputError) as exc:
+        reason = "llm_output_error" if isinstance(exc, LLMOutputError) else str(exc)
+        doctor_flags.append({"code": "doctor_repeat_close_rejected", "stage": "doctor", "reason": reason})
+        raise InvalidModelOutput("doctor_repeat_close_failed") from exc
+    return result
+
+
 def _record_flags(record: dict, fields: dict[str, str], turns: list[dict], chart: list[dict]) -> list[dict]:
     patient_text = {turn["turn_id"]: turn["text"] for turn in turns if turn["role"] == "patient"}
     patient_turns = patient_text.keys()
@@ -329,6 +363,7 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                 payload["initial_chart"] = shared_chart
             if instructions is not None:
                 payload["sop"] = instructions
+            blocked_question = None
             try:
                 action, text, record = _validate_doctor_turn(doctor_chat(_messages(DOCTOR_SYSTEM, payload)),
                                                              turns, finish_only)
@@ -336,16 +371,27 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                 reason = "llm_output_error" if isinstance(exc, LLMOutputError) else str(exc)
                 doctor_flags.append({"code": "doctor_response_retried", "stage": stage, "reason": reason})
                 correction = {**payload, "response_correction": {"reason": reason}}
-                action, text, record = _validate_doctor_turn(doctor_chat(_messages(DOCTOR_SYSTEM, correction)),
-                                                             turns, finish_only)
+                if reason == "doctor_repeated_question":
+                    blocked_question = {key: turns[-2][key] for key in ("turn_id", "text")}
+                    correction["blocked_question"] = blocked_question
+                    action, text, record = _replan_repeated_question(doctor_chat, correction, turns, doctor_flags)
+                else:
+                    action, text, record = _validate_doctor_turn(doctor_chat(_messages(DOCTOR_SYSTEM, correction)),
+                                                                 turns, finish_only)
             if finish_only and action == "ask":
                 break
             append("doctor", action, text)
             if action == "finish":
                 record_flags = _record_flags(record, field_labels, turns, chart)
                 status = "completed"
-                stop_reason = "budget_forced_close" if finish_only else "doctor_finished"
+                if blocked_question:
+                    stop_reason = "repeat_guard_close"
+                else:
+                    stop_reason = "budget_forced_close" if finish_only else "doctor_finished"
                 break
+            if blocked_question:
+                doctor_flags.append({"code": "doctor_repeat_replanned", "stage": stage,
+                                     "turn_id": turns[-1]["turn_id"], "blocked_turn_id": blocked_question["turn_id"]})
             stage = "patient_reply"
             consecutive_repeats = consecutive_repeats + 1 if patient_turn("reply", profile) else 0
     except InvalidModelOutput as exc:

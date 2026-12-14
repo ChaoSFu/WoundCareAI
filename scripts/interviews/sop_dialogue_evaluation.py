@@ -75,6 +75,7 @@ def summarize(rows: list[dict]) -> dict:
         "dialogues_completed": sum(row["status"] == "completed" for row in attempted),
         "natural_finishes": sum(row.get("stop_reason") == "doctor_finished" for row in attempted),
         "budget_finishes": sum(row.get("stop_reason") == "budget_forced_close" for row in attempted),
+        "repeat_guard_finishes": sum(row.get("stop_reason") == "repeat_guard_close" for row in attempted),
         "completed_and_scored": sum(row["status"] == "completed" and row["measures"]["capture_rate"] is not None
                                     for row in scored),
         "scored": len(capture), "capture_rate": mean(capture) if capture else None,
@@ -144,14 +145,15 @@ def save_report(output: Path, report: dict) -> None:
     state = "全部场次已记录" if report["phase"] == "finished" else "试验进行中或尚有场次未运行"
     lines = ["# 双模型问诊对照评估", "", state, note, reference_note,
              denominator + " 对话采集、医生最终记录和患者模拟偏差分别记录。", "",
-             "| 条件 | 计划 | 已尝试 | 自然收尾 | 到限收尾 | 可评分 | 完成且可评分 | 对话覆盖 | 记录覆盖 | 提问中位数 | 患者偏离场次 | 总结无据陈述 |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| 条件 | 计划 | 已尝试 | 自然收尾 | 到限收尾 | 循环收尾 | 可评分 | 完成且可评分 | 对话覆盖 | 记录覆盖 | 提问中位数 | 患者偏离场次 | 总结无据陈述 |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     if rescore := report.get("rescore"):
         lines[3:3] = [f"已保存对话复评 · 尝试 {rescore['attempted']} 场 · 通过 {rescore['scored']} 场。"]
     for arm, metrics in report["arms"].items():
         questions = "—" if metrics["median_questions"] is None else str(metrics["median_questions"])
         lines.append(f"| {ARM_LABELS[arm]} | {metrics['planned']} | {metrics['attempts']} | "
-                     f"{metrics['natural_finishes']} | {metrics['budget_finishes']} | {metrics['scored']} | "
+                     f"{metrics['natural_finishes']} | {metrics['budget_finishes']} | "
+                     f"{metrics['repeat_guard_finishes']} | {metrics['scored']} | "
                      f"{metrics['completed_and_scored']} | "
                      f"{rate(metrics['capture_rate'])} | {rate(metrics['record_rate'])} | "
                      f"{questions} | {metrics['patient_deviation_runs']} | {metrics['summary_unsupported']} |")
@@ -254,8 +256,8 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                                                  {key: turns[0][key] for key in ("text", "disclosures")})
                 scoring, scoring_error, assessment = assess_dialogue(case, dialogue, chats["judge"])
                 actor_codes = Counter(flag["code"] for flag in dialogue["actor_flags"])
-                doctor_retries = [flag for flag in dialogue.get("doctor_flags", [])
-                                  if flag["code"] == "doctor_response_retried"]
+                doctor_flags = dialogue.get("doctor_flags", [])
+                doctor_retries = [flag for flag in doctor_flags if flag["code"] == "doctor_response_retried"]
                 row = {
                     "case": case_number, "repeat": repeat, "arm": arm, "status": dialogue["status"],
                     "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue["failure_stage"],
@@ -268,6 +270,10 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                                                           for flag in doctor_retries),
                     "doctor_repeat_question_retries": sum(flag["reason"] == "doctor_repeated_question"
                                                           for flag in doctor_retries),
+                    "doctor_repeat_replan_questions": sum(flag["code"] == "doctor_repeat_replanned"
+                                                           for flag in doctor_flags),
+                    "doctor_repeat_close_attempts": sum(flag["code"] == "doctor_repeat_close_requested"
+                                                         for flag in doctor_flags),
                     "doctor_record_flags_count": len(dialogue.get("doctor_record_flags", [])),
                     **assessment,
                     "questions": dialogue["doctor_questions"],
