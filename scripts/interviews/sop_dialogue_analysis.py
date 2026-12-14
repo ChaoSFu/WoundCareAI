@@ -14,9 +14,12 @@ from scripts.interviews.offline_sop_pipeline import secure_write
 
 
 MEASURES = ("capture_rate", "record_rate")
-RUN_NUMBERS = ("case", "repeat", "scoring_failure", "questions", "run_seconds",
-               "patient_validation_retries", "judge_validation_retries", "judge_record_repairs",
-               "patient_disclosures_discarded", "doctor_validation_retries")
+DIAGNOSTIC_COLUMNS = (
+    "patient_validation_retries", "judge_validation_retries", "judge_record_repairs",
+    "patient_disclosures_discarded", "doctor_validation_retries", "patient_repeat_retries",
+    "patient_repeat_persisted", "doctor_finish_question_retries", "doctor_record_flags_count",
+)
+RUN_NUMBERS = ("case", "repeat", "scoring_failure", "questions", "run_seconds", *DIAGNOSTIC_COLUMNS)
 RUN_CODES = ("arm", "status", "stop_reason", "failure_stage")
 RUN_COLUMNS = ("case", "repeat", "arm", "status", "scoring_failure", "questions", "run_seconds")
 MEASURE_COLUMNS = (
@@ -141,8 +144,7 @@ def write_run_metrics_csv(path: Path, rows: list[dict]) -> None:
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=[
         *RUN_COLUMNS, *MEASURE_COLUMNS, "stop_reason", "failure_stage",
-        "patient_validation_retries", "judge_validation_retries", "judge_record_repairs",
-        "patient_disclosures_discarded", "doctor_validation_retries",
+        *DIAGNOSTIC_COLUMNS,
     ])
     writer.writeheader()
     for row in rows:

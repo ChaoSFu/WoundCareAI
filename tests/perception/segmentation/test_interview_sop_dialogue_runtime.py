@@ -117,3 +117,77 @@ class InterviewSopDialogueRuntimeTest(unittest.TestCase):
         self.assertEqual(dialogue["status"], "failed")
         self.assertEqual(dialogue["stop_reason"], "model_call_failed_PipelineError")
         self.assertEqual(dialogue["doctor_flags"], [])
+
+    def test_an_unanswered_question_must_be_an_ask_but_a_quotation_can_close(self):
+        ambiguous = {**self.finish, "text": "我先记下来。这个伤口具体是什么时候出现的？"}
+        quoted = {**self.finish, "text": "您提到‘这个伤口何时开始的？’，我会把这一项留待核对。"}
+        doctor = Mock(side_effect=[ambiguous, self.question, quoted])
+        patient = Mock(side_effect=[self.opening, {"text": "说不准。", "disclosures": []}])
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=3)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["stop_reason"], "doctor_finished")
+        self.assertEqual([turn["text"] for turn in dialogue["turns"]], [
+            self.opening["text"], self.question["text"], "说不准。", quoted["text"],
+        ])
+        self.assertEqual(dialogue["doctor_flags"], [{"code": "doctor_response_retried", "stage": "doctor",
+                                                     "reason": "doctor_finish_contains_question"}])
+
+    def test_substantive_reply_repeated_after_a_new_question_is_retried(self):
+        ask_pain = {"action": "ask", "text": "疼痛在什么时候出现？"}
+        doctor = Mock(side_effect=[ask_pain, self.question, self.finish])
+        patient = Mock(side_effect=[self.opening, {"text": "疼了差不多一周。", "disclosures": []},
+                                    {"text": "疼了差不多一周！", "disclosures": []},
+                                    {"text": "具体时间我记不清了。", "disclosures": []}])
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=3)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["doctor_questions"], 2)
+        self.assertEqual(dialogue["turns"][-2]["text"], "具体时间我记不清了。")
+        original, correction = [json.loads(call.args[0][1]["content"]) for call in patient.call_args_list[2:]]
+        self.assertEqual(correction.pop("response_correction"), {"reason": "substantive_repeat_after_distinct_ask"})
+        self.assertEqual(correction, original)
+        self.assertEqual(dialogue["actor_flags"], [{"code": "patient_repeat_retried", "stage": "patient_reply",
+                                                    "reason": "substantive_repeat_after_distinct_ask"}])
+
+    def test_an_ineffective_repeat_retry_keeps_valid_response(self):
+        ask_pain = {"action": "ask", "text": "疼痛在什么时候出现？"}
+        repeat = {"text": "走路的时候伤口有点疼。", "disclosures": [{"fact_id": "F1", "quote": "伤口有点疼"}]}
+        for retried, reason in (({**repeat, "disclosures": []}, "repeat_retained"),
+                                (LLMOutputError("unusable response"), "repeat_repair_failed")):
+            with self.subTest(reason=reason):
+                doctor = Mock(side_effect=[ask_pain, self.question, self.finish])
+                patient = Mock(side_effect=[self.opening, repeat, repeat, retried])
+                dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=3)
+
+                self.assertEqual(dialogue["status"], "completed")
+                self.assertEqual(dialogue["turns"][-2]["text"], repeat["text"])
+                self.assertEqual(dialogue["turns"][-2]["disclosures"], repeat["disclosures"])
+                self.assertEqual(dialogue["actor_flags"][-1], {"code": "patient_repeat_persisted", "stage": "patient_reply",
+                                                               "reason": reason})
+
+    def test_repeat_detection_keeps_short_uncertain_or_same_question_replies(self):
+        question = {"action": "ask", "text": "疼痛在什么时候出现？"}
+        for text, second in (("没有。", self.question), ("这个情况我也不太清楚。", self.question),
+                             ("走路的时候伤口有点疼。", {**question, "text": "疼痛在什么时候出现?"})):
+            with self.subTest(text=text):
+                doctor = Mock(side_effect=[question, second, self.finish])
+                response = {"text": text, "disclosures": []}
+                patient = Mock(side_effect=[self.opening, response, response])
+                dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=3)
+
+                self.assertEqual(dialogue["status"], "completed")
+                self.assertEqual(patient.call_count, 3)
+                self.assertEqual(dialogue["actor_flags"], [])
+
+    def test_schema_retry_leaves_no_additional_retry_for_a_repeated_reply(self):
+        ask_pain = {"action": "ask", "text": "疼痛在什么时候出现？"}
+        doctor = Mock(side_effect=[ask_pain, self.question, self.finish])
+        repeat = {"text": "走路的时候伤口有点疼。", "disclosures": []}
+        patient = Mock(side_effect=[self.opening, repeat, {"text": " "}, repeat])
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=3)
+
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(patient.call_count, 4)
+        self.assertEqual([flag["code"] for flag in dialogue["actor_flags"]],
+                         ["patient_response_retried", "patient_repeat_persisted"])

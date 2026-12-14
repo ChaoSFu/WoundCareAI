@@ -69,12 +69,10 @@ class DialogueScoringError(ValueError):
     validation_retries: int = 0
 
 
-class _WrongRecordField(DialogueScoringError):
-    """An exact citation cannot support a rating for a different field."""
+class _InvalidRecordRatings(DialogueScoringError):
+    """An otherwise valid verdict has record ratings that need scoped review."""
 
-
-class _CrossFieldRatings(DialogueScoringError):
-    def __init__(self, errors: dict[str, _WrongRecordField]):
+    def __init__(self, errors: dict[str, DialogueScoringError]):
         super().__init__(" ".join(dict.fromkeys(str(error) for error in errors.values())))
         self.fact_ids = tuple(errors)
 
@@ -127,7 +125,7 @@ def _check_quote(pointer: object, id_key: str, items: dict[str, dict], field: st
     if not item or not isinstance(quote, str) or not quote.strip() or len(quote) > 400:
         raise DialogueScoringError(f"评分引文缺失或来源编号无效（{id_key}）。")
     if field and item.get("field", field) != field:
-        raise _WrongRecordField(f"评分引用了其他字段的结构化记录（{identifier}）。")
+        raise DialogueScoringError(f"评分引用了其他字段的结构化记录（{identifier}）。")
     content = [str(item[key]) for key in ("text", "value", "state") if key in item]
     if not any(quote in segment for segment in content):
         raise DialogueScoringError(f"评分引文未出现在引用位置 {identifier}。")
@@ -261,7 +259,7 @@ def score_dialogue(case: dict, dialogue: dict, judge_chat: Callable[[list[dict[s
     try:
         try:
             scores = validate(response)
-        except _CrossFieldRatings:
+        except _InvalidRecordRatings:
             raise
         except DialogueScoringError as exc:
             correction = (f"{system}\n\n上一份评分未通过校验。{exc}"
@@ -269,7 +267,7 @@ def score_dialogue(case: dict, dialogue: dict, judge_chat: Callable[[list[dict[s
             retries += 1
             response = judge_chat([{"role": "system", "content": correction}, messages[1]])
             scores = validate(response)
-    except _CrossFieldRatings as exc:
+    except _InvalidRecordRatings as exc:
         updates = {}
         try:
             for fact_id in exc.fact_ids:
@@ -307,7 +305,7 @@ def _score_response(response: object, facts_by_id: dict[str, dict], patients: di
 
     scores = []
     warnings = []
-    wrong_fields = {}
+    invalid_record_ratings = {}
     assessed_statuses = {"correct", "partial"}
     for identifier, fact in facts_by_id.items():
         if identifier not in eligible:
@@ -316,8 +314,8 @@ def _score_response(response: object, facts_by_id: dict[str, dict], patients: di
         heard = _validate_rating(row.get("dialogue"), "turn_id", patients)
         try:
             documented = _validate_rating(row.get("record"), "record_id", records_by_id, fact["field"])
-        except _WrongRecordField as exc:
-            wrong_fields[identifier] = exc
+        except DialogueScoringError as exc:
+            invalid_record_ratings[identifier] = exc
             continue
         proposed_support = row.get("chart_support", [])
         chart_support = _chart_support(proposed_support, chart, records_by_id, fact, documented)
@@ -352,8 +350,8 @@ def _score_response(response: object, facts_by_id: dict[str, dict], patients: di
                        "counted_from_chart": bool(chart_support) and supported_record == "correct"
                        and heard["status"] != "correct"})
 
-    if wrong_fields:
-        raise _CrossFieldRatings(wrong_fields)
+    if invalid_record_ratings:
+        raise _InvalidRecordRatings(invalid_record_ratings)
     captured = sum(row["dialogue"]["status"] == "correct" for row in scores)
     recorded = sum(row["supported_record_status"] == "correct" for row in scores)
     return {

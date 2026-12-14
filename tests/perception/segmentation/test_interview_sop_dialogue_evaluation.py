@@ -58,14 +58,14 @@ class InterviewSopDialogueEvaluationTest(unittest.TestCase):
                 "patient_claim_issues": [], "record_claim_issues": []}
 
     def test_pipeline_counts_both_arms_and_leaves_source_quotes_out_of_summary(self):
-        invalid_handoffs = []
+        initial_closing_questions = []
 
         def doctor(messages):
             result = self.doctor(messages)
             request = json.loads(messages[1]["content"])
-            if "sop" in request and result["action"] == "finish" and not invalid_handoffs:
-                result["record"]["handoff"] = [{"field": "wound.pain", "note": "待复核", "turn_ids": "T003"}]
-                invalid_handoffs.append(True)
+            if "sop" in request and result["action"] == "finish" and not initial_closing_questions:
+                result["text"] = "还有哪里不舒服吗？"
+                initial_closing_questions.append(True)
             return result
 
         def patient(messages):
@@ -93,6 +93,7 @@ class InterviewSopDialogueEvaluationTest(unittest.TestCase):
             self.assertEqual(rows["with_sop"]["judge_validation_retries"], "0")
             self.assertEqual(rows["with_sop"]["patient_disclosures_discarded"], "1")
             self.assertEqual(rows["with_sop"]["doctor_validation_retries"], "1")
+            self.assertEqual(rows["with_sop"]["doctor_finish_question_retries"], "1")
             self.assertEqual(rows["with_sop"]["questions"], "1")
             self.assertNotIn("走路的时候疼", (root / "report.json").read_text())
             self.assertIn("走路的时候疼", (root / "review/0001-01-with_sop.json").read_text())

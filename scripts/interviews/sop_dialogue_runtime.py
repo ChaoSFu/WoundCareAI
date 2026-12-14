@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from time import monotonic
 from typing import Any
+from unicodedata import normalize
 
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
 
@@ -14,12 +16,16 @@ Chat = Callable[[list[dict[str, str]]], Any]
 
 DOCTOR_SYSTEM = """
 扮演伤口门诊医护，作为模拟实验只采集与核对病史。用中文和患者对话。根据患者的原话决定下一问，
-区分本次、其他伤口和以往时段，对不清楚或矛盾的说法适当澄清，保留拒答。避免反复问已确认的信息。
-依据对话和明确适用于这次就诊的既有资料，禁止推断没有依据的事实。尽量一次问一个主题，不给出诊断、处方或治疗建议。
+区分本次、其他伤口和以往时段。每次只问一个焦点，避免反复问已确认的信息。
+某事项澄清一次后仍答非所问或说不清，转到其他主题或列为待核对。
+患者明确否认才记为 absent，明确拒答才记为 declined。缺少细节或未得到回答时，将事项保留为待核对。
+侧别、成因等记录为患者已确认的信息，需要引用明确支持它的患者话轮。摘要和记录只写对话或适用既有资料支持的内容。
+不提供诊断、处方或治疗建议。
 若材料提供 SOP，参考其中的顺序、补问条件和结束要求。补问步骤没有给出条件时，根据实际回答决定是否使用。
 doctor_budget.remaining_actions 包含本轮动作。finish_only 为 true 时，本轮须返回 finish 并提交记录。
-若下一问已无法补充或澄清信息，可提前结束，将未核对的事项列入交接。
+若下一问已无法补充或澄清信息，可提前结束，将未核对的事项列入交接。向患者收尾时不提模拟预算。
 每轮只返回 JSON 对象。仅在 finish_only 为 false 且需要继续采集时使用 {"action":"ask","text":"一句自然的话"}。
+finish 的 text 只用于收尾；仍需患者作答的问题使用 ask。
 结束时用 {"action":"finish","text":"向患者收尾的话","record":{"summary":"本轮核对后的简短病史摘要",
 "entries":[{"field":"采集字段 ID","state":"present|absent|uncertain|unknown|declined|conflicting|not_applicable",
 "value":"原话或忠实概括","scope":"current|other_wound|uncertain","temporal_status":"past|current|planned|unspecified",
@@ -45,6 +51,8 @@ reply 阶段根据医生实际问句回答，只有当医生问到某个事实�
 "quote":"本答话中支持该事实的精确片段"}]}。已说过的同一事实再次说明时仍可引用其 ID。
 确实没有披露已知病例事实时，disclosures 为空。不要把事实 ID、字段 ID 或评分信息放入患者答话。
 若收到 response_correction，请按同一问答语境重新提交符合格式的 JSON 和简短自然答话。
+若 response_correction.reason 为 substantive_repeat_after_distinct_ask，请核对医生刚问的问题。能回答时直接回答，病例没有这项信息就说不清楚。
+如果前一句确实回答了现在的问题，可以如实重复。只使用病例中已有的事实。
 """.strip()
 
 PATIENT_FACT_KEYS = ("id", "field", "state", "value", "scope", "temporal_status", "disclosure", "question", "responses")
@@ -52,6 +60,11 @@ CHART_KEYS = ("chart_id", "field", "state", "value", "scope", "temporal_status")
 STATES = {"present", "absent", "uncertain", "unknown", "declined", "conflicting", "not_applicable"}
 SCOPES = {"current", "other_wound", "uncertain"}
 TEMPORAL_STATES = {"past", "current", "planned", "unspecified"}
+QUOTED_TEXT = re.compile(r'''“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|(?<!\w)'[^']*'(?!\w)''')
+REPLY_UNCERTAINTY = re.compile(
+    r"(?:(?:这个|那个)(?:情况)?|这|具体情况)?我?(?:也|真的?)?"
+    r"(?:不(?:太)?(?:清楚|知道|了解|记得)|说不准|说不好|记不清)(?:了|呢|呀|啊)?"
+)
 
 
 class InvalidModelOutput(ValueError):
@@ -71,6 +84,24 @@ def _utterance(value: Any, maximum: int) -> bool:
 
 def _dialogue(turns: list[dict]) -> list[dict]:
     return [{key: turn[key] for key in ("turn_id", "role", "text")} for turn in turns]
+
+
+def _comparison_text(text: str) -> str:
+    return " ".join(normalize("NFC", text).casefold().split()).strip(" 。．.!！？?，,；;…“”‘’\"'「」『』")
+
+
+def _repeated_patient_reply(turns: list[dict], text: str) -> str | None:
+    if len(turns) < 3:
+        return None
+    previous_ask, previous_reply, latest_ask = turns[-3:]
+    if (previous_ask["action"], previous_reply["action"], latest_ask["action"]) != ("ask", "reply", "ask"):
+        return None
+    reply = _comparison_text(text)
+    if (len(reply) >= 7 and not REPLY_UNCERTAINTY.fullmatch(reply)
+            and reply == _comparison_text(previous_reply["text"])
+            and _comparison_text(previous_ask["text"]) != _comparison_text(latest_ask["text"])):
+        return reply
+    return None
 
 
 def _guidance(draft: dict) -> dict:
@@ -132,6 +163,8 @@ def _validate_doctor(response: Any) -> tuple[str, str, dict | None]:
         return action, text, None
     if action != "finish" or set(response) != {"action", "text", "record"}:
         raise InvalidModelOutput("doctor_action_shape")
+    if re.search(r"[?？]", QUOTED_TEXT.sub("", text)):
+        raise InvalidModelOutput("doctor_finish_contains_question")
     record = response["record"]
     if (not isinstance(record, dict) or set(record) != {"summary", "entries", "handoff"}
             or not isinstance(record["summary"], str) or len(record["summary"]) > 4000
@@ -205,17 +238,39 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
         }
         allowed_facts = {fact["id"] for fact in visible_facts}
         response = supplied if supplied is not None else patient_chat(_messages(PATIENT_SYSTEM, payload))
+        patient_stage = f"patient_{phase}"
+        schema_retried = False
         try:
             text, disclosures, rejected = _validate_patient(response, allowed_facts)
         except InvalidModelOutput as exc:
             if supplied is not None:
                 raise
+            schema_retried = True
             reason = str(exc)
-            actor_flags.append({"code": "patient_response_retried", "stage": f"patient_{phase}", "reason": reason})
+            actor_flags.append({"code": "patient_response_retried", "stage": patient_stage, "reason": reason})
             correction = {**payload, "response_correction": {"reason": reason}}
             response = patient_chat(_messages(PATIENT_SYSTEM, correction))
             text, disclosures, rejected = _validate_patient(response, allowed_facts)
-        actor_flags.extend({"code": "patient_disclosure_discarded", "stage": f"patient_{phase}", "reason": reason}
+        repeated = _repeated_patient_reply(turns, text)
+        if repeated:
+            persist_reason = "schema_retry_used"
+            if not schema_retried:
+                reason = "substantive_repeat_after_distinct_ask"
+                actor_flags.append({"code": "patient_repeat_retried", "stage": patient_stage, "reason": reason})
+                correction = {**payload, "response_correction": {"reason": reason}}
+                try:
+                    candidate = patient_chat(_messages(PATIENT_SYSTEM, correction))
+                    repaired = _validate_patient(candidate, allowed_facts)
+                except (PipelineError, OSError, ValueError):
+                    persist_reason = "repeat_repair_failed"
+                else:
+                    persist_reason = "repeat_retained"
+                    if _comparison_text(repaired[0]) != repeated:
+                        text, disclosures, rejected = repaired
+                        persist_reason = None
+            if persist_reason:
+                actor_flags.append({"code": "patient_repeat_persisted", "stage": patient_stage, "reason": persist_reason})
+        actor_flags.extend({"code": "patient_disclosure_discarded", "stage": patient_stage, "reason": reason}
                            for reason in rejected)
         append("patient", phase, text, disclosures=disclosures)
 

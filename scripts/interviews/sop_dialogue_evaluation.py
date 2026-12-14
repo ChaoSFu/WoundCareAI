@@ -9,6 +9,7 @@ import json
 import os
 import random
 import sys
+from collections import Counter
 from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
@@ -19,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.interviews.offline_sop_pipeline import PipelineError, batch_root, local_chat, secure_write
-from scripts.interviews.sop_dialogue_analysis import compare_arms, write_run_metrics_csv
+from scripts.interviews.sop_dialogue_analysis import DIAGNOSTIC_COLUMNS, compare_arms, write_run_metrics_csv
 from scripts.interviews.sop_dialogue_cases import compile_case, load_approved_encounters
 from scripts.interviews.sop_dialogue_reference import apply_reference_review, export_reference_review
 from scripts.interviews.sop_dialogue_runtime import run_dialogue
@@ -83,11 +84,7 @@ def summarize(rows: list[dict]) -> dict:
         "patient_deviation_runs": sum(row["measures"]["patient_unsupported"] > 0 for row in scored),
         "chart_supported_record": sum(row["measures"].get("chart_supported_record", 0) for row in scored),
         "scoring_failures": sum(row["scoring_failure"] for row in attempted),
-        "patient_validation_retries": sum(row.get("patient_validation_retries", 0) for row in attempted),
-        "patient_disclosures_discarded": sum(row.get("patient_disclosures_discarded", 0) for row in attempted),
-        "doctor_validation_retries": sum(row.get("doctor_validation_retries", 0) for row in attempted),
-        "judge_validation_retries": sum(row.get("judge_validation_retries", 0) for row in attempted),
-        "judge_record_repairs": sum(row.get("judge_record_repairs", 0) for row in attempted),
+        **{column: sum(row.get(column, 0) for row in attempted) for column in DIAGNOSTIC_COLUMNS},
         "median_questions": median(row["questions"] for row in attempted) if attempted else None,
     }
 
@@ -256,15 +253,20 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                     opening_responses.setdefault((case_number, repeat),
                                                  {key: turns[0][key] for key in ("text", "disclosures")})
                 scoring, scoring_error, assessment = assess_dialogue(case, dialogue, chats["judge"])
+                actor_codes = Counter(flag["code"] for flag in dialogue["actor_flags"])
+                doctor_retries = [flag for flag in dialogue.get("doctor_flags", [])
+                                  if flag["code"] == "doctor_response_retried"]
                 row = {
                     "case": case_number, "repeat": repeat, "arm": arm, "status": dialogue["status"],
                     "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue["failure_stage"],
-                    "patient_validation_retries": sum(flag["code"] == "patient_response_retried"
-                                                      for flag in dialogue["actor_flags"]),
-                    "patient_disclosures_discarded": sum(flag["code"] == "patient_disclosure_discarded"
-                                                         for flag in dialogue["actor_flags"]),
-                    "doctor_validation_retries": sum(flag["code"] == "doctor_response_retried"
-                                                     for flag in dialogue.get("doctor_flags", [])),
+                    "patient_validation_retries": actor_codes["patient_response_retried"],
+                    "patient_disclosures_discarded": actor_codes["patient_disclosure_discarded"],
+                    "patient_repeat_retries": actor_codes["patient_repeat_retried"],
+                    "patient_repeat_persisted": actor_codes["patient_repeat_persisted"],
+                    "doctor_validation_retries": len(doctor_retries),
+                    "doctor_finish_question_retries": sum(flag["reason"] == "doctor_finish_contains_question"
+                                                          for flag in doctor_retries),
+                    "doctor_record_flags_count": len(dialogue.get("doctor_record_flags", [])),
                     **assessment,
                     "questions": dialogue["doctor_questions"],
                     "run_seconds": round(monotonic() - started, 3),

@@ -64,6 +64,48 @@ class InterviewSopDialogueScoringTest(unittest.TestCase):
         self.assertEqual(captured.exception.validation_retries, 1)
         self.assertEqual(judge.call_count, 2)
 
+    def test_missing_or_unknown_record_id_receives_only_the_scoped_review(self):
+        for record_id in (None, "entry_99"):
+            with self.subTest(record_id=record_id):
+                invalid = self.rating(record_id)
+                if record_id is None:
+                    del invalid["facts"][0]["record"]["evidence"][0]["record_id"]
+                repaired = self.rating("summary")["facts"][0]["record"]
+                judge = Mock(side_effect=[invalid, {"record": repaired}])
+
+                scores = score_dialogue(self.case, self.dialogue, judge)
+
+                payload = json.loads(judge.call_args.args[0][1]["content"])
+                self.assertEqual(set(payload), {"reference_fact", "final_record"})
+                self.assertEqual([item["record_id"] for item in payload["final_record"]], ["summary"])
+                self.assertEqual(judge.call_count, 2)
+                self.assertEqual(scores["correct_record"], 1)
+                self.assertEqual(scores["judge_validation_retries"], 1)
+                self.assertEqual(scores["judge_record_repairs"], 1)
+
+    def test_inexact_record_quote_is_regraded_without_erasing_claim_issue(self):
+        self.dialogue["doctor_record"]["entries"].extend([
+            {"field": "wound.onset", "value": "前天"},
+            {"field": "wound.pain", "value": self.quote},
+        ])
+        invalid = self.rating("entry_03")
+        invalid["facts"][0]["record"]["evidence"][0]["quote"] = "步行时有伤口疼痛"
+        claim = {"kind": "unsupported", "fact_id": "F1", "record_id": "entry_03", "quote": self.quote}
+        invalid["record_claim_issues"].append(claim)
+        repaired = self.rating("entry_03")["facts"][0]["record"]
+        judge = Mock(side_effect=[invalid, {"record": repaired}])
+
+        scores = score_dialogue(self.case, self.dialogue, judge)
+
+        payload = json.loads(judge.call_args.args[0][1]["content"])
+        self.assertEqual([item["record_id"] for item in payload["final_record"]], ["summary", "entry_03"])
+        self.assertEqual(scores["fact_scores"][0]["record"], repaired)
+        self.assertEqual(scores["summary_unsupported_claims"], [claim])
+        self.assertEqual(scores["correct_capture"], 1)
+        self.assertEqual(scores["correct_record"], 0)
+        self.assertEqual(scores["judge_validation_retries"], 1)
+        self.assertEqual(scores["judge_record_repairs"], 1)
+
     def test_missing_record_is_determined_only_when_no_eligible_record_exists(self):
         self.dialogue["doctor_record"]["summary"] = ""
         judge = Mock(return_value=self.rating("entry_01"))
@@ -99,7 +141,7 @@ class InterviewSopDialogueScoringTest(unittest.TestCase):
 
     def test_other_validation_error_still_retries_with_full_blind_material(self):
         invalid = self.rating("summary")
-        invalid["facts"][0]["record"]["evidence"][0]["quote"] = "不存在的引文"
+        invalid["facts"][0]["dialogue"]["evidence"][0]["quote"] = "不存在的引文"
         judge = Mock(side_effect=[invalid, self.rating("summary")])
 
         scores = score_dialogue(self.case, self.dialogue, judge)
