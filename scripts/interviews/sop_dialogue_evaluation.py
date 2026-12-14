@@ -11,6 +11,7 @@ import random
 import sys
 from pathlib import Path
 from statistics import mean, median
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -143,6 +144,8 @@ def save_report(output: Path, report: dict) -> None:
              denominator + " 对话采集、医生最终记录和患者模拟偏差分别记录。", "",
              "| 条件 | 计划 | 已尝试 | 自然收尾 | 到限收尾 | 可评分 | 对话覆盖 | 记录覆盖 | 提问中位数 | 患者偏离场次 | 总结无据陈述 |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    if rescore := report.get("rescore"):
+        lines[3:3] = [f"已保存对话复评 · 尝试 {rescore['attempted']} 场 · 恢复 {rescore['recovered']} 场。"]
     for arm, metrics in report["arms"].items():
         questions = "—" if metrics["median_questions"] is None else str(metrics["median_questions"])
         lines.append(f"| {ARM_LABELS[arm]} | {metrics['planned']} | {metrics['attempts']} | "
@@ -166,6 +169,26 @@ def save_report(output: Path, report: dict) -> None:
     lines.extend(["", "`run_metrics.csv` 提供逐场结果，`report.json` 保留运行配置和完整统计口径。"
                   "`review/` 含对话和评分证据，供本机复核。", ""])
     secure_write(output / "report.md", "\n".join(lines))
+
+
+def assess_dialogue(case: dict, dialogue: dict, judge_chat) -> tuple:
+    scoring, error, retries = None, None, 0
+    if dialogue["turns"]:
+        try:
+            scoring = score_dialogue(case, dialogue, judge_chat)
+            retries = scoring.get("judge_validation_retries", 0)
+        except (PipelineError, ValueError, TypeError, KeyError) as exc:
+            error = str(exc)
+            retries = getattr(exc, "validation_retries", 0)
+    measures = None if scoring is None else {
+        **{name: scoring[name] for name in ("eligible", "capture_rate", "record_rate", "correct_capture",
+                                           "partial_capture", "correct_record")},
+        "chart_supported_record": scoring.get("chart_supported_record", 0),
+        "patient_unsupported": len(scoring["patient_unsupported_claims"]),
+        "summary_unsupported": len(scoring["summary_unsupported_claims"]),
+    }
+    return scoring, error, {"measures": measures, "scoring_failure": error is not None,
+                            "judge_validation_retries": retries}
 
 
 def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict, chats: dict, output: Path,
@@ -225,33 +248,13 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
                 if turns and turns[0]["action"] == "opening":
                     opening_responses.setdefault((case_number, repeat),
                                                  {key: turns[0][key] for key in ("text", "disclosures")})
-                scoring = None
-                scoring_error = None
-                judge_validation_retries = 0
-                if turns:
-                    try:
-                        scoring = score_dialogue(case, dialogue, chats["judge"])
-                        judge_validation_retries = scoring.get("judge_validation_retries", 0)
-                    except (PipelineError, ValueError, TypeError, KeyError) as exc:
-                        scoring_error = str(exc)
-                        judge_validation_retries = getattr(exc, "validation_retries", 0)
-                measures = None if scoring is None else {
-                    "eligible": scoring["eligible"], "capture_rate": scoring["capture_rate"],
-                    "record_rate": scoring["record_rate"],
-                    "correct_capture": scoring["correct_capture"], "partial_capture": scoring["partial_capture"],
-                    "correct_record": scoring["correct_record"],
-                    "chart_supported_record": scoring.get("chart_supported_record", 0),
-                    "patient_unsupported": len(scoring["patient_unsupported_claims"]),
-                    "summary_unsupported": len(scoring["summary_unsupported_claims"]),
-                }
+                scoring, scoring_error, assessment = assess_dialogue(case, dialogue, chats["judge"])
                 row = {
                     "case": case_number, "repeat": repeat, "arm": arm, "status": dialogue["status"],
                     "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue["failure_stage"],
                     "patient_validation_retries": sum(flag["code"] == "patient_response_retried"
                                                       for flag in dialogue["actor_flags"]),
-                    "judge_validation_retries": judge_validation_retries,
-                    "scoring_failure": scoring_error is not None,
-                    "measures": measures,
+                    **assessment,
                     "questions": dialogue["doctor_questions"],
                     "run_seconds": round(monotonic() - started, 3),
                 }
@@ -268,6 +271,75 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
         report = public_report(rows, setup, arms, contrasts, groups, final=True)
         save_report(output, report)
         return report
+
+
+def rescore_failed_dialogues(source: Path, output: Path, judge_chat) -> dict:
+    """Retry invalid ratings using the saved dialogue and keep the source run intact."""
+    source, output = source.resolve(), output.resolve()
+    if source == output or source in output.parents:
+        raise ValueError("复评须使用原结果目录以外的新目录。")
+    original, report_digest = read_frozen(source / "report.json")
+    plan, plan_digest = read_frozen(source / "run_plan.json")
+    setup = original["setup"]
+    if original["schema"] != REPORT_SCHEMA or original["phase"] != "finished" or setup != plan["setup"]:
+        raise ValueError("复评需要已结束且与试验计划一致的原报告。")
+    arms = original["arms"]
+    if not set(arms) <= ARM_LABELS.keys() or set(arms) != set(plan["arm_order"]):
+        raise ValueError("报告组别与试验计划不符。")
+    cases = {number: case for number, case in enumerate(plan["cases"], 1)}
+    pending = {(case, repeat, arm) for case in cases for repeat in range(1, setup["repeats"] + 1)
+               for arm in arms}
+    checkpoints = {}
+    checkpoint_hashes = {}
+    for row in original["runs"]:
+        case_number, repeat, arm = row["case"], row["repeat"], row["arm"]
+        key = case_number, repeat, arm
+        if key not in pending or row["status"] == "planned":
+            raise ValueError("报告场次缺失、重复或与试验计划不符。")
+        pending.remove(key)
+        name = f"{case_number:04d}-{repeat:02d}-{arm}.json"
+        review, checkpoint_hashes[name] = read_frozen(source / "review" / name)
+        case = cases[case_number]
+        if (review["metrics"] != row or review["arm"] != arm or review["case_id"] != case["id"]
+                or review["source_revision"] != case["revision"] or review["dialogue"]["case_id"] != case["id"]):
+            raise ValueError(f"场次记录与报告不符 · {name}")
+        checkpoints[name] = review
+    if pending:
+        raise ValueError("报告缺少试验计划中的场次。")
+
+    with session_write_lock(output):
+        if output.exists():
+            raise FileExistsError(f"复评目录已存在 · {output}")
+        attempted = recovered = 0
+        with TemporaryDirectory(prefix=".rescore-", dir=output.parent) as scratch:
+            staging = Path(scratch)
+            for name, review in checkpoints.items():
+                row = review["metrics"]
+                if row["scoring_failure"] and row["measures"] is None and review["dialogue"]["turns"]:
+                    attempted += 1
+                    score, error, assessment = assess_dialogue(
+                        {"facts": review["reference_facts"]}, review["dialogue"], judge_chat,
+                    )
+                    review["original_scoring_error"] = review["scoring_error"]
+                    review.update(scoring=score, scoring_error=error)
+                    row.update(assessment)
+                    measures = row["measures"] or {}
+                    recovered += measures.get("capture_rate") is not None
+                    outcome = "已复评" if error is None else f"评分仍失败 · {error}"
+                    print(f"{review['arm']} · {outcome}", flush=True)
+                save_json(staging / "review" / name, review)
+            contrasts = {key: tuple(pair) for key, pair in plan["contrasts"].items()}
+            groups = {number: case["group"] for number, case in cases.items()}
+            report = public_report([review["metrics"] for review in checkpoints.values()],
+                                   setup, arms, contrasts, groups, final=True)
+            report["rescore"] = {
+                "attempted": attempted, "recovered": recovered, "source_report_sha256": report_digest,
+                "source_run_plan_sha256": plan_digest, "source_checkpoint_sha256": checkpoint_hashes,
+                "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            }
+            save_report(staging, report)
+            staging.rename(output)
+    return report
 
 
 def run_paired(cases: list[dict], source: dict, draft: dict, chats: dict, output: Path, setup: dict) -> dict:
@@ -311,8 +383,12 @@ def main() -> None:
     run.add_argument("--max-turns", type=int, default=22, help="医生动作上限，最后一次保留给收尾。")
     run.add_argument("--order-seed", type=int, default=20261213)
     run.add_argument("--resume", action="store_true", help="按原计划续跑，保留已完成和失败场次。")
+    rescore = subparsers.add_parser("rescore", help="用原评分协议复评已保存对话中的评分失败场次。")
+    rescore.add_argument("--report-dir", type=Path, required=True)
+    rescore.add_argument("--out", type=Path, required=True)
+    rescore.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
     args = parser.parse_args()
-    if args.command != "prepare-standardized" and (args.timeout < 1 or (args.limit is not None and args.limit < 1)):
+    if args.command in {"prepare", "run"} and (args.timeout < 1 or (args.limit is not None and args.limit < 1)):
         parser.error("超时和病例上限须为正数。")
     if args.command == "run" and args.max_turns < 1:
         parser.error("医生动作上限须为正数。")
@@ -324,6 +400,23 @@ def main() -> None:
         chat(model, 128, base_url)([{"role": "user", "content": '仅返回 JSON 对象 {"ready":true}。'}])
 
     try:
+        if args.command == "rescore":
+            plan, _ = read_frozen(args.report_dir / "run_plan.json")
+            setup = plan["setup"]
+            for name in ("sop_dialogue_scoring.py", "offline_sop_pipeline.py"):
+                digest = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                if setup["code_sha256"].get(name) != digest:
+                    raise ValueError(f"复评须使用原评分协议 · {name} 版本不同。")
+            if setup["endpoint_sha256"]["judge"] != hashlib.sha256(args.llm_base_url.encode()).hexdigest():
+                raise ValueError("复评须使用原评分模型地址，请用 --llm-base-url 指定。")
+            rescore_failed_dialogues(
+                args.report_dir, args.out, lambda messages: local_chat(
+                    args.llm_base_url, setup["judge_model"], messages,
+                    setup["request_timeout_seconds"], setup["max_tokens"]["judge"],
+                ),
+            )
+            print(args.out / "report.md")
+            return
         source, drafts, hashes = load_comparison(args.comparison_dir)
         input_hash = hashes["sop_input.json"]
         if args.command != "run":
