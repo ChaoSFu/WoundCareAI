@@ -88,7 +88,11 @@ def draft_roles(encounter: dict, chat, *, retry_output: bool = False) -> tuple[d
         else:
             roles.update(request(chunk, 1600))
         print(f"说话人草稿已处理 {offset + len(chunk)}/{len(segments)} 段", flush=True)
+    return apply_role_draft(encounter, roles)
 
+
+def apply_role_draft(encounter: dict, roles: dict[str, str]) -> tuple[dict, dict]:
+    segments = encounter["segments"]
     provisional = [{**item, "speaker_role": roles.get(item["segment_id"], item["speaker_role"])} for item in segments]
     counts = Counter(item["speaker_role"] for item in provisional)
     derived_revision = hashlib.sha256(json.dumps(
@@ -143,7 +147,7 @@ def frozen_case_packet(args: argparse.Namespace, packet_path: Path) -> dict:
     return packet
 
 
-def prepare_candidate(encounter: dict, source: dict, role_chat, fact_chat) -> dict:
+def prepare_candidate(encounter: dict, source: dict, role_chat, fact_chat, *, cached_roles=None) -> dict:
     status = {
         "case_id": encounter["case_id"], "demo_id": encounter["demo_id"],
         "total_segments": len(encounter["segments"]), "role_counts": {}, "scorable_facts": 0,
@@ -151,7 +155,9 @@ def prepare_candidate(encounter: dict, source: dict, role_chat, fact_chat) -> di
     outcome = {"source_revision": encounter["source_revision"], "status": status}
     checkpoint_errors = (PipelineError, OSError, ValueError, TypeError, KeyError)
     try:
-        provisional, roles = draft_roles(encounter, role_chat, retry_output=True)
+        provisional, roles = cached_roles if cached_roles is not None else draft_roles(
+            encounter, role_chat, retry_output=True,
+        )
     except checkpoint_errors as exc:
         status.update(status="role_draft_failed", error=str(exc))
         return outcome
@@ -164,11 +170,15 @@ def prepare_candidate(encounter: dict, source: dict, role_chat, fact_chat) -> di
         return outcome
 
     try:
-        case = compile_case(provisional, source, fact_chat)
+        case = (compile_case(provisional, source, fact_chat, repair_rejected=True)
+                if cached_roles is not None else compile_case(provisional, source, fact_chat))
     except checkpoint_errors as exc:
         status.update(status="fact_extraction_failed", error=str(exc))
         return outcome
     outcome["case"] = case
+    reasons = case.get("summary", {}).get("rejection_reasons")
+    if reasons:
+        status["rejected_model_candidate_reasons"] = reasons
     status["scorable_facts"] = sum(fact["scorable"] for fact in case["facts"])
     if status["scorable_facts"]:
         status["status"] = "ready"
@@ -177,20 +187,71 @@ def prepare_candidate(encounter: dict, source: dict, role_chat, fact_chat) -> di
     return outcome
 
 
+def evidence_retry_roles(source_dir: Path, encounters: list[dict], batch_id: str, input_digest: str) -> tuple[dict, dict]:
+    """Restore exact role mappings from previously rejected candidates for an extraction-only retry."""
+    plan, plan_digest = read_frozen(source_dir / "batch_plan.json")
+    if plan.get("batch_id") != batch_id or plan.get("comparison_input_sha256") != input_digest:
+        raise ValueError("历史草稿的批次或对照材料与当前配置不同。")
+    cached = {}
+    checkpoint_hashes = {}
+    for encounter in encounters:
+        case_id = encounter["case_id"]
+        path = source_dir / "cases" / f"{case_id}.json"
+        if not path.is_file():
+            continue
+        checkpoint, digest = read_frozen(path)
+        status = checkpoint["status"]
+        if status["status"] != "no_scorable_facts":
+            continue
+        review = checkpoint["speaker_role_draft"]
+        counts = review["role_counts"]
+        if not (counts.get("patient") or counts.get("caregiver")):
+            continue
+        revision = encounter["source_revision"]
+        if (checkpoint["source_revision"] != revision or plan["source_revisions"].get(case_id) != revision
+                or review["source_revision"] != revision or review["case_id"] != case_id
+                or status["case_id"] != case_id or review["status"] != ROLE_STATUS):
+            raise ValueError(f"历史草稿与当前获准使用的脱敏稿不一致 · {case_id}")
+        draft = review["draft_roles"]
+        if not isinstance(draft, dict):
+            raise ValueError(f"历史角色草稿格式无效 · {case_id}")
+        labels = role_labels({"roles": [
+            {"segment_id": segment_id, "role": role} for segment_id, role in draft.items()
+        ]}, {item["segment_id"] for item in encounter["segments"] if item["speaker_role"] == "unknown"})
+        provisional, verified = apply_role_draft(encounter, labels)
+        if verified["role_counts"] != counts or provisional["source_revision"] != review["derived_revision"]:
+            raise ValueError(f"历史角色草稿校验不一致 · {case_id}")
+        cached[case_id] = (provisional, verified)
+        checkpoint_hashes[case_id] = digest
+    if not cached:
+        raise ValueError("既有草稿中没有可复用患者角色、且待重新抽取证据的病例。")
+    return cached, {"plan_sha256": plan_digest, "checkpoint_sha256": checkpoint_hashes}
+
+
 def prepare_batch(args: argparse.Namespace) -> dict:
     """Prepare candidate evidence for review, with one checkpoint per encounter."""
     packet_path = args.out / "case_packet.json"
     review_path = args.out / "reference_review.csv"
     plan_path = args.out / "batch_plan.json"
+    retry_from = getattr(args, "retry_evidence_from", None)
+    if retry_from:
+        retry_from = retry_from.resolve()
+        if args.out.resolve() == retry_from or retry_from in args.out.resolve().parents:
+            raise ValueError("证据重抽须使用原准备目录以外的新目录。")
     with session_write_lock(packet_path):
         encounters = load_approved_encounters(batch_root(args.batch_id, args.project_root))
         source, _, hashes = load_comparison(args.comparison_dir)
+        cached_roles = {}
         provenance = {
             "schema": CASE_SCHEMA, "batch_id": args.batch_id,
             "comparison_input_sha256": hashes["sop_input.json"], "extractor_model": args.model,
             "reference_kind": "transcript", "generation_batch": source.get("source", {}).get("batch_id"),
             "speaker_role_status": ROLE_STATUS, "review_status": "model_inferred_speakers_engineering_trial",
         }
+        if retry_from:
+            cached_roles, lineage = evidence_retry_roles(retry_from, encounters, args.batch_id, hashes["sop_input.json"])
+            provenance["reused_role_drafts"] = lineage
+            encounters = [case for case in encounters if case["case_id"] in cached_roles]
         plan = {
             **provenance,
             "source_revisions": {case["case_id"]: case["source_revision"] for case in encounters},
@@ -222,7 +283,7 @@ def prepare_batch(args: argparse.Namespace) -> dict:
                     raise ValueError(f"病例检查点与批次来源不一致 · {case_id}")
             else:
                 print(f"准备病例 {index}/{len(encounters)} · {case_id}", flush=True)
-                outcome = prepare_candidate(encounter, source, role_chat, fact_chat)
+                outcome = prepare_candidate(encounter, source, role_chat, fact_chat, cached_roles=cached_roles.get(case_id))
                 save_json(path, outcome)
 
             status = outcome["status"]
@@ -235,6 +296,8 @@ def prepare_batch(args: argparse.Namespace) -> dict:
                 packet["errors"].append({"case_id": case_id, "error": status["error"]})
             save_json(args.out / "batch_status.json", stats)
             print(f"{case_id} · {status['status']} · {status['scorable_facts']} 条候选评分事实", flush=True)
+            if reasons := status.get("rejected_model_candidate_reasons"):
+                print(f"候选拒绝原因 · {reasons}", flush=True)
 
         if packet_path.exists():
             previous, _ = read_frozen(packet_path)
@@ -257,12 +320,15 @@ def main() -> int:
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--case-id", help="指定一个病例并运行五组工程试跑。")
     scope.add_argument("--prepare-batch", action="store_true", help="生成整批角色草稿与待审核事实。")
+    parser.add_argument("--retry-evidence-from", type=Path, help="复用原目录的角色草稿，仅重抽未通过证据校验的病例。")
     parser.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
     parser.add_argument("--model", default="qwen-vl-wound")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.case_id and not re.fullmatch(r"demo_\d{3}_e\d{3}", args.case_id):
         parser.error("问诊编号格式无效。")
+    if args.retry_evidence_from and not args.prepare_batch:
+        parser.error("--retry-evidence-from 与 --prepare-batch 一起使用。")
     args.out = args.out.resolve()
     args.comparison_dir = args.comparison_dir.resolve()
     try:

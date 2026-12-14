@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.interviews.offline_sop_pipeline import PipelineError
-from scripts.interviews.sop_dialogue_role_smoke import prepare_batch
+from scripts.interviews.sop_dialogue_role_smoke import draft_roles, prepare_batch
 
 
 ROLE_MODULE = "scripts.interviews.sop_dialogue_role_smoke"
@@ -24,6 +24,7 @@ class InterviewSopDialogueRoleBatchTest(unittest.TestCase):
         self.args = argparse.Namespace(
             project_root=root, batch_id="evaluation", comparison_dir=root / "comparison",
             model="fixture-model", llm_base_url="http://127.0.0.1:8001/v1", out=root / "prepared",
+            retry_evidence_from=None,
         )
         self.encounters = [
             self.encounter("demo_001", "e001", "demo_001_s0001"),
@@ -59,11 +60,11 @@ class InterviewSopDialogueRoleBatchTest(unittest.TestCase):
         }
         return provisional, role_report
 
-    def compile_case(self, encounter, source, chat):
+    def compile_case(self, encounter, source, chat, *, repair_rejected=False):
         [segment] = encounter["segments"]
         self.assertEqual(segment["speaker_role"], "patient")
         case_id = encounter["case_id"]
-        scorable = case_id != self.empty_case_id
+        scorable = repair_rejected or case_id != self.empty_case_id
         fact = {"id": f"{case_id}_F1", "field": "wound.pain", "state": "present" if scorable else "unknown",
                 "scope": "current", "temporal_status": "current", "disclosure": "on_request",
                 "value": segment["text"], "evidence": [{"segment_id": segment["segment_id"], "quote": segment["text"]}],
@@ -179,3 +180,42 @@ class InterviewSopDialogueRoleBatchTest(unittest.TestCase):
         self.assertEqual(self.compile.call_count, 2)
         by_case = {row["case_id"]: row for row in self.read_json("batch_status.json")["cases"]}
         self.assertEqual(by_case[last_case_id]["status"], "role_draft_failed")
+
+    def test_evidence_retry_uses_saved_patient_roles_in_a_separate_packet(self):
+        no_patient = self.encounters[-1]["case_id"]
+
+        def label_encounter(encounter, chat, *, retry_output):
+            role = "unknown" if encounter["case_id"] == no_patient else "patient"
+
+            def model(messages):
+                target = json.loads(messages[1]["content"])["target"]
+                return {"roles": [{"segment_id": segment_id, "role": role} for segment_id in target]}
+
+            return draft_roles(encounter, model, retry_output=retry_output)
+
+        self.draft.side_effect = label_encounter
+        prior_packet = prepare_batch(self.args)
+        self.assertEqual([case["case_id"] for case in prior_packet["cases"]], [self.encounters[0]["case_id"]])
+        prior = self.args.out
+        original_files = {path.relative_to(prior): path.read_bytes() for path in prior.rglob("*") if path.is_file()}
+        saved_candidate = self.read_json(f"cases/{self.empty_case_id}.json")
+        self.args.retry_evidence_from = prior
+        self.args.out = prior.with_name("evidence-retry")
+        self.draft.reset_mock()
+        self.compile.reset_mock()
+
+        retried = prepare_batch(self.args)
+
+        self.draft.assert_not_called()
+        self.compile.assert_called_once()
+        self.assertEqual(self.compile.call_args.kwargs, {"repair_rejected": True})
+        [segment] = self.encounters[1]["segments"]
+        reused = self.compile.call_args.args[0]
+        self.assertEqual(reused["case_id"], self.empty_case_id)
+        self.assertEqual(reused["source_revision"], saved_candidate["speaker_role_draft"]["derived_revision"])
+        self.assertEqual(reused["segments"], [{**segment, "speaker_role": "patient"}])
+        self.assertEqual(segment["speaker_role"], "unknown")
+        self.assertEqual([case["case_id"] for case in retried["cases"]], [self.empty_case_id])
+        self.assertEqual(retried, self.read_json("case_packet.json"))
+        self.assertEqual({path.relative_to(prior): path.read_bytes() for path in prior.rglob("*") if path.is_file()},
+                         original_files)
