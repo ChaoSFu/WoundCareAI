@@ -41,3 +41,21 @@ class InterviewSopDialogueRoleSmokeTest(unittest.TestCase):
                        [patient, patient], [patient, {"segment_id": "s2", "role": []}], [patient]):
             with self.subTest(labels=labels), self.assertRaises(ValueError):
                 draft_roles(self.encounter, lambda _: {"roles": labels})
+
+    def test_batch_splits_incomplete_response_without_losing_context(self):
+        calls = []
+
+        def chat(messages):
+            payload = json.loads(messages[1]["content"])
+            calls.append(payload)
+            ids = payload["target"]
+            if len(ids) > 1:
+                return {"roles": []}
+            return {"roles": [{"segment_id": ids[0], "role": "patient" if ids[0] == "s1" else "unknown"}]}
+
+        provisional, review = draft_roles(self.encounter, chat, retry_output=True)
+        self.assertEqual([segment["speaker_role"] for segment in provisional["segments"]],
+                         ["clinician", "patient", "unknown"])
+        before_s1 = next(call["before"] for call in calls if call["target"] == ["s1"])
+        self.assertEqual([segment["segment_id"] for segment in before_s1], ["s0"])
+        self.assertEqual(review["draft_roles"], {"s1": "patient", "s2": "unknown"})

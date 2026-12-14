@@ -25,6 +25,17 @@ cd /data/code/WoundCareAI
 
 五组均完成并得到评分时命令成功退出。结果在输出目录下的 `results/report.md` 和 `results/run_metrics.csv`。同一病例和配置可以复用输出目录续跑。已核实说话人的录音可使用下文的 `prepare` 和 `run`。
 
+整批缺少说话人标注时，先准备候选病例。
+
+```bash
+cd /data/code/WoundCareAI
+/data/conda_envs/envs/wound-asr/bin/python scripts/interviews/sop_dialogue_role_smoke.py \
+  --batch-id 20261210 --prepare-batch \
+  --out data/processed/interviews/sop_evaluation/20261210-reference-draft-v1
+```
+
+`batch_status.json` 记录每次问诊的角色分布、候选评分事实数和处理状态。`cases/` 保存逐场角色草稿、证据和失败信息。`reference_review.csv` 收录已抽取到评分证据的病例，供医护按原稿核对说话人和引文。批量准备只生成候选和审核材料，原脱敏稿与人工标签由既有工作流维护。中断后可用同一命令继续，已保存场次和人工审核表可以复用。需要重做已记录的失败场次或已修订的原稿时使用新的输出目录。
+
 五组共享 `--max-turns` 指定的医生动作预算，最后一次动作保留给收尾。报告区分医生主动收尾和到限收尾。患者响应校验失败时，同一回合可修正一次。评分出现跨字段引用时，逐条复核受影响的事实，记录证据限于同字段条目和摘要。逐场 CSV 记录停止原因、失败阶段和重试次数。比较新预算或新校验规则时，复用同一个 `case_packet.json`，另建结果目录。
 
 对已结束的试跑，可以用 `sop_dialogue_evaluation.py rescore --report-dir <原结果目录> --out <新结果目录>` 单独复评评分失败的场次。复评使用原评审模型和核验规则，保留原对话、已通过的评分和原试跑目录。新报告记录复评数量、恢复数量和原记录的校验值。
