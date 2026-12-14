@@ -1,9 +1,10 @@
-"""Exercise dialogue budget and bounded patient response correction."""
+"""Exercise dialogue budget and bounded model response correction."""
 
 import json
 import unittest
 from unittest.mock import Mock
 
+from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
 from scripts.interviews.sop_dialogue_runtime import run_dialogue
 
 
@@ -38,32 +39,81 @@ class InterviewSopDialogueRuntimeTest(unittest.TestCase):
         self.assertEqual(dialogue["doctor_questions"], 0)
         self.assertEqual([turn["action"] for turn in dialogue["turns"]], ["opening"])
         patient.assert_called_once()
+        doctor.assert_called_once()
 
-    def test_patient_quote_correction_preserves_utterance_and_does_not_advance_dialogue(self):
+    def test_invalid_disclosures_are_discarded_without_rewriting_patient_response(self):
         doctor = Mock(side_effect=[self.question, self.finish])
-        bad = {"text": "前天。", "disclosures": [{"fact_id": "F1", "quote": "两天前"}]}
-        fixed = {"text": "前天。", "disclosures": [{"fact_id": "F1", "quote": "前天"}]}
-        patient = Mock(side_effect=[self.opening, bad, fixed])
+        valid = {"fact_id": "F1", "quote": "前天"}
+        reply = {"text": "前天。", "disclosures": [
+            {"fact_id": "F1", "quote": "两天前"}, {"fact_id": "UNAVAILABLE", "quote": "前天"}, valid, valid,
+        ]}
+        patient = Mock(side_effect=[self.opening, reply])
         dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=2)
 
-        original, correction = [json.loads(call.args[0][1]["content"]) for call in patient.call_args_list[1:]]
-        self.assertEqual(correction.pop("response_correction"), {
-            "reason": "patient_disclosure_quote_mismatch", "original_text": "前天。",
-        })
-        self.assertEqual(correction, original)
-        self.assertEqual(dialogue["turns"][2]["disclosures"], fixed["disclosures"])
+        self.assertEqual(patient.call_count, 2)
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["turns"][2]["text"], reply["text"])
+        self.assertEqual(dialogue["turns"][2]["disclosures"], [valid])
         self.assertEqual([turn["action"] for turn in dialogue["turns"]], ["opening", "ask", "reply", "finish"])
-        self.assertEqual(dialogue["actor_flags"], [{"code": "patient_response_retried", "stage": "patient_reply",
-                                                    "reason": "patient_disclosure_quote_mismatch"}])
+        self.assertEqual(dialogue["actor_flags"], [
+            {"code": "patient_disclosure_discarded", "stage": "patient_reply", "reason": reason}
+            for reason in ("patient_disclosure_quote_mismatch", "patient_disclosure_unavailable", "patient_disclosure_shape")
+        ])
+        doctor_payload = json.loads(doctor.call_args.args[0][1]["content"])
+        self.assertEqual(doctor_payload["dialogue"][2], {"turn_id": "T003", "role": "patient", "text": "前天。"})
 
-    def test_patient_retry_cannot_replace_the_original_utterance(self):
-        doctor = Mock(return_value=self.question)
-        bad = {"text": "前天。", "disclosures": [{"fact_id": "F1", "quote": "两天前"}]}
-        changed = {"text": "两天前。", "disclosures": [{"fact_id": "F1", "quote": "两天前"}]}
-        patient = Mock(side_effect=[self.opening, bad, changed])
+    def test_patient_malformed_response_is_retried_once(self):
+        doctor = Mock(side_effect=[self.question, self.finish])
+        invalid = {"text": " ", "disclosures": []}
+        fixed = {"text": "两天前。", "disclosures": [{"fact_id": "F1", "quote": "两天前"}]}
+        patient = Mock(side_effect=[self.opening, invalid, fixed])
         dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=2)
 
         self.assertEqual(patient.call_count, 3)
+        self.assertEqual(dialogue["status"], "completed")
+        self.assertEqual(dialogue["turns"][2]["text"], fixed["text"])
+        self.assertEqual(dialogue["actor_flags"], [{"code": "patient_response_retried", "stage": "patient_reply",
+                                                    "reason": "patient_response_shape"}])
+
+    def test_missing_or_malformed_disclosure_container_preserves_valid_text(self):
+        for metadata in ({}, {"disclosures": None}, {"disclosures": {"fact_id": "F1", "quote": "您好"}}):
+            with self.subTest(metadata=metadata):
+                doctor = Mock(return_value=self.finish)
+                patient = Mock(return_value={"text": "您好。", **metadata})
+                dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=1)
+
+                patient.assert_called_once()
+                self.assertEqual(dialogue["status"], "completed")
+                self.assertEqual(dialogue["turns"][0]["text"], "您好。")
+                self.assertEqual(dialogue["turns"][0]["disclosures"], [])
+                self.assertEqual(dialogue["actor_flags"], [{"code": "patient_disclosure_discarded",
+                                                            "stage": "patient_opening",
+                                                            "reason": "patient_disclosure_shape"}])
+
+    def test_doctor_repairs_invalid_output_with_the_same_remaining_budget(self):
+        malformed = {**self.finish, "record": {**self.finish["record"], "handoff": ["无效交接"]}}
+        for rejected, reason in ((malformed, "doctor_handoff_shape"), (LLMOutputError("invalid output"), "llm_output_error")):
+            with self.subTest(reason=reason):
+                doctor = Mock(side_effect=[rejected, self.finish])
+                patient = Mock(return_value=self.opening)
+                dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=1)
+
+                original, correction = [json.loads(call.args[0][1]["content"]) for call in doctor.call_args_list]
+                self.assertEqual(correction.pop("response_correction"), {"reason": reason})
+                self.assertEqual(correction, original)
+                self.assertEqual(dialogue["doctor_flags"], [{"code": "doctor_response_retried", "stage": "doctor",
+                                                             "reason": reason}])
+                self.assertEqual(dialogue["status"], "completed")
+                self.assertEqual(dialogue["stop_reason"], "budget_forced_close")
+                self.assertEqual([turn["action"] for turn in dialogue["turns"]], ["opening", "finish"])
+                patient.assert_called_once()
+
+    def test_doctor_does_not_retry_a_transport_failure(self):
+        doctor = Mock(side_effect=PipelineError("unreachable"))
+        patient = Mock(return_value=self.opening)
+        dialogue = run_dialogue(self.case, {}, None, doctor, patient, max_doctor_turns=1)
+
+        doctor.assert_called_once()
         self.assertEqual(dialogue["status"], "failed")
-        self.assertEqual(dialogue["stop_reason"], "patient_disclosure_repair_changed_utterance")
-        self.assertEqual([turn["action"] for turn in dialogue["turns"]], ["opening", "ask"])
+        self.assertEqual(dialogue["stop_reason"], "model_call_failed_PipelineError")
+        self.assertEqual(dialogue["doctor_flags"], [])

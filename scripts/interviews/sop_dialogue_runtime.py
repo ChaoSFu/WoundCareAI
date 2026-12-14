@@ -7,7 +7,7 @@ from collections.abc import Callable
 from time import monotonic
 from typing import Any
 
-from scripts.interviews.offline_sop_pipeline import PipelineError
+from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
 
 
 Chat = Callable[[list[dict[str, str]]], Any]
@@ -28,6 +28,7 @@ doctor_budget.remaining_actions 包含本轮动作。finish_only 为 true 时，
 turn_ids 填支持该事实的患者话轮编号。复用适用于当前伤口与时段的既有资料时，填写对应 chart_id。
 未问到的事项可以交接，将未决内容和已确认事实分开。
 没有记录项或待核对项时对应数组留空。
+若收到 response_correction，上一版输出未通过校验。按相同对话和预算重新提交本轮的完整 JSON。
 """.strip()
 
 PATIENT_SYSTEM = """
@@ -43,8 +44,7 @@ reply 阶段根据医生实际问句回答，只有当医生问到某个事实�
 只输出 JSON 对象 {"text":"患者的一句自然答话","disclosures":[{"fact_id":"使用的病例事实 ID",
 "quote":"本答话中支持该事实的精确片段"}]}。已说过的同一事实再次说明时仍可引用其 ID。
 确实没有披露已知病例事实时，disclosures 为空。不要把事实 ID、字段 ID 或评分信息放入患者答话。
-若收到 response_correction，按同一问答语境修正 JSON。若其中含 original_text，在 text 中逐字保留这句话，
-并修正 disclosures，使每条 quote 都是这句话里的准确引文，且能支持相应事实。
+若收到 response_correction，请按同一问答语境重新提交符合格式的 JSON 和简短自然答话。
 """.strip()
 
 PATIENT_FACT_KEYS = ("id", "field", "state", "value", "scope", "temporal_status", "disclosure", "question", "responses")
@@ -95,24 +95,28 @@ def _patient_profile(case: dict) -> list[dict]:
     return profile
 
 
-def _validate_patient(response: Any, allowed_facts: set[str]) -> tuple[str, list[dict]]:
-    if (not isinstance(response, dict) or set(response) != {"text", "disclosures"}
-            or not _utterance(response["text"], 1200) or not isinstance(response["disclosures"], list)):
+def _validate_patient(response: Any, allowed_facts: set[str]) -> tuple[str, list[dict], list[str]]:
+    if not isinstance(response, dict) or not _utterance(response.get("text"), 1200):
         raise InvalidModelOutput("patient_response_shape")
     text = response["text"].strip()
+    disclosures = response.get("disclosures")
+    if not isinstance(disclosures, list):
+        return text, [], ["patient_disclosure_shape"]
     checked = []
+    rejected = []
     seen = set()
-    for disclosure in response["disclosures"]:
+    for disclosure in disclosures:
         if (not isinstance(disclosure, dict) or set(disclosure) != {"fact_id", "quote"}
                 or not isinstance(disclosure["fact_id"], str) or disclosure["fact_id"] in seen):
-            raise InvalidModelOutput("patient_disclosure_shape")
-        if disclosure["fact_id"] not in allowed_facts:
-            raise InvalidModelOutput("patient_disclosure_unavailable")
-        if not _utterance(disclosure["quote"], 1200) or disclosure["quote"] not in text:
-            raise InvalidModelOutput("patient_disclosure_quote_mismatch")
-        seen.add(disclosure["fact_id"])
-        checked.append({"fact_id": disclosure["fact_id"], "quote": disclosure["quote"]})
-    return text, checked
+            rejected.append("patient_disclosure_shape")
+        elif disclosure["fact_id"] not in allowed_facts:
+            rejected.append("patient_disclosure_unavailable")
+        elif not _utterance(disclosure["quote"], 1200) or disclosure["quote"] not in text:
+            rejected.append("patient_disclosure_quote_mismatch")
+        else:
+            seen.add(disclosure["fact_id"])
+            checked.append({"fact_id": disclosure["fact_id"], "quote": disclosure["quote"]})
+    return text, checked, rejected
 
 
 def _validate_patient_turn_ids(value: Any) -> bool:
@@ -188,6 +192,7 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
     status, stop_reason = "turn_limit", "max_doctor_turns"
     failure_stage = None
     actor_flags = []
+    doctor_flags = []
     record_flags = []
 
     def append(role: str, action: str, text: str, **metadata: Any) -> None:
@@ -201,19 +206,17 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
         allowed_facts = {fact["id"] for fact in visible_facts}
         response = supplied if supplied is not None else patient_chat(_messages(PATIENT_SYSTEM, payload))
         try:
-            text, disclosures = _validate_patient(response, allowed_facts)
+            text, disclosures, rejected = _validate_patient(response, allowed_facts)
         except InvalidModelOutput as exc:
             if supplied is not None:
                 raise
             reason = str(exc)
-            correction = {"reason": reason}
-            if isinstance(response, dict) and _utterance(response.get("text"), 1200):
-                correction["original_text"] = response["text"].strip()
             actor_flags.append({"code": "patient_response_retried", "stage": f"patient_{phase}", "reason": reason})
-            response = patient_chat(_messages(PATIENT_SYSTEM, {**payload, "response_correction": correction}))
-            text, disclosures = _validate_patient(response, allowed_facts)
-            if text != correction.get("original_text", text):
-                raise InvalidModelOutput("patient_disclosure_repair_changed_utterance")
+            correction = {**payload, "response_correction": {"reason": reason}}
+            response = patient_chat(_messages(PATIENT_SYSTEM, correction))
+            text, disclosures, rejected = _validate_patient(response, allowed_facts)
+        actor_flags.extend({"code": "patient_disclosure_discarded", "stage": f"patient_{phase}", "reason": reason}
+                           for reason in rejected)
         append("patient", phase, text, disclosures=disclosures)
 
     stage = "patient_opening"
@@ -230,7 +233,13 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                 payload["initial_chart"] = shared_chart
             if instructions is not None:
                 payload["sop"] = instructions
-            action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, payload)))
+            try:
+                action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, payload)))
+            except (InvalidModelOutput, LLMOutputError) as exc:
+                reason = "llm_output_error" if isinstance(exc, LLMOutputError) else str(exc)
+                doctor_flags.append({"code": "doctor_response_retried", "stage": stage, "reason": reason})
+                correction = {**payload, "response_correction": {"reason": reason}}
+                action, text, record = _validate_doctor(doctor_chat(_messages(DOCTOR_SYSTEM, correction)))
             if finish_only and action == "ask":
                 break
             append("doctor", action, text)
@@ -253,6 +262,6 @@ def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
         "failure_stage": failure_stage, "turns": turns, "doctor_record": record, "initial_chart": chart,
         "final_summary": record["summary"] if record else "",
         "doctor_questions": sum(turn["action"] == "ask" for turn in turns),
-        "actor_flags": actor_flags, "doctor_record_flags": record_flags,
+        "actor_flags": actor_flags, "doctor_flags": doctor_flags, "doctor_record_flags": record_flags,
         "model_elapsed_seconds": round(monotonic() - started, 3),
     }

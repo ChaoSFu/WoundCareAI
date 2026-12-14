@@ -58,22 +58,42 @@ class InterviewSopDialogueEvaluationTest(unittest.TestCase):
                 "patient_claim_issues": [], "record_claim_issues": []}
 
     def test_pipeline_counts_both_arms_and_leaves_source_quotes_out_of_summary(self):
+        invalid_handoffs = []
+
+        def doctor(messages):
+            result = self.doctor(messages)
+            request = json.loads(messages[1]["content"])
+            if "sop" in request and result["action"] == "finish" and not invalid_handoffs:
+                result["record"]["handoff"] = [{"field": "wound.pain", "note": "待复核", "turn_ids": "T003"}]
+                invalid_handoffs.append(True)
+            return result
+
+        def patient(messages):
+            result = self.patient(messages)
+            if result["disclosures"]:
+                result["disclosures"].append({"fact_id": "unavailable", "quote": "走路的时候疼"})
+            return result
+
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             report = run_paired([self.case], self.source, self.draft,
-                                {"doctor": self.doctor, "patient": self.patient, "judge": self.judge}, root,
+                                {"doctor": doctor, "patient": patient, "judge": self.judge}, root,
                                 {"repeats": 1, "max_turns": 2, "source_independence": "same_generation_batch"})
             self.assertEqual(report["arms"]["without_sop"]["capture_rate"], 0)
             self.assertEqual(report["arms"]["with_sop"]["capture_rate"], 1)
             self.assertEqual(report["arms"]["without_sop"]["natural_finishes"], 1)
             self.assertEqual(report["arms"]["with_sop"]["budget_finishes"], 1)
             self.assertEqual(report["arms"]["with_sop"]["dialogues_completed"], 1)
+            self.assertEqual(report["arms"]["with_sop"]["completed_and_scored"], 1)
             self.assertEqual(report["paired"]["capture_rate"]["difference_pp"], 100)
             with (root / "run_metrics.csv").open(encoding="utf-8-sig", newline="") as file:
                 rows = {row["arm"]: row for row in csv.DictReader(file)}
             self.assertEqual(rows["with_sop"]["stop_reason"], "budget_forced_close")
             self.assertEqual(rows["with_sop"]["patient_validation_retries"], "0")
             self.assertEqual(rows["with_sop"]["judge_validation_retries"], "0")
+            self.assertEqual(rows["with_sop"]["patient_disclosures_discarded"], "1")
+            self.assertEqual(rows["with_sop"]["doctor_validation_retries"], "1")
+            self.assertEqual(rows["with_sop"]["questions"], "1")
             self.assertNotIn("走路的时候疼", (root / "report.json").read_text())
             self.assertIn("走路的时候疼", (root / "review/0001-01-with_sop.json").read_text())
 
