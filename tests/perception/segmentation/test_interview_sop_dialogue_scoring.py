@@ -1,5 +1,6 @@
 """Regression checks for strict quote and field validation in the judge retry."""
 
+import json
 import unittest
 from unittest.mock import Mock
 
@@ -31,27 +32,82 @@ class InterviewSopDialogueScoringTest(unittest.TestCase):
         }
 
     def test_wrong_field_can_be_corrected_with_a_supported_summary_quote(self):
-        judge = Mock(side_effect=[self.rating("entry_01"), self.rating("summary")])
+        first_rating = self.rating("entry_01")
+        self.dialogue["turns"].append({"turn_id": "T002", "role": "patient", "text": "我新添了一个细节"})
+        issue = {"kind": "unsupported", "fact_id": None, "turn_id": "T002", "quote": "我新添了一个细节"}
+        first_rating["patient_claim_issues"].append(issue)
+        judge = Mock(side_effect=[first_rating, {"record": self.rating("summary")["facts"][0]["record"]}])
 
         scores = score_dialogue(self.case, self.dialogue, judge)
 
         self.assertEqual(scores["correct_record"], 1)
+        self.assertEqual(scores["correct_capture"], 1)
+        self.assertEqual(scores["patient_unsupported_claims"], [issue])
         self.assertEqual(scores["judge_validation_retries"], 1)
+        self.assertEqual(scores["judge_record_repairs"], 1)
         first, retry = (call.args[0] for call in judge.call_args_list)
-        self.assertEqual(first[1], retry[1])
+        original = json.loads(first[1]["content"])
+        filtered = json.loads(retry[1]["content"])
+        self.assertEqual(filtered, {"reference_fact": original["reference_facts"][0], "final_record": [
+            {"record_id": "summary", "text": self.quote},
+        ]})
         self.assertIn("结构化记录的 field 必须与该参照事实的 field 一致", first[0]["content"])
-        self.assertIn("评分引用了其他字段的结构化记录（entry_01）", retry[0]["content"])
 
     def test_wrong_field_and_inexact_replacement_quote_are_rejected(self):
         invalid_replacement = self.rating("summary")
         invalid_replacement["facts"][0]["record"]["evidence"][0]["quote"] = "没说过的话"
-        judge = Mock(side_effect=[self.rating("entry_01"), invalid_replacement])
+        judge = Mock(side_effect=[self.rating("entry_01"), {"record": invalid_replacement["facts"][0]["record"]}])
 
         with self.assertRaisesRegex(DialogueScoringError, "评分引文未出现在引用位置 summary") as captured:
             score_dialogue(self.case, self.dialogue, judge)
 
         self.assertEqual(captured.exception.validation_retries, 1)
         self.assertEqual(judge.call_count, 2)
+
+    def test_missing_record_is_determined_only_when_no_eligible_record_exists(self):
+        self.dialogue["doctor_record"]["summary"] = ""
+        judge = Mock(return_value=self.rating("entry_01"))
+
+        scores = score_dialogue(self.case, self.dialogue, judge)
+
+        judge.assert_called_once()
+        self.assertEqual(scores["judge_validation_retries"], 0)
+        self.assertEqual(scores["judge_record_repairs"], 1)
+        self.assertEqual(scores["correct_capture"], 1)
+        self.assertEqual(scores["fact_scores"][0]["record"], {"status": "missing", "evidence": []})
+
+    def test_repaired_rating_can_use_a_same_field_entry_and_its_chart_reference(self):
+        fact_fields = {"field": "wound.pain", "scope": "current", "state": "present", "value": self.quote}
+        self.case["facts"][0].update(fact_fields)
+        self.dialogue["doctor_record"]["entries"].append({**fact_fields, "turn_ids": ["C001"]})
+        self.dialogue["initial_chart"] = [{**fact_fields, "chart_id": "C001", "applicable_to_current_visit": True},
+                                           {**fact_fields, "chart_id": "C002", "applicable_to_current_visit": True}]
+        first = self.rating("entry_01")
+        first["facts"][0]["dialogue"] = {"status": "missing", "evidence": []}
+        repaired = self.rating("entry_02")["facts"][0]["record"]
+        judge = Mock(side_effect=[first, {"record": repaired, "chart_support": [{
+            "record_id": "entry_02", "chart_id": "C001", "quote": self.quote,
+        }]}])
+
+        scores = score_dialogue(self.case, self.dialogue, judge)
+
+        payload = json.loads(judge.call_args.args[0][1]["content"])
+        self.assertEqual([item["record_id"] for item in payload["final_record"]], ["summary", "entry_02"])
+        self.assertEqual([item["chart_id"] for item in payload["initial_chart"]], ["C001"])
+        self.assertEqual(scores["chart_supported_record"], 1)
+        self.assertEqual(scores["correct_capture"], 0)
+
+    def test_other_validation_error_still_retries_with_full_blind_material(self):
+        invalid = self.rating("summary")
+        invalid["facts"][0]["record"]["evidence"][0]["quote"] = "不存在的引文"
+        judge = Mock(side_effect=[invalid, self.rating("summary")])
+
+        scores = score_dialogue(self.case, self.dialogue, judge)
+
+        first, retry = (call.args[0] for call in judge.call_args_list)
+        self.assertEqual(first[1], retry[1])
+        self.assertEqual(scores["judge_validation_retries"], 1)
+        self.assertEqual(scores["judge_record_repairs"], 0)
 
     def test_valid_response_uses_no_retry(self):
         judge = Mock(return_value=self.rating("summary"))

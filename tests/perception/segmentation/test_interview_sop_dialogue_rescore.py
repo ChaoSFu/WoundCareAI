@@ -1,13 +1,16 @@
 """Check that retrying an invalid judge rating reuses the frozen interview."""
 
+import hashlib
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from scripts.interviews import sop_dialogue_evaluation as evaluation
 from scripts.interviews.offline_sop_pipeline import PipelineError
-from scripts.interviews.sop_dialogue_evaluation import rescore_failed_dialogues, run_paired
+from scripts.interviews.sop_dialogue_evaluation import rescore_saved_dialogues, run_paired
 
 
 class InterviewSopDialogueRescoreTest(unittest.TestCase):
@@ -30,7 +33,14 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
         }
         source_fields = {"fields": [{"id": "wound.pain", "label": "疼痛"}]}
         draft = {"steps": [], "closing": {"summary_prompt": "复述核对"}}
-        setup = {"repeats": 1, "max_turns": 3, "source_independence": "standardized_fixture"}
+        client = Path(evaluation.__file__).with_name("offline_sop_pipeline.py")
+        setup = {
+            "repeats": 1, "max_turns": 3, "source_independence": "standardized_fixture",
+            "judge_model": "fixture-judge", "request_timeout_seconds": 40, "max_tokens": {"judge": 3000},
+            "endpoint_sha256": {"judge": hashlib.sha256(evaluation.DEFAULT_URL.encode()).hexdigest()},
+            "code_sha256": {"offline_sop_pipeline.py": hashlib.sha256(client.read_bytes()).hexdigest(),
+                            "sop_dialogue_scoring.py": "old-scoring-protocol"},
+        }
         run_paired([self.case], source_fields, draft,
                    {"doctor": self.doctor, "patient": self.patient, "judge": self.initial_judge}, self.source, setup)
         self.before = {name: (self.source / name).read_bytes()
@@ -79,7 +89,7 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
     def test_rescores_only_failed_judge_and_preserves_original_dialogues(self):
         judge = Mock(side_effect=self.replacement_judge)
 
-        report = rescore_failed_dialogues(self.source, self.output, judge)
+        report = rescore_saved_dialogues(self.source, self.output, judge)
 
         judge.assert_called_once()
         self.assert_source_unchanged()
@@ -103,7 +113,7 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
     def test_failed_rescore_keeps_missing_score_and_records_new_diagnostic(self):
         judge = Mock(side_effect=PipelineError("本次复评仍失败"))
 
-        report = rescore_failed_dialogues(self.source, self.output, judge)
+        report = rescore_saved_dialogues(self.source, self.output, judge)
 
         judge.assert_called_once()
         self.assert_source_unchanged()
@@ -123,6 +133,43 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
         judge = Mock()
 
         with self.assertRaises(ValueError):
-            rescore_failed_dialogues(self.source, self.output, judge)
+            rescore_saved_dialogues(self.source, self.output, judge)
 
         judge.assert_not_called()
+
+    def test_revised_protocol_scores_all_saved_dialogues(self):
+        def new_judge(messages):
+            request = json.loads(messages[1]["content"])
+            if any(turn["text"] == self.quote for turn in request["dialogue"]):
+                return self.replacement_judge(messages)
+            return self.initial_judge(messages)
+
+        judge = Mock(side_effect=new_judge)
+        report = rescore_saved_dialogues(self.source, self.output, judge, all_dialogues=True)
+
+        self.assert_source_unchanged()
+        self.assertEqual(judge.call_count, 2)
+        self.assertEqual(report["rescore"]["scope"], "all")
+        self.assertEqual(report["rescore"]["attempted"], 2)
+        self.assertEqual(report["rescore"]["scored"], 2)
+        self.assertEqual(report["rescore"]["recovered"], 1)
+
+    def test_cli_requires_all_to_use_a_revised_scorer(self):
+        args = ["evaluation", "rescore", "--report-dir", str(self.source), "--out", str(self.output),
+                "--llm-base-url", evaluation.DEFAULT_URL]
+
+        def judge(url, model, messages, timeout, max_tokens):
+            self.assertEqual((url, model, timeout, max_tokens), (evaluation.DEFAULT_URL, "fixture-judge", 40, 3000))
+            request = json.loads(messages[1]["content"])
+            if any(turn["text"] == self.quote for turn in request["dialogue"]):
+                return self.replacement_judge(messages)
+            return self.initial_judge(messages)
+
+        with patch.object(evaluation, "local_chat", side_effect=judge) as model:
+            with patch.object(sys, "argv", args), self.assertRaises(SystemExit):
+                evaluation.main()
+            model.assert_not_called()
+            with patch.object(sys, "argv", [*args, "--all"]):
+                evaluation.main()
+            self.assertEqual(model.call_count, 2)
+        self.assert_source_unchanged()
