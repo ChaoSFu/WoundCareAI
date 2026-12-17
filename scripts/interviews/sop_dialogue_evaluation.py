@@ -155,6 +155,8 @@ def save_report(output: Path, report: dict) -> None:
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     if rescore:
         rescore_notes = [f"已保存对话复评 · 尝试 {rescore['attempted']} 场 · 产生覆盖率 {rescore['scored']} 场。"]
+        if rescore.get("repair_dialogue_evidence"):
+            rescore_notes.append(f"已启用对话引文单项复评 · 通过校验 {rescore['repaired_dialogue_ratings']} 项。")
         if reviewed_reference:
             rescore_notes.append("医生和患者话轮来自原病例包运行。"
                                  f"无核心事实的病例数为 {reviewed_reference['cases_without_core']}。")
@@ -186,11 +188,11 @@ def save_report(output: Path, report: dict) -> None:
     secure_write(output / "report.md", "\n".join(lines))
 
 
-def assess_dialogue(case: dict, dialogue: dict, judge_chat) -> tuple:
+def assess_dialogue(case: dict, dialogue: dict, judge_chat, *, repair_dialogue_evidence: bool = False) -> tuple:
     scoring, error, retries = None, None, 0
     if dialogue["turns"]:
         try:
-            scoring = score_dialogue(case, dialogue, judge_chat)
+            scoring = score_dialogue(case, dialogue, judge_chat, repair_dialogue_evidence=repair_dialogue_evidence)
             retries = scoring.get("judge_validation_retries", 0)
         except (PipelineError, ValueError, TypeError, KeyError) as exc:
             error = str(exc)
@@ -309,7 +311,7 @@ def run_experiment(cases: list[dict], source: dict, arms: dict, contrasts: dict,
 
 
 def rescore_saved_dialogues(source: Path, output: Path, judge_chat, *, all_dialogues: bool = False,
-                            reference_review: Path | None = None) -> dict:
+                            reference_review: Path | None = None, repair_dialogue_evidence: bool = False) -> dict:
     """Reassess saved dialogues as a separate report."""
     if reference_review is not None and not all_dialogues:
         raise ValueError("使用复核后的核心事实须加 --all，统一复评各组。")
@@ -365,6 +367,7 @@ def rescore_saved_dialogues(source: Path, output: Path, judge_chat, *, all_dialo
         if output.exists():
             raise FileExistsError(f"复评目录已存在 · {output}")
         attempted = rescored = recovered = 0
+        repaired_dialogue_ratings = 0
         with TemporaryDirectory(prefix=".rescore-", dir=output.parent) as scratch:
             staging = Path(scratch)
             for name, review in checkpoints.items():
@@ -378,6 +381,7 @@ def rescore_saved_dialogues(source: Path, output: Path, judge_chat, *, all_dialo
                     attempted += 1
                     score, error, assessment = assess_dialogue(
                         {"facts": review["reference_facts"]}, review["dialogue"], judge_chat,
+                        repair_dialogue_evidence=repair_dialogue_evidence,
                     )
                     review["original_scoring_error"] = review["scoring_error"]
                     review.update(scoring=score, scoring_error=error)
@@ -386,6 +390,7 @@ def rescore_saved_dialogues(source: Path, output: Path, judge_chat, *, all_dialo
                     scored = measures.get("capture_rate") is not None
                     rescored += scored
                     recovered += missing and scored
+                    repaired_dialogue_ratings += (score or {}).get("judge_dialogue_repairs", 0)
                     outcome = "已复评" if error is None else f"评分仍失败 · {error}"
                     print(f"{review['arm']} · {outcome}", flush=True)
                 save_json(staging / "review" / name, review)
@@ -401,6 +406,8 @@ def rescore_saved_dialogues(source: Path, output: Path, judge_chat, *, all_dialo
                 "model_client_sha256": hashlib.sha256(Path(__file__).with_name("offline_sop_pipeline.py").read_bytes()).hexdigest(),
                 "evaluator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             }
+            if repair_dialogue_evidence:
+                report["rescore"].update(repair_dialogue_evidence=True, repaired_dialogue_ratings=repaired_dialogue_ratings)
             if reference_review is not None:
                 report["rescore"]["reference_review"] = {
                     "sha256": review_digest,
@@ -472,6 +479,8 @@ def main() -> None:
     rescore.add_argument("--report-dir", type=Path, required=True)
     rescore.add_argument("--out", type=Path, required=True)
     rescore.add_argument("--all", action="store_true", dest="all_dialogues", help="用当前评分协议统一复评所有已有对话。")
+    rescore.add_argument("--repair-dialogue-evidence", action="store_true",
+                         help="启用对单条事实的无效患者引文复评。默认只复评原来评分失败的场次。")
     rescore.add_argument("--reference-review", type=Path,
                          help="已审参考事实表，配合 --all 统一复评各组的已有话轮。")
     rescore.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
@@ -505,7 +514,10 @@ def main() -> None:
             plan, _ = read_frozen(args.report_dir / "run_plan.json")
             setup = plan["setup"]
             if not args.all_dialogues:
-                for name in ("sop_dialogue_scoring.py", "offline_sop_pipeline.py"):
+                code_files = ["offline_sop_pipeline.py"]
+                if not args.repair_dialogue_evidence:
+                    code_files.append("sop_dialogue_scoring.py")
+                for name in code_files:
                     digest = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                     if setup["code_sha256"].get(name) != digest:
                         raise ValueError(f"复评版本不同 · {name}。更新了评分协议时可用 --all 统一复评。")
@@ -517,6 +529,7 @@ def main() -> None:
                     setup["request_timeout_seconds"], setup["max_tokens"]["judge"],
                 ),
                 all_dialogues=args.all_dialogues, reference_review=args.reference_review,
+                repair_dialogue_evidence=args.repair_dialogue_evidence,
             )
             print(args.out / "report.md")
             return

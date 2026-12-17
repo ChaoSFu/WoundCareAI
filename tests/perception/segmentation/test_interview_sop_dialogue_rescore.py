@@ -228,3 +228,36 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
                 evaluation.main()
             self.assertEqual(model.call_count, 2)
         self.assert_source_unchanged()
+
+    def test_cli_dialogue_evidence_repair_only_rescores_the_failed_session(self):
+        args = ["evaluation", "rescore", "--report-dir", str(self.source), "--out", str(self.output),
+                "--llm-base-url", evaluation.DEFAULT_URL, "--repair-dialogue-evidence"]
+        initial = None
+
+        def judge(url, model, messages, timeout, max_tokens):
+            nonlocal initial
+            self.assertEqual((url, model, timeout, max_tokens), (evaluation.DEFAULT_URL, "fixture-judge", 40, 3000))
+            request = json.loads(messages[1]["content"])
+            if "reference_facts" in request:
+                verdict = self.replacement_judge(messages)
+                initial = verdict["facts"][0]["dialogue"]
+                verdict["facts"][0]["dialogue"] = {"status": "correct", "evidence": [
+                    {"turn_id": initial["evidence"][0]["turn_id"], "quote": "不存在的引文"},
+                ]}
+                return verdict
+            self.assertEqual(set(request), {"reference_fact", "dialogue"})
+            self.assertEqual(request["reference_fact"]["id"], "F1")
+            return {"dialogue": initial}
+
+        with patch.object(evaluation, "local_chat", side_effect=judge) as model, patch.object(sys, "argv", args):
+            evaluation.main()
+            self.assertEqual(model.call_count, 2)
+
+        self.assert_source_unchanged()
+        report = json.loads((self.output / "report.json").read_text())
+        self.assertEqual(report["rescore"]["attempted"], 1)
+        self.assertEqual(report["rescore"]["recovered"], 1)
+        self.assertTrue(report["rescore"]["repair_dialogue_evidence"])
+        self.assertEqual(report["rescore"]["repaired_dialogue_ratings"], 1)
+        self.assertEqual(json.loads((self.output / self.scored_name).read_text()),
+                         json.loads(self.before[self.scored_name]))

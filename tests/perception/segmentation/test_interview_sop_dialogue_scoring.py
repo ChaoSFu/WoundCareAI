@@ -151,6 +151,43 @@ class InterviewSopDialogueScoringTest(unittest.TestCase):
         self.assertEqual(scores["judge_validation_retries"], 1)
         self.assertEqual(scores["judge_record_repairs"], 0)
 
+    def test_dialogue_quote_repair_keeps_other_facts_and_runs_record_review(self):
+        invalid = self.rating("entry_01")
+        invalid["facts"][0]["dialogue"]["evidence"][0]["quote"] = "不存在的引文"
+        self.case["facts"].append({"id": "F2", "field": "wound.odor", "value": "没有气味", "scorable": True})
+        missing = {"status": "missing", "evidence": []}
+        invalid["facts"].append({"fact_id": "F2", "dialogue": missing, "record": missing})
+        original = self.rating("summary")["facts"][0]
+        judge = Mock(side_effect=[invalid, {"dialogue": original["dialogue"]}, {"record": original["record"]}])
+
+        scores = score_dialogue(self.case, self.dialogue, judge, repair_dialogue_evidence=True)
+
+        self.assertEqual(judge.call_count, 3)
+        full, capture_review, record_review = [json.loads(call.args[0][1]["content"]) for call in judge.call_args_list]
+        self.assertEqual(capture_review, {
+            "reference_fact": full["reference_facts"][0], "dialogue": full["dialogue"],
+        })
+        self.assertEqual(record_review["reference_fact"], full["reference_facts"][0])
+        self.assertEqual(scores["judge_dialogue_repairs"], 1)
+        self.assertEqual(scores["judge_record_repairs"], 1)
+        self.assertEqual(scores["correct_capture"], 1)
+        self.assertEqual(scores["correct_record"], 1)
+        self.assertEqual(scores["fact_scores"][1]["dialogue"], missing)
+
+    def test_dialogue_quote_repair_rejects_doctor_turn_and_inexact_quote(self):
+        self.dialogue["turns"].insert(0, {"turn_id": "T000", "role": "doctor", "text": self.quote})
+        invalid = self.rating("summary")
+        invalid["facts"][0]["dialogue"]["evidence"][0]["turn_id"] = "T000"
+        for evidence in ({"turn_id": "T000", "quote": self.quote}, {"turn_id": "T001", "quote": "没说过的话"}):
+            with self.subTest(evidence=evidence):
+                judge = Mock(side_effect=[invalid, {"dialogue": {"status": "correct", "evidence": [evidence]}}])
+
+                with self.assertRaises(DialogueScoringError) as captured:
+                    score_dialogue(self.case, self.dialogue, judge, repair_dialogue_evidence=True)
+
+                self.assertEqual(captured.exception.validation_retries, 1)
+                self.assertEqual(judge.call_count, 2)
+
     def test_valid_response_uses_no_retry(self):
         judge = Mock(return_value=self.rating("summary"))
 
