@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
-from scripts.interviews.sop_dialogue_runtime import run_dialogue
+from scripts.interviews.sop_dialogue_runtime import prepare_recovery_handoff, run_dialogue
 
 
 class InterviewSopDialogueRuntimeTest(unittest.TestCase):
@@ -145,6 +145,37 @@ class InterviewSopDialogueRuntimeTest(unittest.TestCase):
         self.assertEqual(dialogue["turns"][-1]["text"], handoff["text"])
         self.assertEqual(dialogue["doctor_flags"][0]["reason"], "doctor_finish_contains_question")
         patient.assert_called_once()
+
+    def test_recovery_handoff_moves_only_unresolved_entries_without_an_eligible_source(self):
+        dialogue = {"turns": [{"turn_id": "T001", "role": "doctor", "text": "您记得成因吗？"},
+                              {"turn_id": "T002", "role": "patient", "text": "记不清。"}],
+                    "initial_chart": [{"chart_id": "C001", "field": "wound.change",
+                                       "applicable_to_current_visit": True}]}
+        fields = dict.fromkeys(("wound.cause", "wound.onset", "wound.pain", "wound.change"), "")
+        entries = [
+            {"field": field, "state": state, "value": "模型记录", "scope": "current", "turn_ids": references}
+            for field, state, references in (
+                ("wound.cause", "uncertain", []),
+                ("wound.onset", "unknown", ["T001"]),
+                ("wound.pain", "uncertain", ["T002", "T999"]),
+                ("wound.change", "uncertain", ["C001"]),
+                ("wound.onset", "present", ["T999"]),
+            )
+        ]
+        record = {"summary": "待核查病历", "entries": entries, "handoff": []}
+        derived, flags, moved = prepare_recovery_handoff(record, dialogue, fields)
+
+        self.assertEqual(derived["entries"], entries[2:])
+        self.assertEqual(derived["summary"], record["summary"])
+        self.assertEqual(len(record["entries"]), 5)
+        self.assertEqual(record["handoff"], [])
+        self.assertEqual([(item["field"], item["turn_ids"]) for item in derived["handoff"]],
+                         [("wound.cause", []), ("wound.onset", [])])
+        self.assertTrue(all("模型记录" not in item["note"] for item in derived["handoff"]))
+        self.assertEqual(moved, [{"entry": 1, "field": "wound.cause", "previous_state": "uncertain"},
+                                 {"entry": 2, "field": "wound.onset", "previous_state": "unknown"}])
+        self.assertEqual([flag["entry"] for flag in flags], [1, 3])
+        self.assertEqual(prepare_recovery_handoff(derived, dialogue, fields), (derived, flags, []))
 
     def test_third_identical_question_requires_a_repair(self):
         compound = {"action": "ask", "text": "请问目前有没有用药，或者有没有糖尿病、高血压病史？"}

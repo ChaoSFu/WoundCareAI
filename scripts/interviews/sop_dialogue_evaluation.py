@@ -27,7 +27,12 @@ from scripts.interviews.sop_dialogue_reference import (
     complete_reference_review,
     export_reference_review,
 )
-from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, recover_doctor_record, run_dialogue
+from scripts.interviews.sop_dialogue_runtime import (
+    InvalidModelOutput,
+    prepare_recovery_handoff,
+    recover_doctor_record,
+    run_dialogue,
+)
 from scripts.interviews.sop_dialogue_scoring import score_dialogue
 from scripts.interviews.sop_dialogue_standardized import prepare_standardized_packet
 from scripts.interviews.sop_evaluation import DEFAULT_CASES, DEFAULT_COMPARISON, load_comparison, read_frozen
@@ -424,7 +429,8 @@ def run_paired(cases: list[dict], source: dict, draft: dict, chats: dict, output
     return run_experiment(cases, source, arms, contrasts, chats, output, setup)
 
 
-def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, repeat: int, base_url: str) -> dict:
+def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, repeat: int, base_url: str, *,
+                          from_recovery: Path | None = None) -> dict:
     """Diagnose one failed close without changing the historical run or its scores."""
     source, output = source.resolve(), output.resolve()
     if source == output or source in output.parents:
@@ -434,7 +440,7 @@ def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, re
     setup = report["setup"]
     if report["schema"] != REPORT_SCHEMA or report["phase"] != "finished" or setup != plan["setup"]:
         raise ValueError("收尾恢复需要已结束且与试验计划一致的原报告。")
-    if setup["endpoint_sha256"]["doctor"] != hashlib.sha256(base_url.encode()).hexdigest():
+    if from_recovery is None and setup["endpoint_sha256"]["doctor"] != hashlib.sha256(base_url.encode()).hexdigest():
         raise ValueError("收尾恢复须使用原医生模型地址，请用 --llm-base-url 指定。")
     cases = [(number, case) for number, case in enumerate(plan["cases"], 1) if case["id"] == case_id]
     if len(cases) != 1 or arm not in plan["arm_order"] or not 1 <= repeat <= setup["repeats"]:
@@ -471,13 +477,25 @@ def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, re
     with session_write_lock(output):
         if output.exists():
             raise FileExistsError(f"恢复文件已存在 · {output}")
-        try:
-            record, flags = recover_doctor_record(dialogue, checkpoint["field_labels"], doctor_chat)
-        except (InvalidModelOutput, PipelineError, OSError) as exc:
-            reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
-            result["recovery"] = {"status": "failed", "reason": reason}
-        else:
+        if from_recovery is not None:
+            saved, recovery_digest = read_frozen(from_recovery)
+            keys = ("schema", "case_id", "arm", "repeat", "source_report_sha256", "source_run_plan_sha256",
+                    "source_checkpoint_sha256")
+            if any(saved.get(key) != result[key] for key in keys) or saved["recovery"]["status"] != "record_validated":
+                raise ValueError("恢复记录与原场次或输入校验值不一致。")
+            record, flags, moved = prepare_recovery_handoff(
+                saved["recovery"]["doctor_record"], dialogue, checkpoint["field_labels"],
+            )
+            result.update(source_recovery_sha256=recovery_digest, unresolved_entries_moved=moved)
             result["recovery"] = {"status": "record_validated", "doctor_record": record, "record_flags": flags}
+        else:
+            try:
+                record, flags = recover_doctor_record(dialogue, checkpoint["field_labels"], doctor_chat)
+            except (InvalidModelOutput, PipelineError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+                result["recovery"] = {"status": "failed", "reason": reason}
+            else:
+                result["recovery"] = {"status": "record_validated", "doctor_record": record, "record_flags": flags}
         save_json(output, result)
     return result
 
@@ -548,6 +566,8 @@ def main() -> None:
     recover.add_argument("--arm", choices=ARM_LABELS, required=True)
     recover.add_argument("--repeat", type=int, default=1)
     recover.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
+    recover.add_argument("--from-recovery", type=Path,
+                         help="读取已有恢复记录，将缺少有效来源的待核对项转入交接。无需调用模型。")
     recover.add_argument("--out", type=Path, required=True, help="用于保存诊断的全新 JSON 文件。")
     args = parser.parse_args()
     if args.command in {"prepare", "run"} and (args.timeout < 1 or (args.limit is not None and args.limit < 1)):
@@ -563,13 +583,16 @@ def main() -> None:
 
     try:
         if args.command == "recover-closing":
-            recovery = recover_saved_closing(args.report_dir, args.out, args.case_id, args.arm, args.repeat,
-                                             args.llm_base_url)["recovery"]
+            result = recover_saved_closing(args.report_dir, args.out, args.case_id, args.arm, args.repeat,
+                                           args.llm_base_url, from_recovery=args.from_recovery)
+            recovery = result["recovery"]
             if recovery["status"] == "failed":
                 parser.exit(1, f"收尾恢复失败 · {recovery['reason']} · {args.out}\n")
             record = recovery["doctor_record"]
             print(f"收尾记录通过格式校验 · {len(record['entries'])} 条记录 · "
                   f"{len(record['handoff'])} 条交接 · {len(recovery['record_flags'])} 条证据警告")
+            for move in result.get("unresolved_entries_moved", []):
+                print(f"转入待核对交接 · 原记录 {move['entry']} · {move['field']} · {move['previous_state']}")
             print(args.out)
             return
         if args.command == "review-reference":

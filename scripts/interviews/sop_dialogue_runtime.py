@@ -300,6 +300,33 @@ def recover_doctor_record(dialogue: dict, fields: dict[str, str], doctor_chat: C
     return record, _record_flags(record, fields, turns, chart)
 
 
+def prepare_recovery_handoff(record: dict, dialogue: dict, fields: dict[str, str]) -> tuple[dict, list[dict], list[dict]]:
+    """Move unresolved entries with no eligible source into a derived handoff."""
+    _, _, record = _validate_doctor({"action": "finish", "text": "本次采集已结束。", "record": record})
+    turns = dialogue["turns"]
+    patient_ids = {turn["turn_id"] for turn in turns if turn["role"] == "patient"}
+    chart = [entry for entry in dialogue.get("initial_chart", []) if entry.get("applicable_to_current_visit") is True]
+    entries, moved = [], []
+    handoff = list(record["handoff"])
+    note = "缺少可核对的患者话轮或适用资料，请核实。"
+    pending_fields = {item["field"] for item in handoff if item["note"] == note and not item["turn_ids"]}
+    for index, entry in enumerate(record["entries"], 1):
+        field = entry["field"]
+        references = set(entry["turn_ids"])
+        has_source = bool(references & patient_ids) or any(
+            item["chart_id"] in references and item["field"] == field for item in chart
+        )
+        if field not in fields or entry["state"] not in {"uncertain", "unknown"} or has_source:
+            entries.append(entry)
+            continue
+        moved.append({"entry": index, "field": field, "previous_state": entry["state"]})
+        if field not in pending_fields:
+            handoff.append({"field": field, "note": note, "turn_ids": []})
+            pending_fields.add(field)
+    derived = {**record, "entries": entries, "handoff": handoff}
+    return derived, _record_flags(derived, fields, turns, chart), moved
+
+
 def run_dialogue(case: dict, field_labels: dict[str, str], draft: dict | None,
                  doctor_chat: Chat, patient_chat: Chat, *, max_doctor_turns: int = 24,
                  opening_response: dict | None = None) -> dict:

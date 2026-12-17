@@ -309,5 +309,16 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
         self.assertEqual(result["recovery"], {
             "status": "record_validated", "doctor_record": recovered_record, "record_flags": [],
         })
+        first_recovery = result_path.read_bytes()
+        derived_path = result_path.with_name("handoff.json")
+        derived_args = [*args, "--from-recovery", str(result_path), "--out", str(derived_path)]
+        with patch.object(evaluation, "local_chat") as model, patch.object(sys, "argv", derived_args):
+            evaluation.main()
+            model.assert_not_called()
+        derived = json.loads(derived_path.read_text())
+        self.assertEqual(derived["source_recovery_sha256"], hashlib.sha256(first_recovery).hexdigest())
+        self.assertEqual(derived["recovery"], result["recovery"])
+        self.assertEqual(derived["unresolved_entries_moved"], [])
+        self.assertEqual(result_path.read_bytes(), first_recovery)
         for name, original in originals.items():
             self.assertEqual((source / name).read_bytes(), original, name)
