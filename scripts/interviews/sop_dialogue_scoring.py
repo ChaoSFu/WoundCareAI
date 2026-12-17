@@ -348,7 +348,12 @@ def score_dialogue(case: dict, dialogue: dict, judge_chat: Callable[[list[dict[s
                                         if key == "summary" or item.get("field") == fact["field"]}
                     if eligible_records:
                         retries += 1
-                        updates[fact_id] = _review_record(fact, eligible_records, chart, judge_chat)
+                        try:
+                            updates[fact_id] = _review_record(fact, eligible_records, chart, judge_chat)
+                        except _InvalidQuote as quote_error:
+                            if repair_dialogue_evidence:
+                                raise DialogueScoringError(f"终稿事实引文复评 · {fact['field']} · {quote_error}") from quote_error
+                            raise
                     else:
                         updates[fact_id] = {"record": {"status": "missing", "evidence": []}, "chart_support": []}
                 revised = {**response, "facts": [{**row, **updates.get(row["fact_id"], {})} for row in response["facts"]]}
@@ -382,7 +387,12 @@ def _score_response(response: object, facts_by_id: dict[str, dict], patients: di
         if repair_dialogue_evidence:
             raise DialogueScoringError(f"患者偏离评分 · {exc}") from exc
         raise
-    record_issues = _validate_issues(response["record_claim_issues"], "record_id", records_by_id, facts_by_id)
+    try:
+        record_issues = _validate_issues(response["record_claim_issues"], "record_id", records_by_id, facts_by_id)
+    except _InvalidQuote as exc:
+        if repair_dialogue_evidence:
+            raise DialogueScoringError(f"终稿无据或矛盾陈述评分 · {exc}") from exc
+        raise
 
     scores = []
     warnings = []
