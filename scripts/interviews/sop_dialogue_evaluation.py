@@ -429,19 +429,13 @@ def run_paired(cases: list[dict], source: dict, draft: dict, chats: dict, output
     return run_experiment(cases, source, arms, contrasts, chats, output, setup)
 
 
-def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, repeat: int, base_url: str, *,
-                          from_recovery: Path | None = None) -> dict:
-    """Diagnose one failed close without changing the historical run or its scores."""
-    source, output = source.resolve(), output.resolve()
-    if source == output or source in output.parents:
-        raise ValueError("收尾恢复须写入原结果目录以外的新文件。")
+def load_saved_dialogue_run(source: Path, case_id: str, arm: str, repeat: int) -> tuple[dict, dict, dict]:
+    """Load one checkpoint and verify its match with the original run."""
     report, report_digest = read_frozen(source / "report.json")
     plan, plan_digest = read_frozen(source / "run_plan.json")
     setup = report["setup"]
     if report["schema"] != REPORT_SCHEMA or report["phase"] != "finished" or setup != plan["setup"]:
-        raise ValueError("收尾恢复需要已结束且与试验计划一致的原报告。")
-    if from_recovery is None and setup["endpoint_sha256"]["doctor"] != hashlib.sha256(base_url.encode()).hexdigest():
-        raise ValueError("收尾恢复须使用原医生模型地址，请用 --llm-base-url 指定。")
+        raise ValueError("需要已结束且与试验计划一致的原报告。")
     cases = [(number, case) for number, case in enumerate(plan["cases"], 1) if case["id"] == case_id]
     if len(cases) != 1 or arm not in plan["arm_order"] or not 1 <= repeat <= setup["repeats"]:
         raise ValueError("指定病例、组别或轮次与原计划不符。")
@@ -454,6 +448,21 @@ def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, re
             or dialogue["case_id"] != case_id
             or any(dialogue[key] != rows[0][key] for key in ("status", "stop_reason", "failure_stage"))):
         raise ValueError("场次检查点与报告不一致。")
+    hashes = {"source_report_sha256": report_digest, "source_run_plan_sha256": plan_digest,
+              "source_checkpoint_sha256": digest}
+    return checkpoint, setup, hashes
+
+
+def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, repeat: int, base_url: str, *,
+                          from_recovery: Path | None = None) -> dict:
+    """Diagnose one failed close without changing the historical run or its scores."""
+    source, output = source.resolve(), output.resolve()
+    if source == output or source in output.parents:
+        raise ValueError("收尾恢复须写入原结果目录以外的新文件。")
+    checkpoint, setup, hashes = load_saved_dialogue_run(source, case_id, arm, repeat)
+    if from_recovery is None and setup["endpoint_sha256"]["doctor"] != hashlib.sha256(base_url.encode()).hexdigest():
+        raise ValueError("收尾恢复须使用原医生模型地址，请用 --llm-base-url 指定。")
+    dialogue = checkpoint["dialogue"]
     if (dialogue["status"] != "failed" or dialogue["stop_reason"] != "doctor_finish_contains_question"
             or dialogue["failure_stage"] != "doctor" or dialogue["doctor_record"] is not None
             or not dialogue["turns"] or dialogue["turns"][-1]["role"] != "patient"):
@@ -462,13 +471,12 @@ def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, re
     model = setup["doctor_model"]
     result = {
         "schema": "sop-closing-recovery/v1", "case_id": case_id, "arm": arm, "repeat": repeat,
-        "source_report_sha256": report_digest, "source_run_plan_sha256": plan_digest,
-        "source_checkpoint_sha256": digest, "doctor_model": model,
+        **hashes, "doctor_model": model,
         "recovery_code_sha256": {
             name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
             for name in ("sop_dialogue_evaluation.py", "sop_dialogue_runtime.py", "offline_sop_pipeline.py")
         },
-        "original": {key: rows[0][key] for key in ("status", "stop_reason", "questions")},
+        "original": {key: checkpoint["metrics"][key] for key in ("status", "stop_reason", "questions")},
     }
 
     def doctor_chat(messages: list[dict[str, str]]) -> object:

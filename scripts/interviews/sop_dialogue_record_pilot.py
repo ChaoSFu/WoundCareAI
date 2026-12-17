@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Compare record generation on one frozen, completed interview."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.interviews.offline_sop_pipeline import PipelineError, local_chat
+from scripts.interviews.sop_dialogue_evaluation import (
+    ARM_LABELS,
+    DEFAULT_URL,
+    assess_dialogue,
+    load_saved_dialogue_run,
+    save_json,
+)
+from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, extract_record_evidence, recover_doctor_record
+from src.perception.segmentation.interview_simulation_state import session_write_lock
+
+
+def compare_records(checkpoint: dict, doctor_chat, judge_chat) -> dict:
+    """Generate two records and score their retention of the same fixed facts."""
+    stored = checkpoint["dialogue"]
+    if (stored["status"] != "completed" or not stored["turns"]
+            or (stored["turns"][-1]["role"], stored["turns"][-1]["action"]) != ("doctor", "finish")):
+        raise ValueError("终稿对照须使用有完整收尾的原问诊。")
+    dialogue = {
+        "turns": [{key: turn[key] for key in ("turn_id", "role", "text")} for turn in stored["turns"][:-1]],
+        "initial_chart": stored.get("initial_chart", []),
+    }
+    case = {"facts": checkpoint["reference_facts"]}
+    fields = checkpoint["field_labels"]
+    old_scores = (checkpoint["scoring"] or {}).get("fact_scores", [])
+    baseline = {row["fact_id"]: row["dialogue"]["status"] for row in old_scores}
+    eligible = {fact["id"] for fact in case["facts"] if fact["scorable"] is True}
+    captured = {fact_id for fact_id, status in baseline.items() if status == "correct"}
+    if set(baseline) != eligible or len(old_scores) != len(eligible) or not captured:
+        raise ValueError("原场次缺少可用的已采集事实评分。")
+
+    def generate(evidence=None) -> dict:
+        try:
+            record, flags = recover_doctor_record(dialogue, fields, doctor_chat, evidence=evidence)
+        except (InvalidModelOutput, PipelineError, OSError) as exc:
+            error = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+            return {"generation_error": error}
+        return {"doctor_record": record, "record_flags": flags}
+
+    arms = {"direct": generate()}
+    try:
+        candidates, rejected = extract_record_evidence(dialogue, fields, doctor_chat)
+    except (InvalidModelOutput, PipelineError, OSError) as exc:
+        error = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+        extraction = {"error": error}
+        arms["with_evidence"] = {"generation_error": "evidence_extraction_failed"}
+    else:
+        extraction = {"candidates": candidates, "rejected": rejected}
+        arms["with_evidence"] = generate(candidates) if candidates else {"generation_error": "no_valid_evidence"}
+
+    for arm in arms.values():
+        if "doctor_record" not in arm:
+            continue
+        scoring, error, _ = assess_dialogue(
+            case, {**dialogue, "doctor_record": arm["doctor_record"]}, judge_chat, repair_dialogue_evidence=True,
+        )
+        if scoring is None:
+            arm["scoring_error"] = error
+            continue
+        ratings = {row["fact_id"]: row for row in scoring["fact_scores"]}
+        arm.update(
+            scoring=scoring,
+            captured_and_recorded=sum(ratings[fact_id]["supported_record_status"] == "correct" for fact_id in captured),
+            capture_changed=[fact_id for fact_id, status in baseline.items()
+                             if ratings[fact_id]["dialogue"]["status"] != status],
+        )
+
+    scored = all("scoring" in arm for arm in arms.values())
+    stable = scored and all(not arm["capture_changed"] for arm in arms.values())
+    difference = None
+    if stable:
+        delta = arms["with_evidence"]["captured_and_recorded"] - arms["direct"]["captured_and_recorded"]
+        difference = 100 * delta / len(captured)
+    return {
+        "fixed_capture_fact_ids": sorted(captured), "evidence_extraction": extraction, "arms": arms,
+        "retention_difference_pp": difference,
+    }
+
+
+def run_pilot(source: Path, out: Path, case_id: str, arm: str, repeat: int, doctor_url: str, judge_url: str) -> dict:
+    source, out = source.resolve(), out.resolve()
+    if source == out or source in out.parents:
+        raise ValueError("终稿对照须写入原结果目录以外的新文件。")
+    checkpoint, setup, provenance = load_saved_dialogue_run(source, case_id, arm, repeat)
+    for role, url in (("doctor", doctor_url), ("judge", judge_url)):
+        if setup["endpoint_sha256"][role] != hashlib.sha256(url.encode()).hexdigest():
+            raise ValueError(f"终稿对照须使用原 {role} 模型地址。")
+
+    def chat(role: str, url: str):
+        return lambda messages: local_chat(
+            url, setup[f"{role}_model"], messages, setup["request_timeout_seconds"], setup["max_tokens"][role],
+        )
+
+    with session_write_lock(out):
+        if out.exists():
+            raise FileExistsError(f"终稿对照文件已存在 · {out}")
+        result = compare_records(checkpoint, chat("doctor", doctor_url), chat("judge", judge_url))
+        result.update(
+            schema="sop-frozen-dialogue-record-pilot/v1", case_id=case_id, source_arm=arm, repeat=repeat,
+            **provenance, doctor_model=setup["doctor_model"], judge_model=setup["judge_model"],
+            request_timeout_seconds=setup["request_timeout_seconds"],
+            max_tokens={role: setup["max_tokens"][role] for role in ("doctor", "judge")},
+            code_sha256={
+                name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                for name in ("sop_dialogue_record_pilot.py", "sop_dialogue_runtime.py", "sop_dialogue_scoring.py",
+                             "sop_dialogue_evaluation.py", "offline_sop_pipeline.py")
+            },
+        )
+        save_json(out, result)
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report-dir", type=Path, required=True, help="包含运行计划的原问诊结果目录。")
+    parser.add_argument("--case-id", required=True)
+    parser.add_argument("--arm", choices=ARM_LABELS, required=True, help="固定该组已保存的单场问答。")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
+    parser.add_argument("--judge-llm-base-url")
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        result = run_pilot(args.report_dir, args.out, args.case_id, args.arm, args.repeat,
+                           args.llm_base_url, args.judge_llm_base_url or args.llm_base_url)
+    except (OSError, PipelineError, ValueError, TypeError, KeyError) as exc:
+        parser.exit(1, f"终稿对照失败 · {exc}\n")
+
+    count = len(result["fixed_capture_fact_ids"])
+    extraction = result["evidence_extraction"]
+    if "candidates" in extraction:
+        print(f"患者逐字引文 · 通过 {len(extraction['candidates'])} 条 · 丢弃 {extraction['rejected']} 条")
+    for key, label in (("direct", "直接终稿"), ("with_evidence", "附患者引文终稿")):
+        arm = result["arms"][key]
+        if "scoring" in arm:
+            warnings = len(arm["record_flags"])
+            issues = len(arm["scoring"]["summary_unsupported_claims"])
+            print(f"{label} · 已采集事实正确记录 {arm['captured_and_recorded']}/{count} · "
+                  f"采集判定变动 {len(arm['capture_changed'])} 条 · 记录证据警告 {warnings} 条 · 无据或矛盾记录 {issues} 条")
+        else:
+            print(f"{label} · {arm.get('scoring_error') or arm.get('generation_error')}")
+    if all("scoring" in arm for arm in result["arms"].values()):
+        direct = result["arms"]["direct"]["scoring"]["fact_scores"]
+        guided = {row["fact_id"]: row for row in result["arms"]["with_evidence"]["scoring"]["fact_scores"]}
+        for row in direct:
+            fact_id = row["fact_id"]
+            if fact_id in result["fixed_capture_fact_ids"]:
+                print(f"{row['field']} · {row['supported_record_status']} → {guided[fact_id]['supported_record_status']}")
+    difference = result["retention_difference_pp"]
+    if difference is not None:
+        print(f"终稿留存差 {difference:+.2f} 个百分点")
+    else:
+        print("终稿留存差暂缺，详见逐组评分或采集判定变动。")
+    print(args.out)
+    if any("scoring" not in arm for arm in result["arms"].values()):
+        parser.exit(1, "终稿对照材料已保存，尚有版本缺少评分。\n")
+
+
+if __name__ == "__main__":
+    main()
