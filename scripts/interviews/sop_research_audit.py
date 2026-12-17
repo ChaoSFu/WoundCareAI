@@ -286,19 +286,22 @@ def write_audit(args: argparse.Namespace) -> None:
     corpus = [audit_corpus(project_root, batch) for batch in args.batch_id]
     frozen = audit_comparison(comparison)
     experiments = audit_experiments(sessions)
-    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_root, text=True, capture_output=True)
-    tree = subprocess.run(["git", "status", "--porcelain"], cwd=project_root, text=True, capture_output=True)
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True)
+    tree = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, text=True, capture_output=True)
+    data_git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_root, text=True, capture_output=True)
     inventory = {
         "audit_schema": "wound-sop-research-audit/v1",
         "git_commit": git.stdout.strip() if git.returncode == 0 else None,
         "git_dirty": bool(tree.stdout.strip()) if tree.returncode == 0 else None,
+        "source_project_git_commit": data_git.stdout.strip() if data_git.returncode == 0 else None,
         "audit_code_sha256": digest_file(Path(__file__)),
         "frozen_comparison": frozen,
         "corpus_batches": [{"batch_id": item["batch_id"], "status": item["status"]} for item in corpus],
         "experiment_status": experiments["status"],
     }
     lines = ["# 伤口问诊 SOP 研究审计", "",
-             f"当前 checkout 版本为 `{inventory['git_commit'] or '未获取'}`。如有工作区改动，以审计脚本哈希标识本次实现。",
+             f"审计代码版本为 `{inventory['git_commit'] or '未获取'}`，"
+             f"数据目录所在项目版本为 `{inventory['source_project_git_commit'] or '未获取'}`。",
              "冻结 SOP 状态为 " + frozen["status"] + "。", "",
              "审计仅读取指定磁盘范围。缺少服务端源文件时，相应指标仍待核实。复评报告与原问诊运行使用哈希关联。", "",
              "## 语料清单", ""]

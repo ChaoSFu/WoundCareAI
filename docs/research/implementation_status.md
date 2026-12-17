@@ -11,7 +11,7 @@
 
 ## 运行基线审计
 
-在保存真实语料和实验结果的服务器执行。输出路径应是未创建的新目录。
+在保存真实语料和实验结果的服务器执行。可将审计分支放在单独的检出目录，并用 `--project-root /data/code/WoundCareAI` 读取现有数据。输出路径应是未创建的新目录。
 
 ```bash
 cd /data/code/WoundCareAI
@@ -20,4 +20,4 @@ cd /data/code/WoundCareAI
   --out "data/processed/interviews/research_audit/$(date +%Y%m%d-%H%M%S)"
 ```
 
-根据需要使用 `--evaluation-root` 指向其他结果归档，或用 `--comparison-dir` 指向冻结比较包。输出为 `research_inventory.json`、`data_quality_report.json`、`experiment_lineage.json` 和 `research_audit.md`。结果只登记本次读取到的范围。当前审计不会合并不同实验的独立样本数，事实配对统计中的重复轮次保留原计数单位。规则回放在本阶段登记版本和组别，重算针对现有双模型报告格式。
+根据需要使用 `--evaluation-root` 指向其他结果归档，或用 `--comparison-dir` 指向冻结比较包。输出为 `research_inventory.json`、`data_quality_report.json`、`experiment_lineage.json` 和 `research_audit.md`。清单分别记录审计代码与数据目录所在项目的 Git 版本。事实配对统计中的重复轮次保留原计数单位。规则回放在本阶段登记版本和组别，重算针对现有双模型报告格式。
