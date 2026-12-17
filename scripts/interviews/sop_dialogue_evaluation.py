@@ -27,7 +27,7 @@ from scripts.interviews.sop_dialogue_reference import (
     complete_reference_review,
     export_reference_review,
 )
-from scripts.interviews.sop_dialogue_runtime import run_dialogue
+from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, recover_doctor_record, run_dialogue
 from scripts.interviews.sop_dialogue_scoring import score_dialogue
 from scripts.interviews.sop_dialogue_standardized import prepare_standardized_packet
 from scripts.interviews.sop_evaluation import DEFAULT_CASES, DEFAULT_COMPARISON, load_comparison, read_frozen
@@ -424,6 +424,64 @@ def run_paired(cases: list[dict], source: dict, draft: dict, chats: dict, output
     return run_experiment(cases, source, arms, contrasts, chats, output, setup)
 
 
+def recover_saved_closing(source: Path, output: Path, case_id: str, arm: str, repeat: int, base_url: str) -> dict:
+    """Diagnose one failed close without changing the historical run or its scores."""
+    source, output = source.resolve(), output.resolve()
+    if source == output or source in output.parents:
+        raise ValueError("收尾恢复须写入原结果目录以外的新文件。")
+    report, report_digest = read_frozen(source / "report.json")
+    plan, plan_digest = read_frozen(source / "run_plan.json")
+    setup = report["setup"]
+    if report["schema"] != REPORT_SCHEMA or report["phase"] != "finished" or setup != plan["setup"]:
+        raise ValueError("收尾恢复需要已结束且与试验计划一致的原报告。")
+    if setup["endpoint_sha256"]["doctor"] != hashlib.sha256(base_url.encode()).hexdigest():
+        raise ValueError("收尾恢复须使用原医生模型地址，请用 --llm-base-url 指定。")
+    cases = [(number, case) for number, case in enumerate(plan["cases"], 1) if case["id"] == case_id]
+    if len(cases) != 1 or arm not in plan["arm_order"] or not 1 <= repeat <= setup["repeats"]:
+        raise ValueError("指定病例、组别或轮次与原计划不符。")
+    number, case = cases[0]
+    checkpoint, digest = read_frozen(source / "review" / f"{number:04d}-{repeat:02d}-{arm}.json")
+    dialogue = checkpoint["dialogue"]
+    rows = [row for row in report["runs"] if (row["case"], row["repeat"], row["arm"]) == (number, repeat, arm)]
+    if (rows != [checkpoint["metrics"]] or checkpoint["arm"] != arm or checkpoint["repeat"] != repeat
+            or checkpoint["case_id"] != case_id or checkpoint["source_revision"] != case["revision"]
+            or dialogue["case_id"] != case_id
+            or any(dialogue[key] != rows[0][key] for key in ("status", "stop_reason", "failure_stage"))):
+        raise ValueError("场次检查点与报告不一致。")
+    if (dialogue["status"] != "failed" or dialogue["stop_reason"] != "doctor_finish_contains_question"
+            or dialogue["failure_stage"] != "doctor" or dialogue["doctor_record"] is not None
+            or not dialogue["turns"] or dialogue["turns"][-1]["role"] != "patient"):
+        raise ValueError("该场次没有可恢复的含问句收尾失败。")
+
+    model = setup["doctor_model"]
+    result = {
+        "schema": "sop-closing-recovery/v1", "case_id": case_id, "arm": arm, "repeat": repeat,
+        "source_report_sha256": report_digest, "source_run_plan_sha256": plan_digest,
+        "source_checkpoint_sha256": digest, "doctor_model": model,
+        "recovery_code_sha256": {
+            name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+            for name in ("sop_dialogue_evaluation.py", "sop_dialogue_runtime.py", "offline_sop_pipeline.py")
+        },
+        "original": {key: rows[0][key] for key in ("status", "stop_reason", "questions")},
+    }
+
+    def doctor_chat(messages: list[dict[str, str]]) -> object:
+        return local_chat(base_url, model, messages, setup["request_timeout_seconds"], setup["max_tokens"]["doctor"])
+
+    with session_write_lock(output):
+        if output.exists():
+            raise FileExistsError(f"恢复文件已存在 · {output}")
+        try:
+            record, flags = recover_doctor_record(dialogue, checkpoint["field_labels"], doctor_chat)
+        except (InvalidModelOutput, PipelineError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+            result["recovery"] = {"status": "failed", "reason": reason}
+        else:
+            result["recovery"] = {"status": "record_validated", "doctor_record": record, "record_flags": flags}
+        save_json(output, result)
+    return result
+
+
 def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--comparison-dir", type=Path, default=DEFAULT_COMPARISON)
     parser.add_argument("--case-id", action="append", help="可重复。使用问诊编号以限定到单次问诊。")
@@ -484,6 +542,13 @@ def main() -> None:
     rescore.add_argument("--reference-review", type=Path,
                          help="已审参考事实表，配合 --all 统一复评各组的已有话轮。")
     rescore.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
+    recover = subparsers.add_parser("recover-closing", help="仅用原话轮生成一份独立待复核记录。")
+    recover.add_argument("--report-dir", type=Path, required=True, help="包含运行计划的原问诊结果目录。")
+    recover.add_argument("--case-id", required=True)
+    recover.add_argument("--arm", choices=ARM_LABELS, required=True)
+    recover.add_argument("--repeat", type=int, default=1)
+    recover.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
+    recover.add_argument("--out", type=Path, required=True, help="用于保存诊断的全新 JSON 文件。")
     args = parser.parse_args()
     if args.command in {"prepare", "run"} and (args.timeout < 1 or (args.limit is not None and args.limit < 1)):
         parser.error("超时和病例上限须为正数。")
@@ -497,6 +562,16 @@ def main() -> None:
         chat(model, 128, base_url)([{"role": "user", "content": '仅返回 JSON 对象 {"ready":true}。'}])
 
     try:
+        if args.command == "recover-closing":
+            recovery = recover_saved_closing(args.report_dir, args.out, args.case_id, args.arm, args.repeat,
+                                             args.llm_base_url)["recovery"]
+            if recovery["status"] == "failed":
+                parser.exit(1, f"收尾恢复失败 · {recovery['reason']} · {args.out}\n")
+            record = recovery["doctor_record"]
+            print(f"收尾记录通过格式校验 · {len(record['entries'])} 条记录 · "
+                  f"{len(record['handoff'])} 条交接 · {len(recovery['record_flags'])} 条证据警告")
+            print(args.out)
+            return
         if args.command == "review-reference":
             packet, _ = read_frozen(args.case_packet)
             if packet.get("schema") != CASE_SCHEMA:

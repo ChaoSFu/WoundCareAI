@@ -261,3 +261,53 @@ class InterviewSopDialogueRescoreTest(unittest.TestCase):
         self.assertEqual(report["rescore"]["repaired_dialogue_ratings"], 1)
         self.assertEqual(json.loads((self.output / self.scored_name).read_text()),
                          json.loads(self.before[self.scored_name]))
+
+    def test_closing_recovery_generates_only_the_record_from_saved_dialogue(self):
+        source = self.output.parent / "interrupted"
+        setup = json.loads(self.before["run_plan.json"])["setup"]
+        setup.update(doctor_model="fixture-doctor", max_tokens={**setup["max_tokens"], "doctor": 1800})
+        setup["endpoint_sha256"]["doctor"] = setup["endpoint_sha256"]["judge"]
+        fields = {"fields": [{"id": "wound.pain", "label": "疼痛"}]}
+        draft = {"steps": [], "closing": {"summary_prompt": "复述核对"}}
+
+        def doctor(messages):
+            reply = self.doctor(messages)
+            request = json.loads(messages[1]["content"])
+            if reply["action"] == "finish" and "sop" in request:
+                return {**reply, "text": "请您确认一下还有哪里疼？"}
+            return reply
+
+        run_paired([self.case], fields, draft, {"doctor": doctor, "patient": self.patient,
+                                              "judge": self.initial_judge}, source, setup)
+        originals = {name: (source / name).read_bytes()
+                     for name in ("report.json", "run_plan.json", self.reviewed_name, self.scored_name)}
+        checkpoint = json.loads(originals[self.reviewed_name])
+        self.assertEqual(checkpoint["metrics"]["stop_reason"], "doctor_finish_contains_question")
+        self.assertIsNone(checkpoint["dialogue"]["doctor_record"])
+        recovered_record = {"summary": self.quote, "entries": [{
+            "field": "wound.pain", "state": "present", "value": self.quote, "scope": "current", "turn_ids": ["T003"],
+        }], "handoff": []}
+        result_path = self.output.with_suffix(".json")
+        args = ["evaluation", "recover-closing", "--report-dir", str(source), "--out", str(result_path),
+                "--case-id", "fixture01", "--arm", "with_sop", "--llm-base-url", evaluation.DEFAULT_URL]
+        with patch.object(evaluation, "local_chat", return_value=recovered_record) as model, patch.object(sys, "argv", args):
+            evaluation.main()
+            model.assert_called_once()
+            url, model_name, messages, timeout, tokens = model.call_args.args
+            self.assertEqual((url, model_name, timeout, tokens), (evaluation.DEFAULT_URL, "fixture-doctor", 40, 1800))
+            payload = json.loads(messages[1]["content"])
+            self.assertEqual(set(payload), {"fields", "dialogue"})
+            self.assertEqual(payload["dialogue"], [
+                {key: turn[key] for key in ("turn_id", "role", "text")} for turn in checkpoint["dialogue"]["turns"]
+            ])
+            with self.assertRaises(SystemExit):
+                evaluation.main()
+            model.assert_called_once()
+        result = json.loads(result_path.read_text())
+        self.assertEqual(result["original"]["status"], "failed")
+        self.assertEqual(result["source_checkpoint_sha256"], hashlib.sha256(originals[self.reviewed_name]).hexdigest())
+        self.assertEqual(result["recovery"], {
+            "status": "record_validated", "doctor_record": recovered_record, "record_flags": [],
+        })
+        for name, original in originals.items():
+            self.assertEqual((source / name).read_bytes(), original, name)
