@@ -28,6 +28,8 @@ from src.perception.segmentation.interview_simulation_state import session_write
 
 
 SCHEMA = "sop-frozen-dialogue-record-pilot/v1"
+BASE_PROTOCOL = "joint-dialogue/v1"
+REPLAY_PROTOCOL = "joint-dialogue/v1+record-id-reminder"
 CODE_FILES = ("sop_dialogue_record_pilot.py", "sop_dialogue_runtime.py", "sop_dialogue_scoring.py",
               "sop_dialogue_evaluation.py", "offline_sop_pipeline.py")
 
@@ -62,9 +64,10 @@ def _score_records(checkpoint: dict, dialogue: dict, baseline: dict[str, str], r
     for arm in arms.values():
         if "doctor_record" not in arm or "scoring" in arm:
             continue
-        scoring, error, _ = assess_dialogue(
+        scoring, error, assessment = assess_dialogue(
             case, {**dialogue, "doctor_record": arm["doctor_record"]}, judge_chat, repair_dialogue_evidence=True,
         )
+        arm["validation_retries"] = assessment["judge_validation_retries"]
         if scoring is None:
             arm["scoring_error"] = error
             continue
@@ -143,6 +146,37 @@ def rescore_records(checkpoint: dict, result: dict, judge_chat) -> dict:
     return missing
 
 
+def _record_digest(record: dict) -> str:
+    content = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+def _append_attempts(result: dict, arm_names, *, scoring_hash: str, source_digest: str | None = None,
+                     replay: bool = False) -> None:
+    for name in arm_names:
+        arm = result["arms"][name]
+        if "doctor_record" not in arm:
+            continue
+        digest = _record_digest(arm["doctor_record"])
+        if arm.get("record_sha256", digest) != digest:
+            raise ValueError("已有终稿与记录校验值不符。")
+        arm["record_sha256"] = digest
+        history = arm.setdefault("scoring_attempts", [])
+        scoring = arm.get("scoring", {})
+        history.append({
+            "scoring_protocol_version": REPLAY_PROTOCOL if replay else BASE_PROTOCOL,
+            "scoring_code_sha256": scoring_hash,
+            "judge_model": result["judge_model"],
+            "judge_prompt_revision": "joint-record-id-reminder/v1" if replay else "joint/v1",
+            "record_sha256": digest,
+            "rescore_attempt": int(replay),
+            "validation_retries": arm.get("validation_retries", scoring.get("judge_validation_retries")),
+            "source_pilot_sha256": source_digest,
+            "status": "scored" if "scoring" in arm else "scoring_failed",
+            "error": arm.get("scoring_error"),
+        })
+
+
 def run_pilot(source: Path, out: Path, case_id: str, arm: str, repeat: int, doctor_url: str, judge_url: str, *,
               rescore_from: Path | None = None) -> dict:
     source, out = source.resolve(), out.resolve()
@@ -175,13 +209,37 @@ def run_pilot(source: Path, out: Path, case_id: str, arm: str, repeat: int, doct
         if rescore_from is None:
             result = compare_records(checkpoint, chat("doctor", doctor_url), judge)
             result.update(identity, code_sha256=hashes)
+            _append_attempts(result, result["arms"], scoring_hash=hashes["sop_dialogue_scoring.py"])
         else:
             result, digest = read_frozen(rescore_from)
             if any(result.get(key) != value for key, value in identity.items()):
                 raise ValueError("已有终稿报告的原场次、模型配置或输入校验值不符。")
+            if "rescore" in result or any(
+                attempt["rescore_attempt"] for arm in result["arms"].values()
+                for attempt in arm.get("scoring_attempts", [])
+            ):
+                raise ValueError("003 类工程试跑的原终稿只进行一次缺分复评，请从已复评结果安排人工核查。")
+            original_hash = result["code_sha256"]["sop_dialogue_scoring.py"]
+            legacy_arms = [name for name, arm in result["arms"].items() if "scoring_attempts" not in arm]
+            _append_attempts(result, legacy_arms, scoring_hash=original_hash, source_digest=digest)
+            if any(arm["record_sha256"] != _record_digest(arm["doctor_record"])
+                   for arm in result["arms"].values() if "doctor_record" in arm):
+                raise ValueError("已有终稿与记录校验值不符。")
             missing = rescore_records(checkpoint, result, judge)
+            _append_attempts(result, missing, scoring_hash=hashes["sop_dialogue_scoring.py"],
+                             source_digest=digest, replay=True)
             result["rescore"] = {"source_pilot_sha256": digest, "prior_errors": missing,
                                  "code_sha256": hashes, "record_id_reminder": True}
+            result["pending_manual_review"] = [
+                {"variant": name, "reason": result["arms"][name].get("scoring_error")}
+                for name in missing if "scoring" not in result["arms"][name]
+            ]
+        protocols = {arm["scoring_attempts"][-1]["scoring_protocol_version"]
+                     for arm in result["arms"].values() if "scoring" in arm}
+        result["comparison_protocol_status"] = (
+            "incomplete" if any("scoring" not in arm for arm in result["arms"].values()) else
+            "mixed_protocol_engineering" if len(protocols) > 1 else "same_protocol"
+        )
         save_json(out, result)
     return result
 
@@ -207,6 +265,8 @@ def main() -> None:
     count = len(result["fixed_capture_fact_ids"])
     if "rescore" in result:
         print("已保存终稿复评 · " + "、".join(result["rescore"]["prior_errors"]))
+    if result["comparison_protocol_status"] == "mixed_protocol_engineering":
+        print("混合评分提示 · 工程诊断")
     extraction = result["evidence_extraction"]
     if "candidates" in extraction:
         print(f"患者逐字引文 · 通过 {len(extraction['candidates'])} 条 · 丢弃 {extraction['rejected']} 条")

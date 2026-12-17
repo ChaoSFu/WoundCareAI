@@ -145,6 +145,25 @@ class InterviewSopDialogueRecordPilotTest(unittest.TestCase):
                              first["arms"]["with_evidence"]["doctor_record"])
             self.assertEqual(recovered["retention_difference_pp"], 50)
             self.assertEqual(recovered["rescore"]["source_pilot_sha256"], hashlib.sha256(original_bytes).hexdigest())
+            self.assertEqual(recovered["comparison_protocol_status"], "mixed_protocol_engineering")
+            attempts = recovered["arms"]["with_evidence"]["scoring_attempts"]
+            self.assertEqual([attempt["rescore_attempt"] for attempt in attempts], [0, 1])
+            self.assertEqual([attempt["scoring_protocol_version"] for attempt in attempts],
+                             [pilot.BASE_PROTOCOL, pilot.REPLAY_PROTOCOL])
+            self.assertEqual(attempts[0]["record_sha256"], attempts[1]["record_sha256"])
+            self.assertEqual(recovered["pending_manual_review"], [])
+
+            failed = Path(temp) / "failed.json"
+            with (
+                patch.object(pilot, "load_saved_dialogue_run", return_value=(self.checkpoint, setup, provenance)),
+                patch.object(pilot, "local_chat", side_effect=initial_response) as model,
+            ):
+                unresolved = pilot.run_pilot(source, failed, *args[2:], rescore_from=original)
+                self.assertEqual(len(unresolved["pending_manual_review"]), 1)
+                self.assertEqual(model.call_count, 2)
+                with self.assertRaisesRegex(ValueError, "只进行一次"):
+                    pilot.run_pilot(source, Path(temp) / "repeat.json", *args[2:], rescore_from=failed)
+                self.assertEqual(model.call_count, 2)
 
             conflicting = {**provenance, "source_checkpoint_sha256": "different checkpoint"}
             with (
