@@ -1,0 +1,73 @@
+{
+  "schema": "wound-sop-v2-three-arm-plan/v1",
+  "status": "planned_development_comparison",
+  "scope": "先用合成标准病例试跑。正式病例、规则和主要分析口径另行冻结。",
+  "initial_cases": {
+    "source": "scripts/interviews/sop_evaluation_cases.json",
+    "ids": ["SP01", "SP02"],
+    "clinical_review_status": "pending_review",
+    "holdout_status": "development"
+  },
+  "common": {
+    "doctor_model": "qwen-vl-wound",
+    "freeze_before_run": [
+      "doctor_model_build",
+      "patient_model_and_disclosure_protocol",
+      "judge_model_and_scoring_protocol",
+      "shared_field_catalog_and_rule_content",
+      "approved_knowledge_and_source_versions",
+      "case_packet_and_applicable_initial_chart",
+      "max_patient_visible_doctor_questions",
+      "record_generator_and_prompt",
+      "seed_repeat_order_and_endpoint_configuration"
+    ],
+    "capture_scoring": {
+      "protocol": "independent_capture",
+      "input": "shared_reference_and_saved_dialogue",
+      "unit": "fact_id",
+      "missing_score": "retain_as_unavailable"
+    },
+    "documentation_scoring": "independent_record_using_frozen_capture",
+    "blinding": "生成端只见可用临床资料和问答。评分端使用冻结参照，隐去分组和方法标识。",
+    "pairing": "同一病例与轮次三组配对。病例和录音来源共同用于汇总和分组。",
+    "planned_primary_contrast": ["M3", "M2"]
+  },
+  "arms": {
+    "M1": {
+      "label": "LLM + Fixed Checklist",
+      "workflow": "同一字段与基础规则内容的预定清单",
+      "public_actions": "模型按清单组织对话"
+    },
+    "M2": {
+      "label": "LLM + Textual SOP",
+      "workflow": "用文字给出同一字段、分流与补问规则",
+      "public_actions": "模型按文字规则组织对话"
+    },
+    "M3": {
+      "label": "LLM + State-aware Executable SOP",
+      "workflow": "同一规则经状态追踪与合法动作校验执行",
+      "public_actions": "模型选择合法动作编号，执行器渲染已配置问句",
+      "extractor_input": "当轮已公开对话和共享字段目录"
+    }
+  },
+  "endpoints": {
+    "primary_candidates": ["correct_capture_rate", "reviewed_critical_fact_omission_rate"],
+    "secondary": [
+      "necessary_followup_precision_recall_f1",
+      "applicable_field_handling_rate",
+      "topic_scope_aware_repeat_rate",
+      "patient_visible_questions",
+      "doctor_model_calls",
+      "state_extraction_calls",
+      "all_model_calls",
+      "elapsed_seconds",
+      "completion_and_stop_reasons"
+    ],
+    "formal_reference_status": "pending_clinician_review"
+  },
+  "interpretation": {
+    "M3_minus_M2": "状态追踪、选择约束、问句渲染及停止规则的组合效果",
+    "M2_minus_M1": "相同字段和临床信息的组织方式差异",
+    "capture_and_record": "分别报告。已有病历的记录支持单列。"
+  }
+}

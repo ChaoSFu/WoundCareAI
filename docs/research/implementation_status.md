@@ -1,5 +1,74 @@
 # SOP V2 实施状态
 
+## 核心方法开发
+
+| 模块 | 实施和验证状态 |
+| --- | --- |
+| 003 终稿工程诊断 | 两份终稿已生成，直接版留存 4/4。缺分复评按版本单独记录终稿及评分校验值。补齐后若协议不同，标注混合协议工程对照。是否已有服务器复评文件待查。 |
+| 独立采集与记录 | 采集盲评输入限问答和参照，冻结哈希和事实判定。不同终稿共享同一冻结产物。事实评分与偏离审查独立保存状态，既有资料支持单列。人工核对可另存新版本。已做合成回归，真实模型语义待验证。 |
+| 011 失败机制 | 已实现逐事实和提问预算导出，可选原本机评分服务生成候选归因。原评分引文与新候选分开，输出码值和定位编号。真实话轮和专家归因待在服务器核对。 |
+| 42 份轨迹与概念 | 已实现逐阶段计数、按标注格式分层，以及概念候选和 16 字段审核表生成。实际候选数、丢失原因和人工配对一致性待服务器结果。 |
+| 状态追踪与执行 | 研究入口校验患者引文，分开维护适用性、断言、充分性、时间和伤口范围。执行器选择合法动作并显示规则配置的问句。SP01 在合成疼痛场景提问 1 次后复用，SP02 提问 2 次且触发细节补问。SP02 在 1 问预算下记录预算停止并保留交接。 |
+| 三组对照准备 | 固定清单、文字 SOP、状态感知可执行 SOP 的共享输入和指标已登记。当前运行的是脚本患者机制验证。真实模型三组对照、独立样本和医护确认的充分性规则仍待实施。 |
+
+## 服务器运行
+
+在保存研究数据和授权本机模型的服务器终端设置路径。检出目录与部署目录分开。
+
+```bash
+root=/data/code/WoundCareAI
+git -C "$root" fetch origin codex/wound-sop-research-v2
+checkout=$(mktemp -d /tmp/woundcare-sop-v2.XXXXXX)
+git -C "$root" worktree add --detach "$checkout/code" FETCH_HEAD
+py=/data/conda_envs/envs/wound-asr/bin/python
+base="$root/data/processed/interviews/sop_evaluation"
+pair="$base/20261210-20261216-pair-v1"
+```
+
+003 仅在缺分复评产物缺失时执行。出现评分失败时，保留输出文件和待审核项。旧版复评产物可继续留档。
+
+```bash
+old_rescore="$base/20261210-003-record-pilot-rescore-757e317.json"
+rescore="$base/20261210-003-record-pilot-v2-rescore.json"
+if [ -f "$old_rescore" ]; then
+  printf '已有复评 %s\n' "$old_rescore"
+elif [ -f "$rescore" ]; then
+  printf '已有复评 %s\n' "$rescore"
+else
+  "$py" "$checkout/code/scripts/interviews/sop_dialogue_record_pilot.py" \
+    --report-dir "$pair" --case-id demo_003_e001 --arm with_sop \
+    --rescore-from "$base/20261210-003-record-pilot-2dbfefa.json" --out "$rescore"
+fi
+```
+
+以下两项可以独立运行。011 指令从保存的两组问答生成自动候选，会调用两次原本机评分服务。去掉 `--annotate-with-local-judge` 只做确定性读取。42 份轨迹诊断使用已有标注和脱敏稿。
+
+```bash
+output="$base/v2-method-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$output"
+"$py" "$checkout/code/scripts/interviews/sop_case_011_audit.py" \
+  --report-dir "$pair" --annotate-with-local-judge --out "$output/case-011"
+"$py" "$checkout/code/scripts/interviews/sop_trajectory_audit.py" \
+  --project-root "$root" --batch-id demo_2026_11_17_all --out "$output/trajectory-42"
+```
+
+对新方法验证，按病例冻结一次采集评价，然后对各终稿复用同一文件。模型名和地址按冻结的对照配置填写。以下以已选中的 `$checkpoint` 和已生成的 `$pilot` 为例，执行结果存在评分缺失时会保留产物及错误类型。
+
+```bash
+score="$checkout/code/scripts/interviews/sop_independent_scoring.py"
+capture="$output/capture.json"
+"$py" "$score" capture --checkpoint "$checkpoint" --judge-model qwen-vl-wound --out "$capture"
+for variant in direct with_evidence; do
+  "$py" "$score" record --checkpoint "$checkpoint" --capture "$capture" \
+    --pilot-file "$pilot" --variant "$variant" --judge-model qwen-vl-wound \
+    --out "$output/record-$variant.json"
+done
+```
+
+按现有医护权限审核 `concept_discovery_review.csv` 和 `clinical_field_review.csv`。优先核对问答对应、充分答案、必要补问、适用范围、同一伤口与时段的复用，以及哪些概念须由指南或专家补证。
+
+## 既有审计与试跑
+
 | 状态 | 内容 |
 | --- | --- |
 | 已实现 | 独立只读审计命令。按清单盘点录音、正式脱敏稿及候选标注，记录缺失元数据与现有审核口径。校验冻结比较材料。登记病例包、准备状态、运行报告和复评哈希，按保存的运行计划重算配对。可核对逐场检查点时汇总按事实 ID 匹配的得分变化。对已保存的评分失败场次，可启用采集评分引文的逐项复评。对含问句的收尾失败，可从冻结话轮生成独立记录，并将缺少来源的待核对条目转入另存的交接记录。 |
