@@ -38,6 +38,7 @@ class ResearchAuditTest(unittest.TestCase):
             self.assertEqual(outcome["counts"]["deidentified_files"], 1)
             self.assertEqual(outcome["counts"]["candidate_annotations"], 1)
             self.assertEqual(outcome["raw_missing_annotation_fields"]["assertion_status"], 1)
+            self.assertEqual(outcome["file_issues"], {"deidentified_transcript_missing": 1, "annotation_missing": 1})
             self.assertIsNone(outcome["unique_patients"])
             self.assertNotIn("private source", json.dumps(outcome))
             self.assertEqual(audit_corpus(project, "unavailable")["status"], "manifest_unavailable")
@@ -81,7 +82,7 @@ class ResearchAuditTest(unittest.TestCase):
             }}
             write_json(root / "rescored/report.json", rescore)
 
-            inventory = audit_experiments(root)
+            inventory = audit_experiments(root, frozenset({"case1", "case2"}))
             first, second = inventory["reports"]
             self.assertEqual(first["contrasts_differing_from_report"], [])
             self.assertEqual(first["paired"]["sop"]["record_rate"]["difference_pp"], -50)
@@ -91,6 +92,12 @@ class ResearchAuditTest(unittest.TestCase):
             self.assertEqual(first["fact_pair_audit"]["capture"]["left_only_correct"], 1)
             self.assertEqual(first["fact_pair_audit"]["recording"]["right_only_correct"], 1)
             self.assertEqual(first["fact_pair_audit"]["verified_case_repeat_pairs"], 1)
+            self.assertEqual(first["fact_pair_audit"]["fact_flow"]["with_sop"]["captured_not_correctly_recorded"], 2)
+            first_case, second_case = first["fact_pair_audit"]["selected_cases"]
+            self.assertEqual(first_case["fact_status"], "verified")
+            self.assertEqual(first_case["facts"][0]["with_sop"], {"capture": "correct", "record": "missing"})
+            self.assertEqual(second_case["fact_status"], "score_unavailable")
+            self.assertNotIn("facts", second_case)
             self.assertEqual(second["kind"], "rescore")
             self.assertEqual(second["lineage"]["source_reports"], ["original/report.json"])
             self.assertEqual(second["fact_pair_audit"]["issues"], {"checkpoint_missing": 1})

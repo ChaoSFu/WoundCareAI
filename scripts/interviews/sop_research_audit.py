@@ -27,6 +27,9 @@ from src.perception.segmentation.interview_observations import get_observations
 SOURCE_FIELDS = ("encounter_id", "source_type", "assertion_status", "effective_time", "temporal_status")
 PAIR_LABELS = {(True, True): "both_correct", (False, False): "neither_correct",
                (True, False): "left_only_correct", (False, True): "right_only_correct"}
+FACT_FLOW = {(True, True): "captured_and_recorded", (True, False): "captured_not_correctly_recorded",
+             (False, True): "recorded_without_correct_capture", (False, False): "neither_correct"}
+GRADES = {"correct", "partial", "missing", "unknown", "wrong", "unsupported"}
 SETUP_FIELDS = ("suite", "sop", "doctor_model", "patient_model", "judge_model", "extractor_model", "max_turns",
                 "repeats", "order_seed", "max_tokens", "request_timeout_seconds", "input_sha256",
                 "code_sha256", "endpoint_sha256", "reference_review_status", "speaker_role_status",
@@ -48,8 +51,9 @@ def audit_corpus(project_root: Path, batch_id: str) -> dict:
     for row in rows:
         demo = row["demo_id"]
         counts["approved_recordings"] += all(row.get(field) == "approved" for field in APPROVALS)
+        transcript_path = root / "redaction" / f"{demo}.jsonl"
         try:
-            segments = read_jsonl(root / "redaction" / f"{demo}.jsonl")
+            segments = read_jsonl(transcript_path)
             groups = group_encounters(demo, segments, stored=True)
             counts.update(deidentified_files=1, text_segments=len(segments), encounters=len(groups))
             counts["recordings_using_legacy_encounter_default"] += bool(segments) and all(
@@ -60,15 +64,17 @@ def audit_corpus(project_root: Path, batch_id: str) -> dict:
                 for role in (segment.get("speaker_role") for segment in segments)
             )
         except AUDIT_ERRORS:
-            file_issues["deidentified_transcript_missing_or_invalid"] += 1
+            state = "invalid_or_unreadable" if transcript_path.is_file() else "missing"
+            file_issues[f"deidentified_transcript_{state}"] += 1
 
         try:
             annotations, _ = read_frozen(root / "annotations" / f"{demo}.json")
             items = annotations["items"]
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise ValueError("invalid annotation list")
-        except AUDIT_ERRORS:
-            file_issues["annotation_missing_or_invalid"] += 1
+        except AUDIT_ERRORS as exc:
+            state = "missing" if isinstance(exc, FileNotFoundError) else "invalid_or_unreadable"
+            file_issues[f"annotation_{state}"] += 1
             continue
         counts.update(annotation_files=1, candidate_annotations=len(items))
         counts["annotation_files_with_encounter_metadata"] += any(item.get("encounter_id") for item in items)
@@ -135,40 +141,77 @@ def fact_ratings(directory: Path, row: dict, case: dict) -> tuple[dict, dict]:
             or sum(item["dialogue"]["status"] == "correct" for item in ratings.values()) != row["measures"]["correct_capture"]
             or sum(item["supported_record_status"] == "correct" for item in ratings.values()) != row["measures"]["correct_record"]):
         raise ValueError("fact ratings inconsistent with reference or metrics")
+    if any(item["dialogue"]["status"] not in GRADES or item["supported_record_status"] not in GRADES
+           for item in ratings.values()):
+        raise ValueError("unrecognized fact grade")
     return facts, ratings
 
 
-def audit_fact_pairs(directory: Path, plan: dict, rows: list[dict], pair: tuple[str, str]) -> dict:
+def audit_fact_pairs(directory: Path, plan: dict, rows: list[dict], pair: tuple[str, str],
+                     focus: frozenset[str] = frozenset()) -> dict:
     left, right = pair
     by_arm = {(row["case"], row["repeat"], row["arm"]): row for row in rows}
     capture, recording, issues = Counter(), Counter(), Counter()
+    flow = {arm: Counter() for arm in pair}
+    chart_support = Counter()
+    selected = []
     pairs = 0
     for (number, repeat, arm), row in by_arm.items():
-        other = by_arm.get((number, repeat, right))
-        if arm != left or not row["measures"] or not other or not other["measures"]:
+        if arm != left:
+            continue
+        other = by_arm[(number, repeat, right)]
+        case = plan["cases"][number - 1]
+        detail = None
+        if case["id"] in focus:
+            detail = {"case_id": case["id"], "repeat": repeat, "left_status": row["status"],
+                      "right_status": other["status"], "fact_status": "score_unavailable"}
+            selected.append(detail)
+        if not row["measures"] or not other["measures"]:
             continue
         try:
-            case = plan["cases"][number - 1]
             refs, ratings = fact_ratings(directory, row, case)
             other_refs, other_ratings = fact_ratings(directory, other, case)
             if refs != other_refs:
                 raise ValueError("different references")
         except AUDIT_ERRORS as exc:
-            issues["checkpoint_missing" if isinstance(exc, FileNotFoundError) else "checkpoint_or_reference_mismatch"] += 1
+            code = "checkpoint_missing" if isinstance(exc, FileNotFoundError) else "checkpoint_or_reference_mismatch"
+            issues[code] += 1
+            if detail is not None:
+                detail["fact_status"] = code
             continue
         pairs += 1
+        if detail is not None:
+            detail.update(fact_status="verified", facts=[])
         for fact_id, item in ratings.items():
             comparison = other_ratings[fact_id]
-            capture_outcome = item["dialogue"]["status"] == "correct", comparison["dialogue"]["status"] == "correct"
-            record_outcome = item["supported_record_status"] == "correct", comparison["supported_record_status"] == "correct"
+            capture_statuses = item["dialogue"]["status"], comparison["dialogue"]["status"]
+            record_statuses = item["supported_record_status"], comparison["supported_record_status"]
+            capture_outcome = tuple(status == "correct" for status in capture_statuses)
+            record_outcome = tuple(status == "correct" for status in record_statuses)
             capture[PAIR_LABELS[capture_outcome]] += 1
             recording[PAIR_LABELS[record_outcome]] += 1
+            for side, got, wrote, rating in zip(pair, capture_outcome, record_outcome, (item, comparison)):
+                flow[side][FACT_FLOW[got, wrote]] += 1
+                chart_support[side] += rating.get("counted_from_chart") is True
+            if detail is not None:
+                field = item["field"]
+                if not isinstance(field, str) or not re.fullmatch(r"[a-z][a-z0-9_.]{0,79}", field):
+                    field = "unrecognized_field"
+                detail["facts"].append({
+                    "number": len(detail["facts"]) + 1,
+                    "field": field,
+                    left: {"capture": capture_statuses[0], "record": record_statuses[0]},
+                    right: {"capture": capture_statuses[1], "record": record_statuses[1]},
+                })
     return {"verified_case_repeat_pairs": pairs, "issues": dict(issues), "left": left, "right": right,
             "capture": {key: capture[key] for key in PAIR_LABELS.values()},
-            "recording": {key: recording[key] for key in PAIR_LABELS.values()}}
+            "recording": {key: recording[key] for key in PAIR_LABELS.values()},
+            "fact_flow": {arm: {key: flow[arm][key] for key in FACT_FLOW.values()} for arm in pair},
+            "record_credit_from_initial_chart": dict(chart_support),
+            "selected_cases": selected}
 
 
-def audit_dialogue_report(path: Path, report: dict, plan: dict | None) -> dict:
+def audit_dialogue_report(path: Path, report: dict, plan: dict | None, focus: frozenset[str]) -> dict:
     setup = report["setup"]
     result = {"phase": report["phase"], "setup": {k: setup[k] for k in SETUP_FIELDS if k in setup}}
     rows = report["runs"]
@@ -204,11 +247,11 @@ def audit_dialogue_report(path: Path, report: dict, plan: dict | None) -> dict:
             differences.append(label)
     result["contrasts_differing_from_report"] = differences
     if "sop" in contrasts:
-        result["fact_pair_audit"] = audit_fact_pairs(path.parent, plan, rows, contrasts["sop"])
+        result["fact_pair_audit"] = audit_fact_pairs(path.parent, plan, rows, contrasts["sop"], focus)
     return result
 
 
-def audit_experiments(root: Path) -> dict:
+def audit_experiments(root: Path, focus: frozenset[str] = frozenset()) -> dict:
     reports, packets, preparation, issues, plan_by_hash, report_by_hash = [], [], [], [], {}, {}
     if not root.is_dir():
         return {"status": "unavailable", "reports": reports, "case_packets": packets,
@@ -262,7 +305,7 @@ def audit_experiments(root: Path) -> dict:
                 else:
                     plan, plan_hash = read_frozen(own_plan) if own_plan.is_file() else (None, None)
                     result["run_plan_sha256"] = plan_hash
-                result.update(audit_dialogue_report(path, report, plan))
+                result.update(audit_dialogue_report(path, report, plan, focus))
                 packet_hash = result.get("setup", {}).get("input_sha256", {}).get("case_packet.json")
                 result["case_packet_paths"] = [packet["path"] for packet in packets if packet["sha256"] == packet_hash]
             except AUDIT_ERRORS:
@@ -285,7 +328,7 @@ def write_audit(args: argparse.Namespace) -> None:
     comparison = args.comparison_dir or project_root / DEFAULT_COMPARISON.relative_to(ROOT)
     corpus = [audit_corpus(project_root, batch) for batch in args.batch_id]
     frozen = audit_comparison(comparison)
-    experiments = audit_experiments(sessions)
+    experiments = audit_experiments(sessions, frozenset(args.case_id or ()))
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True)
     tree = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, text=True, capture_output=True)
     data_git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_root, text=True, capture_output=True)
@@ -311,8 +354,15 @@ def write_audit(args: argparse.Namespace) -> None:
             lines.append(f"- {batch['batch_id']} · 清单 {batch['recordings']} 份 · "
                          f"读到 {counts['deidentified_files']} 份脱敏转写、{counts['encounters']} 个问诊段、"
                          f"{counts['candidate_annotations']} 条候选标注 · {batch['status']}")
+            for code, count in batch["file_issues"].items():
+                lines.append(f"  - {code} · {count} 份")
         else:
             lines.append(f"- {batch['batch_id']} · {batch['status']}")
+    if experiments["preparation"]:
+        lines.extend(["", "## 模拟病例准备", ""])
+        for item in experiments["preparation"]:
+            lines.append(f"- `{item['path']}` · 处理 {item['processed']}/{item['encounter_count']} 个问诊段 · "
+                         f"{item['ready']} 例达到病例包要求")
     lines.extend(["", "## 实验与复评", ""])
     for item in experiments["reports"]:
         lines.append(f"- `{item['path']}` · {item['kind']} · {item.get('reproduction', '已登记')}")
@@ -325,8 +375,30 @@ def write_audit(args: argparse.Namespace) -> None:
             diff = counts["difference_pp"]
             value = "缺失" if diff is None else f"{diff:+.2f} 个百分点"
             lines.append(f"  - {label} · 终稿覆盖差 {value} · {counts['paired_runs']}/{counts['planned_pairs']} 对")
+        facts = item.get("fact_pair_audit", {})
+        if facts.get("verified_case_repeat_pairs"):
+            capture = facts["capture"]
+            lines.append(f"  - 逐事实核验 · {facts['verified_case_repeat_pairs']} 个病例轮次配对 · "
+                         f"{sum(capture.values())} 条事实 · 双方正确 {capture['both_correct']} · "
+                         f"仅 {facts['left']} 正确 {capture['left_only_correct']} · "
+                         f"仅 {facts['right']} 正确 {capture['right_only_correct']} · 双方未判为正确 {capture['neither_correct']}")
+        for code, count in facts.get("issues", {}).items():
+            lines.append(f"  - 未通过逐事实核验 · {code} · {count} 个病例轮次配对")
+        for case in facts.get("selected_cases", []):
+            left, right = facts["left"], facts["right"]
+            lines.append(f"  - {case['case_id']} · 第 {case['repeat']} 轮 · {case['left_status']} / {case['right_status']} · {case['fact_status']}")
+            for fact in case.get("facts", []):
+                a, b = fact[left], fact[right]
+                lines.append(f"    - {fact['number']} {fact['field']} · "
+                             f"{left} {a['capture']}/{a['record']} · {right} {b['capture']}/{b['record']}")
     if not experiments["reports"]:
         lines.append("指定范围内未找到评估报告。")
+    if args.case_id:
+        found = {case["case_id"] for report in experiments["reports"]
+                 for case in report.get("fact_pair_audit", {}).get("selected_cases", [])}
+        lines.extend(["", "病例明细中每组两项依次为对话采集和终稿记录的自动判定。"])
+        if missing := set(args.case_id) - found:
+            lines.append("指定范围内未定位到病例 · " + "、".join(sorted(missing)))
     lines.extend(["", "录音、问诊、病例、事实和场次按各自单位统计。缺失评分保留为空。"
                   "事实配对须通过两组参照一致性和逐场记录校验，原始引用与患者身份不导出。", ""])
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -342,8 +414,11 @@ def main() -> None:
     parser.add_argument("--batch-id", action="append", help="可重复指定开发批次和验证批次。")
     parser.add_argument("--comparison-dir", type=Path)
     parser.add_argument("--evaluation-root", type=Path)
+    parser.add_argument("--case-id", action="append", help="可重复。为指定的病例编号列出逐事实自动评分状态。")
     parser.add_argument("--out", type=Path, required=True, help="新的审计输出目录。")
     args = parser.parse_args()
+    if any(not re.fullmatch(r"(?:demo_\d{3}_e\d{3}|SP\d{2,4})", case_id) for case_id in args.case_id or ()):
+        parser.error("--case-id 须为项目脱敏病例编号，例如 demo_003_e001 或 SP02。")
     if not args.batch_id:
         args.batch_id = ["demo_2026_11_17_all", "20261210"]
     try:
