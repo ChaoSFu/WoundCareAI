@@ -1,5 +1,6 @@
 """Question routes and held-out replay use only grounded, within-visit events."""
 
+from collections import Counter
 from unittest import TestCase
 
 from src.perception.segmentation.interview_dialogue_flow import dialogue_flow_prompt, discover_dialogue_flow
@@ -104,3 +105,41 @@ class InterviewDialogueFlowTests(TestCase):
         self.assertIn("全批问答对齐", option["basis"])
         examples = {source["source_id"]: source for source in inputs["sources"]}
         self.assertEqual([examples[source]["route_support"]["encounters"] for source in option["evidence_ids"]], [3, 2])
+
+    def test_stage_diagnostics_leave_outputs_unchanged_and_explain_lost_events(self):
+        self.add_encounter(1, [
+            ("answer", "wound.location", "present"),
+            ("question", "care.treatment", None), ("answer", "care.treatment", "present"),
+            ("question", "wound.cause", None), ("question", "wound.change", None),
+            ("answer", "wound.cause", "present"), ("answer", "wound.change", None),
+            ("answer", "wound.change", "present"),
+        ])
+        early, question, answer, _, _, _, unknown, ambiguous = self.observations
+        transcript = self.transcripts["demo_001"]
+        transcript[-1]["deidentified_text"] *= 2
+        self.observations.extend([
+            dict(answer),
+            {**answer, "directness": "inferred", "assertion_status": None},
+            {**answer, "source_type": "clinician_statement"},
+            {**question, "concept_id": "care.alternative"},
+            {**answer, "encounter_id": "demo_001_e002"},
+            {**answer, "evidence": [{**answer["evidence"][0], "quote": "没有这个合成片段"}]},
+        ])
+        diagnostics = Counter()
+
+        traced = discover_dialogue_flow(self.observations, self.transcripts, diagnostics=diagnostics)
+
+        self.assertEqual(traced, discover_dialogue_flow(self.observations, self.transcripts))
+        self.assertEqual(diagnostics["candidate_answer_invalid_assertion"], 2)
+        for reason in ("excluded_inferred", "excluded_answer_invalid_assertion", "excluded_source_role",
+                       "excluded_encounter_mismatch", "excluded_quote_ambiguous", "excluded_quote_not_found",
+                       "deduplicated_events", "overlapping_questions_merged", "multi_concept_boundaries_unresolved",
+                       "questions_only_out_of_window_answers", "unlinked_answers_with_related_question"):
+            self.assertEqual(diagnostics[reason], 1, reason)
+        self.assertEqual(diagnostics["possible_spontaneous_answers"], 2)
+        self.assertEqual(
+            sum(value for key, value in diagnostics.items() if key.startswith("excluded_"))
+            + diagnostics["anchored_question_events"] + diagnostics["anchored_answer_events"]
+            + diagnostics["deduplicated_events"],
+            diagnostics["input_observations"],
+        )

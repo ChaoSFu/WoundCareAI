@@ -36,8 +36,14 @@ class Turn:
     evidence: dict[str, Any]
 
 
+def _count(diagnostics: Counter[str] | None, key: str, number: int = 1) -> None:
+    if diagnostics is not None:
+        diagnostics[key] += number
+
+
 def _anchored_events(
     observations: list[dict[str, Any]], transcripts: dict[str, list[dict[str, Any]]],
+    diagnostics: Counter[str] | None = None,
 ) -> tuple[dict[tuple[str, str], list[Event]], int]:
     index = {}
     encounters = set()
@@ -53,60 +59,96 @@ def _anchored_events(
     events: dict[tuple[str, str], set[Event]] = defaultdict(set)
     for item in observations:
         kind, concept, assertion = (item.get(key) for key in ("kind", "concept_id", "assertion_status"))
-        if kind not in ("question", "answer") or item.get("directness") == "inferred":
+        _count(diagnostics, "input_observations")
+        if kind not in ("question", "answer"):
+            _count(diagnostics, "excluded_non_question_answer")
             continue
-        if kind == "answer" and (not isinstance(concept, str) or assertion not in ANSWER_ASSERTIONS):
+        _count(diagnostics, f"input_{kind}")
+        if kind == "answer" and assertion not in ANSWER_ASSERTIONS:
+            _count(diagnostics, "candidate_answer_invalid_assertion")
+        if item.get("directness") == "inferred":
+            _count(diagnostics, "excluded_inferred")
+            continue
+        if kind == "answer" and not isinstance(concept, str):
+            _count(diagnostics, "excluded_answer_unmapped")
+            continue
+        if kind == "answer" and assertion not in ANSWER_ASSERTIONS:
+            _count(diagnostics, "excluded_answer_invalid_assertion")
             continue
         roles = {"clinician"} if kind == "question" else {"patient", "caregiver"}
         source = _SOURCE_ROLE.get(str(item.get("source_type")))
         if source and source not in roles:
+            _count(diagnostics, "excluded_source_role")
             continue
         refs = item.get("evidence")
         if not isinstance(refs, list) or not refs:
+            _count(diagnostics, "excluded_no_evidence")
             continue
         anchors = []
+        rejection = None
         for ref in refs:
             if not isinstance(ref, dict):
+                rejection = "excluded_malformed_reference"
                 break
             demo_id, segment_id, quote = (ref.get(key) for key in ("demo_id", "segment_id", "quote"))
             if not all(isinstance(value, str) and value.strip() for value in (demo_id, segment_id, quote)):
+                rejection = "excluded_malformed_reference"
                 break
             segment = index.get((demo_id, segment_id))
             if not segment:
+                rejection = "excluded_segment_unavailable"
                 break
             encounter, position, text, role = segment
             offset = text.find(quote)
             # An ambiguous occurrence cannot establish chronological order within a segment.
-            if offset < 0 or text.find(quote, offset + 1) >= 0:
+            if offset < 0:
+                rejection = "excluded_quote_not_found"
+                break
+            if text.find(quote, offset + 1) >= 0:
+                rejection = "excluded_quote_ambiguous"
                 break
             if role not in roles and (role not in (None, "", "unknown") or source not in roles):
+                rejection = "excluded_speaker_role"
                 break
+            if source and role in roles and source != role:
+                _count(diagnostics, "candidate_source_speaker_mismatch_references")
             anchors.append((encounter, (position, offset), (position, offset + len(quote)), (segment_id, quote[:220])))
-        else:
-            anchored_encounters = {anchor[0] for anchor in anchors}
-            if len(anchored_encounters) != 1:
-                continue
-            encounter = anchored_encounters.pop()
-            if item.get("demo_id", encounter[0]) != encounter[0] or item.get("encounter_id", encounter[1]) != encounter[1]:
-                continue
-            ordered = sorted(anchors, key=lambda anchor: anchor[1])
-            events[encounter].add(Event(
-                kind, concept if isinstance(concept, str) else None, ordered[0][1],
-                max(anchor[2] for anchor in ordered), tuple(dict.fromkeys(anchor[3] for anchor in ordered)),
-                assertion if kind == "answer" else None,
-            ))
+        if rejection:
+            _count(diagnostics, rejection)
+            continue
+        anchored_encounters = {anchor[0] for anchor in anchors}
+        if len(anchored_encounters) != 1:
+            _count(diagnostics, "excluded_encounter_mismatch")
+            continue
+        encounter = anchored_encounters.pop()
+        if item.get("demo_id", encounter[0]) != encounter[0] or item.get("encounter_id", encounter[1]) != encounter[1]:
+            _count(diagnostics, "excluded_encounter_mismatch")
+            continue
+        ordered = sorted(anchors, key=lambda anchor: anchor[1])
+        event = Event(
+            kind, concept if isinstance(concept, str) else None, ordered[0][1],
+            max(anchor[2] for anchor in ordered), tuple(dict.fromkeys(anchor[3] for anchor in ordered)),
+            assertion if kind == "answer" else None,
+        )
+        bucket = events[encounter]
+        if diagnostics is not None:
+            diagnostics["deduplicated_events" if event in bucket else f"anchored_{kind}_events"] += 1
+        bucket.add(event)
     return {encounter: sorted(items, key=lambda event: (
         event.start, event.end, event.concept_id or "", event.assertion or "", event.quotes,
     )) for encounter, items in events.items()}, len(encounters)
 
 
-def _questions(events: list[Event]) -> list[Event]:
+def _questions(events: list[Event], diagnostics: Counter[str] | None = None) -> list[Event]:
     questions: list[Event] = []
     for event in events:
         if event.kind != "question":
             continue
         if questions and event.start < questions[-1].end:
             prior = questions[-1]
+            _count(diagnostics, "overlapping_questions_merged")
+            if prior.concept_id is not None and event.concept_id is not None and prior.concept_id != event.concept_id:
+                _count(diagnostics, "multi_concept_boundaries_unresolved")
             # Several labels over the same speech become an unresolved boundary.
             questions[-1] = replace(
                 prior, end=max(prior.end, event.end),
@@ -118,12 +160,22 @@ def _questions(events: list[Event]) -> list[Event]:
     return questions
 
 
-def _turns(questions: list[Event], events: list[Event], encounter: tuple[str, str]) -> list[Turn]:
+def _turns(
+    questions: list[Event], events: list[Event], encounter: tuple[str, str],
+    diagnostics: Counter[str] | None = None,
+) -> list[Turn]:
     answers = sorted((event for event in events if event.kind == "answer"), key=lambda event: event.end)
     ends = [answer.end for answer in answers]
     previous: dict[str, set[str]] = defaultdict(set)
     consumed = 0
     turns = []
+    matched_answers: set[Event] = set()
+    first_related: dict[str, Event] = {}
+    if diagnostics is not None:
+        for question in questions:
+            if question.concept_id is not None:
+                first_related.setdefault(question.concept_id, question)
+        answers_with_concept = {answer.concept_id for answer in answers}
     for index, question in enumerate(questions):
         while consumed < len(answers) and answers[consumed].end <= question.start:
             previous_answer = answers[consumed]
@@ -136,6 +188,10 @@ def _turns(questions: list[Event], events: list[Event], encounter: tuple[str, st
         stop = bisect_right(ends, following.start) if following else len(answers)
         matches = [answer for answer in answers[consumed:stop]
                    if answer.concept_id == question.concept_id and answer.start >= question.end]
+        if diagnostics is not None:
+            matched_answers.update(matches)
+            if not matches and question.concept_id in answers_with_concept:
+                diagnostics["questions_only_out_of_window_answers"] += 1
         statuses = {answer.assertion for answer in matches}
         status = next(iter(statuses)) if len(statuses) == 1 else "conflicting" if statuses else None
         evidence = {
@@ -152,6 +208,17 @@ def _turns(questions: list[Event], events: list[Event], encounter: tuple[str, st
         }
         fields = frozenset(concept for concept, states in previous.items() if len(states) == 1)
         turns.append(Turn(question, status, following if following and following.concept_id else None, fields, evidence))
+    if diagnostics is not None:
+        for answer in answers:
+            if answer in matched_answers:
+                diagnostics["linked_answer_events"] += 1
+                continue
+            related = first_related.get(answer.concept_id)
+            if related:
+                diagnostics["unlinked_answers_with_related_question"] += 1
+            if related is None or answer.end <= related.start:
+                diagnostics["possible_spontaneous_answers"] += 1
+        diagnostics["conflicting_paired_questions"] += sum(turn.answer == "conflicting" for turn in turns)
     return turns
 
 
@@ -227,9 +294,10 @@ def _next_question_replay(question_groups: dict[str, list[Turn]]) -> dict[str, i
 
 def discover_dialogue_flow(
     observations: list[dict[str, Any]], transcripts: dict[str, list[dict[str, Any]]],
+    *, diagnostics: Counter[str] | None = None,
 ) -> dict[str, Any]:
-    """Compare question and answer routes without crossing encounter boundaries."""
-    events_by_encounter, encounter_count = _anchored_events(observations, transcripts)
+    """Compare observed routes and optionally count losses without changing the result."""
+    events_by_encounter, encounter_count = _anchored_events(observations, transcripts, diagnostics)
     question_groups: dict[str, list[Turn]] = defaultdict(list)
     answer_groups: dict[tuple[str, str], list[Turn]] = defaultdict(list)
     edge_counts: Counter[tuple[str, str]] = Counter()
@@ -237,8 +305,8 @@ def discover_dialogue_flow(
     precedence: Counter[tuple[str, str]] = Counter()
     traced_encounters = answered = question_count = unmapped = 0
     for encounter, events in sorted(events_by_encounter.items()):
-        questions = _questions(events)
-        turns = _turns(questions, events, encounter)
+        questions = _questions(events, diagnostics)
+        turns = _turns(questions, events, encounter, diagnostics)
         question_count += len(turns)
         unmapped += len(questions) - len(turns)
         if not turns:
