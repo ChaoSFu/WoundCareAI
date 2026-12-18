@@ -6,11 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.interviews import sop_core_record_replay as replay
 from scripts.interviews import sop_core_study as core
 from scripts.interviews.sop_core_dialogue import doctor_system_prompt
 from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop
 from scripts.interviews.sop_dialogue_runtime import DOCTOR_RECORD_RECOVERY, PATIENT_SYSTEM
-from scripts.interviews.sop_independent_scoring import CAPTURE_PROMPT, RECORD_PROMPT
+from scripts.interviews.sop_independent_scoring import CAPTURE_PROMPT, RECORD_PROMPT, _digest
 
 
 class InterviewSopCoreStudyTest(unittest.TestCase):
@@ -126,3 +127,60 @@ class InterviewSopCoreStudyTest(unittest.TestCase):
         self.assertEqual(len(report["runs"]), 4)
         self.assertTrue(all(row["status"] == "failed" and row["shared_opening_failed"] for row in report["runs"]))
         self.assertTrue(all(row["macro"]["capture_rate"]["mean"] is None for row in report["arms"].values()))
+
+    def test_record_replay_preserves_capture_and_only_builds_the_missing_note(self):
+        current = core.core_code_hashes()
+        old_codes = {**current, "sop_core_study.py": "older-runner",
+                     "sop_independent_scoring.py": "older-scoring"}
+        old_codes.pop("sop_core_record_replay.py")
+
+        def legacy_record_judge(case, dialogue, record, capture, judge_chat, **kwargs):
+            return {"record_sha256": _digest(record), "record_fact_rating_status": "failed",
+                    "record_claim_issue_status": "complete", "errors": {
+                        "facts": [{"reason": "unverified record pointer"}],
+                    }}
+
+        generate = core.generate_terminal_record
+        generated = 0
+
+        def legacy_recorder(*args):
+            nonlocal generated
+            generated += 1
+            if generated == 2:
+                raise core.PipelineError("fixture missing record")
+            return generate(*args)
+
+        def record_phase_only(url, model, messages, timeout, max_tokens, **kwargs):
+            self.assertIn(messages[0]["content"], (DOCTOR_RECORD_RECOVERY, RECORD_PROMPT))
+            return self.model(url, model, messages, timeout, max_tokens, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "original"
+            out = Path(temp) / "replay"
+            with (
+                patch.object(core, "local_chat", side_effect=self.model),
+                patch.object(core, "score_record", side_effect=legacy_record_judge),
+                patch.object(core, "generate_terminal_record", side_effect=legacy_recorder),
+            ):
+                legacy = core.run_study(source, self.cases, self.labels, self.mapping, self.setup,
+                                        {"code_sha256": old_codes})
+            self.assertTrue(all(row["measures"]["record_rate"] is None for row in legacy["runs"]))
+            original = {path.name: path.read_bytes() for path in (source / "review").glob("*.json")}
+            source_report = (source / "report.json").read_bytes()
+            with patch.object(core, "local_chat", side_effect=record_phase_only) as model:
+                result = replay.run_replay(source, out)
+                self.assertEqual(model.call_count, 5)
+                self.assertEqual(result, replay.run_replay(source, out, resume=True))
+                self.assertEqual(model.call_count, 5)
+            self.assertEqual((source / "report.json").read_bytes(), source_report)
+            for name, original_bytes in original.items():
+                original_path = source / "review" / name
+                self.assertEqual(original_path.read_bytes(), original_bytes)
+                previous = json.loads(original_bytes)
+                updated = json.loads((out / "review" / name).read_text())
+                self.assertEqual(previous["dialogue"], updated["dialogue"])
+                self.assertEqual(previous["capture"], updated["capture"])
+                if previous["doctor_record"] is not None:
+                    self.assertEqual(previous["doctor_record"], updated["doctor_record"])
+            self.assertTrue(all(row["measures"]["record_rate"] == 1 for row in result["runs"]))
+            self.assertEqual(len(core.verify_smoke(out / "report.json", self.setup, {"code_sha256": current})), 64)

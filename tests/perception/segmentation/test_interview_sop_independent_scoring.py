@@ -142,6 +142,83 @@ class IndependentScoringTest(unittest.TestCase):
         self.assertEqual(result["fact_ratings"][1]["rating_status"], "failed")
         self.assertNotIn("dialogue", result["fact_ratings"][1])
 
+    def test_fact_retry_requests_only_failed_facts_and_preserves_valid_bulk_rows(self):
+        capture = self.capture()
+        verdict = self.record_verdict()
+        verdict["facts"][0]["record"]["status"] = "partial"
+        verdict["facts"][1]["record"]["evidence"][0]["record_id"] = "entry_01"
+        repaired = {"facts": [self.record_verdict()["facts"][1]]}
+        judge = Mock(side_effect=[verdict, repaired])
+
+        result = score_record(self.case, self.dialogue, self.record, capture, judge, judge_model="fixture")
+
+        self.assertEqual(judge.call_count, 2)
+        self.assertEqual(result["scoring_attempt_count"], 2)
+        bulk, retry = result["scoring_attempts"]
+        self.assertEqual(bulk["errors"]["facts"][0]["fact_id"], "F2")
+        self.assertEqual(retry["fact_ids"], ["F2"])
+        self.assertEqual(result["errors"], {"facts": [], "claims": []})
+        self.assertEqual(result["capture_sha256"], capture["capture_sha256"])
+        self.assertEqual([row["record"]["status"] for row in result["fact_ratings"]], ["partial", "correct"])
+        self.assertEqual(result["correct_record"], 1)
+        self.assertEqual(result["record_rate"], 0.5)
+        bulk_payload, retry_payload = [json.loads(call.args[0][1]["content"]) for call in judge.call_args_list]
+        self.assertEqual(bulk_payload["allowed_record_ids_by_fact"], {"F1": ["entry_01"], "F2": ["entry_02"]})
+        self.assertEqual(bulk_payload["final_record"][0]["patient_turn_refs"], ["T002"])
+        self.assertEqual(retry_payload["allowed_record_ids_by_fact"], {"F2": ["entry_02"]})
+        self.assertEqual(retry_payload["requested_fact_ids"], ["F2"])
+        self.assertEqual([item["record_id"] for item in retry_payload["final_record"]], ["entry_02"])
+        self.assertEqual([fact["id"] for fact in retry_payload["reference_facts"]], ["F2"])
+
+    def test_missing_fact_can_omit_linkage_arrays_and_keep_true_zero(self):
+        verdict = {"facts": [
+            {"fact_id": key, "record": {"status": "missing", "evidence": []}} for key in ("F1", "F2")
+        ], "record_claim_issues": []}
+        result = self.score(self.capture(), verdict, record={"summary": "", "entries": [], "handoff": []})
+
+        self.assertEqual(result["scoring_attempt_count"], 1)
+        self.assertEqual(result["record_fact_rating_status"], "complete")
+        self.assertEqual(result["record_rate"], 0.0)
+        self.assertEqual(result["unsupported_claims"], [])
+        self.assertEqual(result["fact_ratings"][0]["dialogue_support"], [])
+        self.assertEqual(result["fact_ratings"][0]["chart_support"], [])
+
+    def test_missing_linkage_or_unlinked_patient_quote_cannot_pass_retry(self):
+        record = copy.deepcopy(self.record)
+        record["entries"][0]["turn_ids"] = []
+        verdict = self.record_verdict()
+        verdict["facts"][1].pop("chart_support")
+        result = self.score(self.capture(), verdict, record=record)
+
+        self.assertEqual(result["scoring_attempt_count"], 2)
+        self.assertEqual(result["record_fact_rating_status"], "failed")
+        self.assertIn("与该记录的引用不符", result["fact_ratings"][0]["error"])
+        self.assertIn("既往资料证据须为", result["fact_ratings"][1]["error"])
+        self.assertIsNone(result["record_rate"])
+
+    def test_claim_retry_is_independent_and_keeps_verified_issues(self):
+        valid_issue = {"kind": "unsupported", "fact_id": None, "record_id": "entry_01", "quote": "伤口疼"}
+        invalid_issue = {**valid_issue, "record_id": "T002"}
+        verdict = self.record_verdict()
+        verdict["facts"].pop()
+        verdict["record_claim_issues"] = [valid_issue, invalid_issue]
+        judge = Mock(side_effect=[verdict, OSError("fixture"), {"record_claim_issues": []}])
+
+        result = score_record(self.case, self.dialogue, self.record, self.capture(), judge, judge_model="fixture")
+
+        self.assertEqual(judge.call_count, 3)
+        self.assertEqual([item["stage"] for item in result["scoring_attempts"]], ["bulk", "facts_retry", "claims_retry"])
+        self.assertEqual(result["scoring_attempts"][0]["claims_status"], "partial")
+        self.assertEqual(result["record_fact_rating_status"], "partial")
+        self.assertEqual(result["record_claim_issue_status"], "complete")
+        self.assertEqual(result["judge_error"], "OSError")
+        self.assertEqual(result["unsupported_claims"], [valid_issue])
+        self.assertIsNone(result["record_rate"])
+        payload = json.loads(judge.call_args.args[0][1]["content"])
+        self.assertNotIn("requested_fact_ids", payload)
+        self.assertNotIn("allowed_record_ids_by_fact", payload)
+        self.assertEqual([item["record_id"] for item in payload["final_record"]], ["entry_01", "entry_02"])
+
     def test_confirmed_contradiction_cannot_also_support_capture_credit(self):
         verdict = self.capture_verdict()
         verdict["patient_claim_issues"] = [

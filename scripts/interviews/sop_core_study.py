@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.interviews.offline_sop_pipeline import PipelineError, local_chat, secure_write
+from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError, local_chat, secure_write
 from scripts.interviews.sop_core_analysis import analyze_core_run, summarize_core_runs
 from scripts.interviews.sop_core_dialogue import (
     doctor_chart_view,
@@ -31,8 +31,8 @@ from scripts.interviews.sop_core_dialogue import (
 )
 from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop, run_qwen_executable
 from scripts.interviews.sop_dialogue_evaluation import CASE_SCHEMA, DEFAULT_URL, load_saved_dialogue_run, save_json
-from scripts.interviews.sop_dialogue_runtime import recover_doctor_record
-from scripts.interviews.sop_independent_scoring import score_capture, score_record
+from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, recover_doctor_record
+from scripts.interviews.sop_independent_scoring import RECORD_SCHEMA, score_capture, score_record
 from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_evaluation_runtime import validate_draft
 from src.perception.segmentation.interview_simulation_state import session_write_lock
@@ -45,11 +45,27 @@ TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 ROLE_MODELS = {"opening": "patient", "patient": "patient", "doctor": "doctor", "extractor": "doctor",
                "record": "doctor", "capture_judge": "judge", "record_judge": "judge", "case_judge": "judge"}
 PHASE_ERRORS = (PipelineError, OSError, ValueError, TypeError, KeyError)
+CODE_FILES = (
+    "sop_core_study.py", "sop_core_dialogue.py", "sop_core_executable.py", "sop_core_analysis.py",
+    "sop_dialogue_runtime.py", "sop_independent_scoring.py", "sop_state_tracker.py", "sop_case_011_audit.py",
+    "sop_executable_interview.py", "sop_evaluation_runtime.py", "sop_dialogue_scoring.py",
+    "sop_dialogue_analysis.py", "offline_sop_pipeline.py", "sop_core_record_replay.py",
+)
+REPLAY_CODE_FILES = {"sop_core_study.py", "sop_independent_scoring.py", "sop_core_record_replay.py"}
 
 
 def _digest(data: dict) -> str:
     encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def core_code_hashes() -> dict:
+    return {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in CODE_FILES}
+
+
+def same_core_inputs_for_replay(original: dict, current: dict) -> bool:
+    return ({key: value for key, value in original.items() if key not in REPLAY_CODE_FILES}
+            == {key: value for key, value in current.items() if key not in REPLAY_CODE_FILES})
 
 
 def load_source(directory: Path) -> tuple[dict, dict, dict]:
@@ -171,6 +187,23 @@ def _judge_config(setup: dict, phase: str) -> dict:
             "max_tokens": setup["max_tokens"][phase]}
 
 
+def generate_terminal_record(dialogue: dict, fields: dict, doctor_chat) -> tuple[dict, list[dict]]:
+    turns = dialogue["turns"]
+    if turns and turns[-1]["role"] == "doctor" and turns[-1]["action"] == "finish":
+        turns = turns[:-1]
+    source = {"turns": turns, "initial_chart": dialogue.get("initial_chart", [])}
+    try:
+        return recover_doctor_record(source, fields, doctor_chat)
+    except (InvalidModelOutput, LLMOutputError):
+        def repair(messages):
+            reminder = ("\n\n上一次记录未通过格式校验。只输出 summary、entries、handoff 三个键，"
+                        "entries 和 handoff 均为数组。摘要简短，未取得的信息留待核实。"
+                        "每个条目按要求提供字段和真实引用。")
+            return doctor_chat([{**messages[0], "content": messages[0]["content"] + reminder}, *messages[1:]])
+
+        return recover_doctor_record(source, fields, repair)
+
+
 def run_arm(case: dict, arm: str, opening: dict, labels: dict, mapping: dict, setup: dict, calls: ModelCalls) -> dict:
     started = monotonic()
     chart = public_initial_chart(case)
@@ -197,14 +230,8 @@ def run_arm(case: dict, arm: str, opening: dict, labels: dict, mapping: dict, se
             )
         except PHASE_ERRORS as exc:
             errors["capture_scoring"] = type(exc).__name__
-        turns = dialogue["turns"]
-        # A terminal doctor utterance is excluded from both post-interview grading and record generation.
-        if turns[-1]["role"] == "doctor" and turns[-1]["action"] == "finish":
-            turns = turns[:-1]
         try:
-            record, record_flags = recover_doctor_record(
-                {"turns": turns, "initial_chart": chart}, labels, calls.chat("record"),
-            )
+            record, record_flags = generate_terminal_record(dialogue, labels, calls.chat("record"))
         except PHASE_ERRORS as exc:
             errors["record_generation"] = type(exc).__name__
         if record is not None and capture is not None:
@@ -255,16 +282,26 @@ def verify_smoke(report_path: Path, setup: dict, provenance: dict) -> str:
     if report.get("schema") != SCHEMA:
         raise ValueError("全批运行须提供新版四组试跑报告。")
     plan = report["plan"]
+    old_codes = plan["provenance"].get("code_sha256", {})
+    codes = old_codes
+    replay = report.get("record_replay")
+    if replay is not None:
+        codes = replay["code_sha256"]
+        if (replay["record_scoring_protocol"] != RECORD_SCHEMA
+                or not same_core_inputs_for_replay(old_codes, codes)):
+            raise ValueError("终稿复评与原问诊代码或当前记录评分协议不一致。")
     if (any(plan["provenance"].get(key) != provenance.get(key)
             for key in ("source_sop_sha256", "sop_input_sha256", "case_packet_sha256", "source_run_plan_sha256",
-                        "m2_m3_shared_knowledge_sha256", "code_sha256", "config_sha256"))
+                        "m2_m3_shared_knowledge_sha256", "config_sha256"))
+            or codes != provenance.get("code_sha256", {})
             or any(plan["setup"].get(key) != setup[key] for key in setup if key != "repeats")):
         raise ValueError("试跑和全批的病例来源、模型、评分或执行配置须一致。")
     complete = {}
     for row in report["runs"]:
         measures = row.get("measures") or {}
         if (row.get("status") == "completed" and measures.get("capture_rate") is not None
-                and measures.get("record_rate") is not None):
+                and measures.get("record_rate") is not None
+                and (replay is None or row.get("record_scoring_protocol") == RECORD_SCHEMA)):
             complete.setdefault((row["case"], row["repeat"]), set()).add(row["arm"])
     if set(ARMS) not in complete.values():
         raise ValueError("验收报告须有同一病例和轮次的四组完成问诊、采集及记录评分。")
@@ -277,19 +314,26 @@ def _save_report(out: Path, report: dict) -> None:
         "# 冻结 Qwen SOP 四组开发对照", "",
         "同一病例和轮次共享一次开场，随后分别问诊。缺失评分与失败保留在计划分母里。"
         "自动评分和失败候选待医护复核。", "",
-        "| 组别 | 已尝试 / 计划 | 宏平均采集 | 微平均正确 / 事实 | 平均提问 |",
-        "| --- | ---: | ---: | ---: | ---: |",
     ]
+    if "record_replay" in report:
+        lines.extend(["问诊和采集沿用原试跑，终稿与记录评分的复评来源见 report.json。", ""])
+    lines.extend(["| 组别 | 已尝试 / 计划 | 宏平均采集 | 微平均正确 / 事实 | 平均提问 | 宏平均记录覆盖 | 记录有分 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
 
     def number(value, places=2):
         return "—" if value is None else f"{value:.{places}f}"
 
+    def percent(value):
+        return "—" if value is None else f"{value:.2%}"
+
     for name, data in report["arms"].items():
         macro, micro = data["macro"], data["micro_capture"]
         capture = macro["capture_rate"]["mean"]
+        recorded = macro["record_rate"]["mean"]
         lines.append(f"| {name} | {data['attempted_runs']} / {data['planned_runs']} | "
-                     f"{number(capture * 100 if capture is not None else None)}% | "
-                     f"{number(micro['correct'], 0)} / {micro['eligible']} | {number(macro['questions']['mean'])} |")
+                     f"{percent(capture)} | "
+                     f"{number(micro['correct'], 0)} / {micro['eligible']} | {number(macro['questions']['mean'])} | "
+                     f"{percent(recorded)} | {macro['record_rate']['available_runs']} |")
     lines.extend(["", "| 对比 | 病例配对采集差（百分点） | 95% 区间 | 事实配对差（百分点） | 有分 / 计划 |",
                   "| --- | ---: | --- | ---: | ---: |"])
     for item in report["contrasts"].values():
@@ -300,14 +344,15 @@ def _save_report(out: Path, report: dict) -> None:
                      f"{number(micro['difference_pp'])} | {macro['paired_runs']} / {macro['planned_pairs']} |")
     lines.extend(["", "累计曲线用每条正确事实首次获评分引用的患者话轮定位。第 0 点对应开场。"
                   "曲线提供各点实际观察的场数与提前停止后延用最终计数的场数。逐轮证据码值见 report.json。", "",
-                  "| 病例 | 轮次 | 组别 | 采集正确 / 可评事实 | 提问 | 结束原因 |",
-                  "| --- | ---: | --- | ---: | ---: | --- |"])
+                  "| 病例 | 轮次 | 组别 | 采集正确 / 可评事实 | 记录正确 | 提问 | 结束原因 |",
+                  "| --- | ---: | --- | ---: | ---: | ---: | --- |"])
     for row in report["runs"]:
         measures = row["measures"]
         case = report["plan"]["cases"][row["case"] - 1]["case_id"]
         lines.append(f"| {case} | {row['repeat']} | {row['arm']} | "
                      f"{number(measures.get('correct_capture'), 0)} / {measures.get('eligible', '—')} | "
-                     f"{number(measures.get('questions'), 0)} | {row['stop_reason']} |")
+                     f"{number(measures.get('correct_record'), 0)} | {number(measures.get('questions'), 0)} | "
+                     f"{row['stop_reason']} |")
     secure_write(out / "report.md", "\n".join(lines) + "\n")
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, ("arm", "questions", "mean_correct_facts", "scored_runs", "cases",
@@ -477,13 +522,7 @@ def main() -> None:
             raise ValueError("提问预算、重复次数和请求超时须为正数。")
         cases, case_source = select_cases(args.case_packet, args.original_run_dir, provenance["sop_input_sha256"],
                                           args.case_id, args.all_cases, config["smoke_cases"])
-        code_files = ("sop_core_study.py", "sop_core_dialogue.py", "sop_core_executable.py", "sop_core_analysis.py",
-                      "sop_dialogue_runtime.py", "sop_independent_scoring.py", "sop_state_tracker.py",
-                      "sop_case_011_audit.py", "sop_executable_interview.py", "sop_evaluation_runtime.py",
-                      "sop_dialogue_scoring.py", "sop_dialogue_analysis.py", "offline_sop_pipeline.py")
-        provenance.update(case_source, config_sha256=config_hash,
-                          code_sha256={name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                                       for name in code_files})
+        provenance.update(case_source, config_sha256=config_hash, code_sha256=core_code_hashes())
         if args.all_cases:
             provenance["accepted_smoke_report_sha256"] = verify_smoke(args.accepted_smoke_report, setup, provenance)
         labels = {item["id"]: item["label"] for item in source["fields"]}
