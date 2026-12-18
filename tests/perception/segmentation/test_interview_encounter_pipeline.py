@@ -1,10 +1,12 @@
 """Synthetic checks for keeping separately reviewed encounters apart."""
 
+import hashlib
 import json
 import urllib.error
 from argparse import Namespace
 from contextlib import redirect_stdout
-from io import StringIO
+from email.message import Message
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +14,94 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts.interviews import offline_sop_pipeline as pipeline
+
+
+class LocalChatRequestDiagnosticTests(TestCase):
+    endpoint = "http://127.0.0.1:8001/v1"
+
+    def call(self, response, trace, content, *, seed=None):
+        opener = Mock()
+        headers = Message()
+        headers["X-Request-ID"] = "req-synthetic"
+        reply = Mock(status=200, headers=headers, read=Mock(return_value=response))
+        opener.open.return_value.__enter__ = Mock(return_value=reply)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        messages = [{"role": "system", "content": "private-system"}, {"role": "user", "content": "private-user"}]
+        with patch.object(pipeline.urllib.request, "build_opener", return_value=opener):
+            result = pipeline.local_chat(self.endpoint, "synthetic", messages, 1, 50, seed=seed,
+                                         request_observer=trace.append, response_content_observer=content.append)
+        return result, opener.open.call_args.args[0].data
+
+    def test_diagnostic_hashes_transmitted_request_and_separates_wire_content_and_parsed_output(self):
+        first = ' {"text":"private-answer"} '
+        second = '```json\n{"text": "private-answer"}\n```'
+        traces, contents = [], []
+        for index, value in enumerate((first, second)):
+            raw = json.dumps({"id": f"chatcmpl-{index}", "choices": [
+                {"finish_reason": "stop", "message": {"content": value}},
+            ]}).encode()
+            result, request = self.call(raw, traces, contents, seed=13)
+            sent = json.loads(request)
+            self.assertEqual(result, {"text": "private-answer"})
+            self.assertEqual(traces[-1]["request_sha256"], hashlib.sha256(request).hexdigest())
+            self.assertEqual(traces[-1]["response_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(traces[-1]["content_sha256"], hashlib.sha256(value.encode()).hexdigest())
+            self.assertEqual(traces[-1]["parameters"], {key: val for key, val in sent.items() if key != "messages"})
+            self.assertEqual(traces[-1]["parameters"]["seed"], 13)
+            self.assertEqual(traces[-1]["parameters"]["temperature"], 0.1)
+            self.assertNotIn("top_p", sent)
+            self.assertEqual([item["role"] for item in traces[-1]["messages"]], ["system", "user"])
+            self.assertEqual(traces[-1]["request_id"], "req-synthetic")
+            self.assertEqual(traces[-1]["response_id"], f"chatcmpl-{index}")
+            self.assertEqual(traces[-1]["finish_reason"], "stop")
+            self.assertEqual(traces[-1]["status"], "success")
+        self.assertEqual(contents, [first, second])
+        self.assertEqual(traces[0]["request_sha256"], traces[1]["request_sha256"])
+        self.assertNotEqual(traces[0]["response_sha256"], traces[1]["response_sha256"])
+        self.assertNotEqual(traces[0]["content_sha256"], traces[1]["content_sha256"])
+        self.assertEqual(traces[0]["parsed_output_sha256"], traces[1]["parsed_output_sha256"])
+        self.assertNotIn("private-", json.dumps(traces))
+
+    def test_content_observer_is_available_for_truncated_unparseable_or_partwise_text(self):
+        for finish_reason, stage, error_type in (("length", "finish_reason", "LLMOutputError"),
+                                                  ("stop", "assistant_json", "JSONDecodeError")):
+            with self.subTest(finish_reason=finish_reason):
+                body = json.dumps({"choices": [{"finish_reason": finish_reason,
+                                                 "message": {"content": ['{', {"text": '"private-answer'}]}}]}).encode()
+                traces, contents = [], []
+                with self.assertRaises(pipeline.LLMOutputError):
+                    self.call(body, traces, contents)
+                self.assertEqual(contents, ['{"private-answer'])
+                self.assertEqual(len(traces), 1)
+                self.assertEqual(traces[0]["error_stage"], stage)
+                self.assertEqual(traces[0]["error_type"], error_type)
+                self.assertEqual(traces[0]["finish_reason"], finish_reason)
+                self.assertNotIn("seed", traces[0]["parameters"])
+                self.assertIsNone(traces[0]["parsed_output_sha256"])
+                self.assertNotIn("private-", json.dumps(traces))
+
+    def test_response_decode_and_http_failures_keep_wire_hashes_and_error_codes(self):
+        traces, contents = [], []
+        bad_envelope = b"invalid private-response JSON"
+        with self.assertRaises(pipeline.PipelineError):
+            self.call(bad_envelope, traces, contents)
+        self.assertEqual(traces[0]["response_sha256"], hashlib.sha256(bad_envelope).hexdigest())
+        self.assertEqual(traces[0]["error_stage"], "response_decode")
+        self.assertEqual(traces[0]["error_type"], "JSONDecodeError")
+        self.assertEqual(contents, [])
+
+        error_body = b"private-error details"
+        error = urllib.error.HTTPError(self.endpoint, 503, "unavailable", Message(), BytesIO(error_body))
+        opener = Mock()
+        opener.open.side_effect = error
+        with patch.object(pipeline.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(pipeline.PipelineError, "HTTP 503"):
+                pipeline.local_chat(self.endpoint, "synthetic", [], 1, 50, request_observer=traces.append)
+        self.assertEqual(traces[1]["http_status"], 503)
+        self.assertEqual(traces[1]["response_sha256"], hashlib.sha256(error_body).hexdigest())
+        self.assertEqual(traces[1]["error_stage"], "http_exchange")
+        self.assertEqual(traces[1]["error_type"], "HTTPError")
+        self.assertNotIn("private-", json.dumps(traces))
 
 
 class InterviewEncounterPipelineTests(TestCase):

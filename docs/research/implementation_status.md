@@ -1,5 +1,50 @@
 # SOP V2 实施状态
 
+## 原子事实与自适应 SOP 研发顺序
+
+四例中静态清单与动态 M3 的采集及终稿正确计数相同，静态清单少 49.2% 全链路 token。其角色是采集、成本和最短有效问诊路径的工程基线。新的收益应表现为减少重复提问、保留同一事实的时间和对象、提升有证据的记录。冻结 Qwen SOP、历史参照和 42 份开发录音的使用范围继续按原方案保存。用户提案记录了早期两条件探针的 24 次失败请求，服务端的原始响应和实际请求在当时没有逐请求哈希，本轮单独核验请求机制。
+
+| 阶段 | 实施与使用条件 |
+| --- | --- |
+| A 纠错机制 | 可选客户端诊断记录实际发送参数、消息角色和哈希、原始响应及解析产物哈希。模型服务若未返回 ID 或 `finish_reason`，留空。当前客户端每次重新构建 HTTP 请求，温度 0.1，省略 `top_p`，服务端采用的默认值与内部缓存待服务端核实。新 2×2 探针复用四个冻结决策点。 |
+| B 原子事实账本 | 独立模块保留患者、伤口和未识别对象，事件发生时间与临床时态独立。不同时间的事实共存，未知细节及冲突保留，明确更正经语义审核后替代旧事实，旧来源可追溯。抽取输入限可见患者话轮、适用病历及已批准字段定义。引文位置和语义复核独立。 |
+| C 记录消融 | 原 G0 和原子账本组装 G1/G2 原型已实现，G1 模型选择完整事实条目，G2 程序保留全部有效事实，摘要模型仅选择 ID 和顺序，由程序渲染。缺失终稿诊断独立保存实际新响应、解析与字段级错误、局部修复。真实 G0/G1/G2 对照仍待冻结共同的新旧记录计分表示和字段定义。开发病例优先 010、009、006、004、011。 |
+| D 复用与自适应 | [A1–A3 设计](adaptive_sop_design.md) 已细化。将已审核的复用条件接入独立 A1 原型后，按静态顺序比对覆盖和问数。A1 实际执行及后续 A2 补问与 A3 场景适用性待记录对照、开发门槛和临床规则审核。 |
+| E、F 评估与分母 | 审计输出真实计划、尝试、程序完成、阶段完整和部分评分、共同有分病例及实际配对集合，并报告缺分边界。11 例中 7 例在四组都有终稿覆盖分，其中 006 M1 有终稿分但问诊阶段失败。要求四组同轮均程序完成并取得采集与终稿双评分时共有 6 例。费用按归档角色调用分别计入问诊、状态、终稿、患者模拟和评审。 |
+
+### M2 冻结决策 2×2 对照
+
+R0 为原 JSON 纠错和固定种子，R1 为原 JSON 纠错和预设的逐次种子，R2 为显式多轮纠错和固定种子，R3 为显式多轮纠错和逐次种子。四条件各获得相同历史和首次被拒动作，每条件最多 3 次请求。R1 与 R3 使用同一套按场景种子和重试序号计算的规则。消息条件比较原反馈与增加被拒 assistant 消息及不同询问意图要求的多轮反馈组合。首个历史拒绝只有已解析 JSON，后续显式纠错使用服务返回的助手文本，作为独立 assistant 消息发送。无可用助手文本时将该次标为回退。患者和评分服务不参与探针。请求和响应的哈希、格式及重复校验结果输出到新目录。只有人工核对实际询问意图或结束合理性后，候选动作才可计为成功。同义改写和未能判断的案例列为各自结果。
+
+```bash
+root=/data/code/WoundCareAI
+base="$root/data/processed/interviews/sop_evaluation"
+py=/data/conda_envs/envs/wound-asr/bin/python
+out="$base/core-mechanism-pilot-m2-factorial-v1"
+git -C "$root" fetch origin codex/wound-sop-research-v2
+checkout=$(mktemp -d /tmp/woundcare-sop-factorial.XXXXXX)
+git -C "$root" worktree add --detach "$checkout/code" FETCH_HEAD
+"$py" "$checkout/code/scripts/interviews/sop_core_retry_factorial.py" run \
+  --source "$base/core-mechanism-pilot-4x5-v1" --out "$out"
+cat "$out/retry_probe_factorial_report.md"
+```
+
+中断可用相同路径加 `--resume`。`retry_request_diagnostics.json` 的 `request_sha256`、`response_sha256`、`content_sha256`、`parsed_output_sha256` 分别标识 HTTP 请求字节、HTTP 响应字节、助手文本和规范化解析结果。相同正文并不构成服务缓存的证据。`review/intent_cases.json` 是本机语义审核材料，条件映射单独保存。已取得候选动作时，在 `review/intent_decisions.csv` 填写 `distinct_reasonable_ask`、`reasonable_finish`、`paraphrase`、`inappropriate` 或 `unclear` 和审核人，再通过 `review` 子命令另存结果。若四个决策点仍无改善，保留结果并完成记录机制研发。温度比较另作独立探索。
+
+### 终稿与复用的开发目标
+
+010 按相同事实比较引文与终稿，对历史既往/当前用药、糖尿病对象、过敏确定性和伤口处理引用做独立审核。JSON 格式失败另登记解析、结构和字段错误，不从缺失档案追造模型原文。候选事实经过引文位置校验后可以保留为待评内容。临床确认需要单独的语义审核。
+
+完成纠错探针后，可从原 44 场只运行三场缺失终稿的生成诊断。首次请求使用原终稿提示；已解析且仅个别条目格式无效时，修复请求针对无效行编号，程序复用其他原始条目。解析或整体格式失败时使用显式纠错反馈。实际新响应及修复请求保存在服务器私有检查点，结果用于诊断生成链路。
+
+```bash
+"$py" "$checkout/code/scripts/interviews/sop_clinical_record_diagnostics.py" \
+  --source "$base/core-four-arm-full-11-record-v2" --out "$base/core-g0-generation-diagnostics-v1"
+cat "$base/core-g0-generation-diagnostics-v1/report.md"
+```
+
+记录对照应冻结同一病例、同一对话及同一采集评分，先定义可比的语义、对象、时间和引文评分规则。G2 的工程目标为证据支持覆盖率高于 G0 至少 10 个百分点、终稿生成率 100%，无据内容和时间及对象错误均无增加。A1 的工程目标为采集下降不超过 3 个百分点、平均提问至少减少 20%，且关键字段遗漏无增加。关键字段及必要补问、合理交接需经医护定义和审核，缺失审核结果留空。未达门槛时保留完整结果，开发目标仅用于进入下一研发阶段。
+
 ## 四组核心实验
 
 | 状态 | 内容 |

@@ -9,6 +9,7 @@ import io
 import json
 import sys
 from collections import Counter, defaultdict
+from math import isfinite
 from pathlib import Path
 from statistics import mean
 
@@ -17,6 +18,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.interviews.offline_sop_pipeline import secure_write
+from scripts.interviews.sop_core_analysis import MECHANISM_CONTRASTS
+from scripts.interviews.sop_dialogue_analysis import compare_arms
 from scripts.interviews.sop_dialogue_evaluation import save_json
 from scripts.interviews.sop_dialogue_runtime import _comparison_text
 from scripts.interviews.sop_dialogue_scoring import _dialogue_inputs, _same_time
@@ -30,6 +33,16 @@ COST_KEYS = ("model_calls", "doctor_model_calls", "state_extraction_calls", "tot
              "prompt_tokens", "completion_tokens", "elapsed_seconds", "elapsed_question_phase",
              "elapsed_through_record_scoring", "doctor_correction_calls", "doctor_correction_seconds",
              "doctor_correction_total_tokens", "doctor_correction_prompt_tokens", "doctor_correction_completion_tokens")
+PHASE_COST_ROLES = {
+    "doctor_interview": frozenset({"doctor"}),
+    "state_extraction": frozenset({"extractor"}),
+    "record_generation": frozenset({"record"}),
+    "simulated_patient_reply": frozenset({"patient"}),
+    "capture_scoring": frozenset({"capture_judge"}),
+    "record_scoring": frozenset({"record_judge"}),
+    "case_annotation": frozenset({"case_judge"}),
+}
+PHASE_COST_ROLES["deployment_inference_proxy"] = frozenset({"doctor", "extractor", "record"})
 
 
 def _key(row: dict) -> tuple[int, int, str]:
@@ -391,6 +404,137 @@ def record_summary(runs: list) -> dict:
     return output
 
 
+def _cohort(keys, plan: dict) -> dict:
+    indexed = sorted(keys)
+    return {"cases": len({case for case, _ in indexed}), "case_rounds": len(indexed), "members": [
+        {"case": case, "case_id": plan["cases"][case - 1]["case_id"], "repeat": repeat}
+        for case, repeat in indexed
+    ]}
+
+
+def _cohort_members(cohort: dict) -> str:
+    return "、".join(f"{item['case_id']}/{item['repeat']}" for item in cohort["members"]) or "—"
+
+
+def denominator_summary(plan: dict, runs: list) -> dict:
+    """Count the archived facts and rates without altering either evaluation protocol."""
+    rounds = {(scene["case"], scene["repeat"]): set(scene["order"]) for scene in plan["scenes"]}
+    entries = defaultdict(dict)
+    for row, original, record, _ in runs:
+        capture_score, record_score = original.get("capture") or {}, record.get("record_score") or {}
+        entries[row["case"], row["repeat"]][row["arm"]] = {
+            "status": row["status"],
+            "stop_reason": row["stop_reason"],
+            "reference_sha256": _digest(original["reference_facts"]),
+            "phases": {"capture_facts": capture_score.get("capture_fact_rating_status"),
+                       "patient_claims": capture_score.get("patient_claim_issue_status"),
+                       "record_facts": record_score.get("record_fact_rating_status"),
+                       "record_claims": record_score.get("record_claim_issue_status")},
+            "record_generated": record.get("doctor_record") is not None,
+            "support_complete": record_score.get("record_support_complete") is True,
+            "measures": {"capture_rate": capture_score.get("capture_rate"), "record_rate": record_score.get("record_rate")},
+            "opening_first_cited_correct_facts": (row.get("cumulative_capture") or [None])[0],
+            "new_correct_facts_per_question": (row.get("measures") or {}).get("new_facts_per_question"),
+        }
+
+    def has_rate(entry, measure):
+        return entry.get("measures", {}).get(measure) is not None
+
+    def completed_and_double_scored(entry):
+        return (entry["status"] == "completed" and has_rate(entry, "capture_rate")
+                and has_rate(entry, "record_rate"))
+
+    arms = sorted({arm for expected in rounds.values() for arm in expected})
+    all_arm_rounds = {key for key, expected in rounds.items() if expected == set(arms)}
+    all_arm_record = {key for key in all_arm_rounds
+                      if all(has_rate(entries[key][arm], "record_rate") for arm in arms)}
+    all_arm_completed_and_double_scored = {key for key in all_arm_rounds
+                                           if all(completed_and_double_scored(entries[key][arm]) for arm in arms)}
+    result = {"total_plan": _cohort(rounds, plan), "all_arm_plan": _cohort(all_arm_rounds, plan),
+              "all_arm_record_coverage_scored": _cohort(all_arm_record, plan),
+              "all_arm_program_completed_and_double_scored": _cohort(all_arm_completed_and_double_scored, plan),
+              "arms": {}, "paired_contrasts": {}}
+    for arm in arms:
+        selected = {key: entries[key][arm] for key, expected in rounds.items() if arm in expected}
+        attempted = [key for key, entry in selected.items() if entry["status"] != "planned"]
+        completed = [key for key, entry in selected.items() if entry["status"] == "completed"]
+        phases = {}
+        for phase in ("capture_facts", "patient_claims", "record_facts", "record_claims"):
+            counts = Counter(entry["phases"][phase] or "unavailable" for entry in selected.values())
+            phases[phase] = {status: counts[status] for status in ("complete", "partial", "failed", "unavailable")}
+        result["arms"][arm] = {
+            "planned_cases": len({case for case, _ in selected}), "planned_runs": len(selected),
+            "attempted_cases": len({case for case, _ in attempted}), "attempted_runs": len(attempted),
+            "program_completed_cases": len({case for case, _ in completed}), "program_completed_runs": len(completed),
+            "capture_coverage_scored_runs": sum(has_rate(entry, "capture_rate") for entry in selected.values()),
+            "record_coverage_scored_runs": sum(has_rate(entry, "record_rate") for entry in selected.values()),
+            "record_support_complete_runs": sum(entry["support_complete"] for entry in selected.values()),
+            "record_generated_runs": sum(entry["record_generated"] for entry in selected.values()),
+            "natural_finish_runs": sum(entry["stop_reason"] == "natural_finish" for entry in selected.values()),
+            "loop_guard_runs": sum(entry["stop_reason"] in {"loop_guard", "repeat_recovery_failed"}
+                                   for entry in selected.values()),
+            "program_completed_and_double_scored_runs": sum(completed_and_double_scored(entry)
+                                                            for entry in selected.values()),
+            "scoring_stage_status_counts": phases,
+        }
+        for metric in ("opening_first_cited_correct_facts", "new_correct_facts_per_question"):
+            available = [entry[metric] for entry in selected.values() if entry[metric] is not None]
+            result["arms"][arm][metric] = {"available_runs": len(available), "mean": mean(available) if available else None}
+
+    group_ids = {i: item.get("group") for i, item in enumerate(plan["cases"], 1)}
+    seed = plan["setup"].get("seed", 20261216)
+    for label, (left, right) in MECHANISM_CONTRASTS.items():
+        planned = sorted(key for key, expected in rounds.items() if {left, right} <= expected)
+        if not planned:
+            continue
+        mismatches = {key for key in planned if entries[key][left]["reference_sha256"]
+                      != entries[key][right]["reference_sha256"]}
+        paired_rows = [{"case": key[0], "repeat": key[1], "arm": arm,
+                        "measures": None if key in mismatches else entries[key][arm]["measures"]}
+                       for key in planned for arm in (left, right)]
+        effects = compare_arms(paired_rows, {label: (left, right)}, group_ids, seed=seed)[label]
+        for measure, effect in effects.items():
+            included = {key for key in planned if key not in mismatches
+                        and all(has_rate(entries[key][arm], measure) for arm in (left, right))}
+            effect["paired_cohort"] = _cohort(included, plan)
+            effect["unavailable_pair_cohort"] = _cohort(set(planned) - included, plan)
+        result["paired_contrasts"][label] = {
+            "left": left, "right": right, "planned": _cohort(planned, plan),
+            "reference_mismatch_cohort": _cohort(mismatches, plan), **effects,
+        }
+    return result
+
+
+def _nonnegative_number(value) -> bool:
+    return type(value) in {int, float} and isfinite(value) and value >= 0
+
+
+def phase_inference_cost(runs: list) -> dict:
+    """Group only original archived call detail, keeping offline and simulated costs separate."""
+    output = {}
+    for arm in sorted({row["arm"] for row, *_ in runs}):
+        logs = [(run.get("runtime_metrics") or {}).get("model_calls_detail") for row, run, _, _ in runs
+                if row["arm"] == arm]
+        present = [log for log in logs if isinstance(log, list)]
+        calls = [entry for log in present for entry in log]
+        phases = {}
+        for phase, roles in PHASE_COST_ROLES.items():
+            selected = [entry for entry in calls if entry["role"] in roles]
+            tokens = [(entry.get("usage") or {}).get("total_tokens") for entry in selected]
+            durations = [entry.get("elapsed_seconds") for entry in selected]
+            known_tokens = [value for value in tokens if type(value) is int and value >= 0]
+            known_durations = [value for value in durations if _nonnegative_number(value)]
+            covered = len(known_tokens) == len(selected) and len(present) == len(logs)
+            timed = len(known_durations) == len(selected) and len(present) == len(logs)
+            phases[phase] = {"calls_in_saved_details": len(selected) if present else None,
+                             "calls_reporting_total_tokens": len(known_tokens) if present else None,
+                             "observed_total_tokens": sum(known_tokens) if known_tokens else None,
+                             "complete_total_tokens": sum(known_tokens) if covered else None,
+                             "complete_elapsed_call_seconds": round(sum(known_durations), 3) if timed else None}
+        output[arm] = {"planned_runs": len(logs), "runs_with_call_details": len(present), "phases": phases}
+    return output
+
+
 def _csv(path: Path, rows: list[dict], keys: list[str]):
     stream = io.StringIO()
     writer = csv.DictWriter(stream, fieldnames=keys, extrasaction="ignore")
@@ -435,6 +579,8 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
         areas[arm] = (sum((left + right) / 2 for left, right in zip(values, values[1:]))
                       if all(value is not None for value in values) else None)
     record = record_summary(runs)
+    denominators = denominator_summary(plan, runs)
+    phase_costs = phase_inference_cost(runs)
     peers = defaultdict(dict)
     for row, *_ in runs:
         peers[(row["case"], row["repeat"])][row["arm"]] = row
@@ -511,6 +657,7 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
                 "scenes": len(runs), "stop_reason_counts": stop_counts, "loop_summary": loop_totals, "budget_points": requested,
                 "m2_m3_matched_actual_horizons": matched_horizons,
                 "carry_forward_auc_facts_times_questions": areas, "record": record, "runtime_cost_summary": cost_summary,
+                "denominators": denominators, "phase_inference_cost": phase_costs,
                 "record_loss_candidate_counts": {arm: dict(Counter(
                     code for fact in losses if fact["arm"] == arm for code in fact["candidate_loss_codes"]))
                     for arm in stop_counts},
@@ -538,13 +685,46 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
                      item["complete_supported_scoring_runs"], item["semantic_coverage_macro"],
                      item["supported_coverage_macro"], item["evidence_retention_macro"],
                      item["common_case_supported_coverage_macro"], *item["supported_coverage_worst_best_all_plan"]])) + " |")
-    lines.extend(["", f"各组共同有终稿覆盖评分的配对病例轮次 {len(record['all_arm_common_scored_cases'])}。",
-                  "", "| 组别 | 部分事实评分场次 | 事实评分通过/计划事实 | 无据审查完整场次 | 留存有分场次 |",
+    common = denominators["all_arm_record_coverage_scored"]
+    dual = denominators["all_arm_program_completed_and_double_scored"]
+    planned = denominators["all_arm_plan"]["case_rounds"]
+    lines.extend(["", "## 统计口径", "",
+                  f"所有计划组证据支持终稿覆盖均有分 {common['case_rounds']}/{planned} 个病例轮次。"
+                  f"病例与轮次 {_cohort_members(common)}。",
+                  f"所有计划组程序完成且采集与证据支持终稿覆盖均有分 {dual['case_rounds']}/{planned} 个病例轮次。"
+                  f"病例与轮次 {_cohort_members(dual)}。",
+                  "程序完成沿用运行状态 `completed`。临床结束充分性需另行审核。", "",
+                  "| 组别 | 计划病例 / 场次 | 已试病例 / 场次 | 程序完成病例 / 场次 | 采集有分 | 终稿有分 | 自然结束 | 循环保护 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
+    for arm, item in denominators["arms"].items():
+        lines.append("| " + " | ".join(map(str, [arm, f"{item['planned_cases']} / {item['planned_runs']}",
+            f"{item['attempted_cases']} / {item['attempted_runs']}", f"{item['program_completed_cases']} / {item['program_completed_runs']}",
+            item["capture_coverage_scored_runs"], item["record_coverage_scored_runs"], item["natural_finish_runs"],
+            item["loop_guard_runs"]])) + " |")
+    lines.extend(["", "| 组别 | 采集事实完整 / 部分 | 患者陈述审查完整 / 部分 | 终稿事实完整 / 部分 | 终稿无据审查完整 / 部分 |",
+                  "| --- | ---: | ---: | ---: | ---: |"])
+    for arm, item in denominators["arms"].items():
+        status_counts = item["scoring_stage_status_counts"]
+        lines.append("| " + " | ".join([arm, *[f"{status_counts[k]['complete']} / {status_counts[k]['partial']}"
+                                               for k in ("capture_facts", "patient_claims", "record_facts", "record_claims")]]) + " |")
+    lines.extend(["", "| 组别 | 部分终稿事实评分场次 | 终稿事实评分通过 / 计划事实 | 终稿无据审查完整场次 | 留存有分场次 |",
                   "| --- | ---: | ---: | ---: | ---: |"])
     for arm, item in record["arms"].items():
         lines.append("| " + " | ".join(map(_format, [arm, item["partial_fact_scoring_runs"],
             f"{item['valid_fact_ratings']}/{item['eligible_facts']}", item["complete_claim_audit_runs"],
             item["retention_scored_runs"]])) + " |")
+    if denominators["paired_contrasts"]:
+        lines.extend(["", "配对差先计算病例内轮次差，再按病例等权平均。缺失评分界限在完整计划上按 0 至 100% 计算。", "",
+                      "| 对比 | 指标 | 纳入病例轮次 / 计划 | 差值（百分点） | 缺分界限（百分点） | 纳入病例 / 轮次 |",
+                      "| --- | --- | ---: | ---: | ---: | --- |"])
+        for contrast in denominators["paired_contrasts"].values():
+            for measure, label in (("capture_rate", "采集覆盖"), ("record_rate", "证据支持终稿覆盖")):
+                effect = contrast[measure]
+                cohort = effect["paired_cohort"]
+                bounds = effect["bounded_difference_pp"]
+                lines.append("| " + " | ".join(map(_format, [f"{contrast['left']} − {contrast['right']}", label,
+                    f"{cohort['case_rounds']} / {contrast['planned']['case_rounds']}", effect["difference_pp"],
+                    " 至 ".join(map(_format, bounds)) if bounds is not None else None, _cohort_members(cohort)])) + " |")
     lines.extend(["", "## 停止原因", "", "| 组别 | 各结束原因计数 | 循环涉及场次 | 循环缺拒绝日志 |",
                   "| --- | --- | ---: | ---: |"])
     for arm, counts in stop_counts.items():
@@ -552,6 +732,13 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
         lines.append("| " + " | ".join(map(_format, [arm,
             ", ".join(f"{reason} {count}" for reason, count in counts.items()),
             loops_for_arm.get("loop_affected"), loops_for_arm.get("missing_rejected_logs")])) + " |")
+    lines.extend(["", "| 组别 | 开场首引正确事实数均值（有分场次） | 每问新增首引正确事实均值（有分场次） |",
+                  "| --- | ---: | ---: |"])
+    for arm, item in denominators["arms"].items():
+        values = [item[key] for key in ("opening_first_cited_correct_facts", "new_correct_facts_per_question")]
+        lines.append(f"| {arm} | " + " | ".join(f"{_format(value['mean'])} ({value['available_runs']})"
+                                                 for value in values) + " |")
+    lines.extend(["", "必要细节补问、适用字段、关键字段和合理交接率需要独立临床审核。"])
     lines.extend(["", "## 等预算累计采集", "",
                   "| 组别 | 问数 | 延用均值 | 实际到达 | 条件均值 | 有分延用场次 | 有分总场次 |",
                   "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
@@ -575,6 +762,19 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
         lines.append("| " + " | ".join(map(_format, [arm, area, cost["model_calls"]["total"],
             f"{_format(cost['total_tokens']['total'])} ({cost['total_tokens']['available_runs']})",
             cost["doctor_correction_calls"]["total"]])) + " |")
+    lines.extend(["", "## 分阶段推理成本", "",
+                  "仅对原运行归档的逐调用明细计算。耗时为模型请求耗时之和。"
+                  "部署推理代理合计医护模型、状态抽取及终稿生成调用。模拟患者答复、自动评分、"
+                  "病例标注、各组共享的患者开场及终稿复评另行记录。", "",
+                  "| 组别 | 阶段 | 有明细 / 计划场次 | 有用量 / 已记录调用 | 已观测 token | 完整 token | 完整请求秒数 |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"])
+    for arm, item in phase_costs.items():
+        for phase, totals in item["phases"].items():
+            lines.append("| " + " | ".join(map(_format, [arm, phase,
+                f"{item['runs_with_call_details']} / {item['planned_runs']}",
+                f"{_format(totals['calls_reporting_total_tokens'])} / {_format(totals['calls_in_saved_details'])}",
+                totals["observed_total_tokens"], totals["complete_total_tokens"],
+                totals["complete_elapsed_call_seconds"]])) + " |")
     lines.extend(["", "## 执行机制", "",
                   "采集归属按照首次获正确评分的患者话轮之前实际执行的问题类别。"
                   "同一问题可能引出多个字段的事实，条件分支、状态追踪和问答持续性各自的因果贡献仍待消融。", "",

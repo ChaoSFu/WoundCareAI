@@ -68,6 +68,11 @@ class CoreMechanismAuditTest(unittest.TestCase):
             self.assertIsNone(point["observed_conditional_mean_correct"])
             self.assertEqual(point["carried_scored_runs"], 1)
             self.assertEqual(report["record"]["arms"]["M2"]["supported_coverage_worst_best_all_plan"], [0, 1])
+            denominators = report["denominators"]
+            self.assertEqual(denominators["arms"]["M2"]["capture_coverage_scored_runs"], 1)
+            self.assertEqual(denominators["all_arm_record_coverage_scored"]["case_rounds"], 0)
+            self.assertEqual(denominators["all_arm_program_completed_and_double_scored"]["case_rounds"], 0)
+            self.assertIn("所有计划组证据支持终稿覆盖均有分 0/1", (out / "mechanism_audit.md").read_text(encoding="utf-8"))
             case = read_frozen(out / "loop_failure_analysis.json")[0]["runs"][0]
             self.assertEqual(case["rejected_output_availability"], "not_saved_in_checkpoint")
             self.assertTrue(case["last_two_accepted_exact_repeat"])
@@ -149,3 +154,65 @@ class CoreMechanismAuditTest(unittest.TestCase):
                 self.assertIs(result["capture_turn_not_linked_in_cited_record"], unlinked)
                 self.assertEqual(result["supported_record_status"], supported)
                 self.assertEqual(result["retained"], supported == "correct")
+
+    def test_denominators_keep_scored_failure_and_partial_record_distinct(self):
+        cases = [{"case_id": name} for name in ("paired", "failed_but_scored", "partial_record")]
+        plan = {"cases": cases, "setup": {"seed": 5}, "scenes": [
+            {"case": case, "repeat": 1, "order": ["M2", "M3"]} for case in range(1, 4)
+        ]}
+        runs = []
+        for case, arm, status, record_rate in (
+                (1, "M2", "completed", .5), (1, "M3", "completed", .8),
+                (2, "M2", "failed", 0), (2, "M3", "completed", 0),
+                (3, "M2", "completed", None), (3, "M3", "completed", .5)):
+            row = {**self.row, "case": case, "arm": arm, "status": status}
+            capture = {**self.run["capture"], "patient_claim_issue_status": "partial"}
+            record = {"doctor_record": {}, "record_score": {"record_rate": record_rate,
+                      "record_fact_rating_status": "complete" if record_rate is not None else "partial",
+                      "record_claim_issue_status": "complete", "record_support_complete": record_rate is not None}}
+            runs.append((row, {**self.run, "capture": capture}, record, "digest"))
+
+        report = audit.denominator_summary(plan, runs)
+        common = report["all_arm_record_coverage_scored"]
+        self.assertEqual([(r["case_id"], r["repeat"]) for r in common["members"]], [("paired", 1), ("failed_but_scored", 1)])
+        completed = report["all_arm_program_completed_and_double_scored"]
+        self.assertEqual(completed["members"], [{"case": 1, "case_id": "paired", "repeat": 1}])
+        self.assertEqual(report["arms"]["M2"]["planned_cases"], 3)
+        self.assertEqual(report["arms"]["M2"]["attempted_runs"], 3)
+        self.assertEqual(report["arms"]["M2"]["program_completed_runs"], 2)
+        stages = report["arms"]["M2"]["scoring_stage_status_counts"]
+        self.assertEqual(stages["record_facts"], {"complete": 2, "partial": 1, "failed": 0, "unavailable": 0})
+        self.assertEqual(stages["record_claims"]["complete"], 3)
+        self.assertEqual(stages["patient_claims"]["partial"], 3)
+        comparison = report["paired_contrasts"]["M3_minus_M2"]
+        self.assertEqual(comparison["capture_rate"]["paired_cohort"]["case_rounds"], 3)
+        effect = comparison["record_rate"]
+        self.assertEqual(effect["paired_cohort"], common)
+        self.assertEqual(effect["unavailable_pair_cohort"]["members"][0]["case_id"], "partial_record")
+        self.assertAlmostEqual(effect["difference_pp"], 15)
+        self.assertAlmostEqual(effect["bounded_difference_pp"][0], -20 / 3)
+        self.assertAlmostEqual(effect["bounded_difference_pp"][1], 80 / 3)
+
+    def test_phase_cost_only_reports_archived_role_detail(self):
+        call_log = [
+            {"role": "doctor", "usage": {"total_tokens": 3}, "elapsed_seconds": 1},
+            {"role": "extractor", "usage": None, "elapsed_seconds": .5},
+            {"role": "record", "usage": {"total_tokens": 7}, "elapsed_seconds": .5},
+            {"role": "capture_judge", "usage": {"total_tokens": 100}, "elapsed_seconds": 5},
+            {"role": "case_judge", "usage": {"total_tokens": 200}, "elapsed_seconds": 4},
+            {"role": "patient", "usage": {"total_tokens": 300}, "elapsed_seconds": 3},
+        ]
+        archived = {**self.run, "runtime_metrics": {"model_calls_detail": call_log}}
+        old = {**self.run, "runtime_metrics": {"total_tokens": 9_999}}
+        runs = [(self.row, archived, archived, "new"), ({**self.row, "arm": "M3"}, old, old, "old")]
+        report = audit.phase_inference_cost(runs)
+        phases = report["M2"]["phases"]
+        self.assertEqual(phases["deployment_inference_proxy"], {"calls_in_saved_details": 3,
+            "calls_reporting_total_tokens": 2, "observed_total_tokens": 10,
+            "complete_total_tokens": None, "complete_elapsed_call_seconds": 2})
+        self.assertEqual(phases["capture_scoring"]["complete_total_tokens"], 100)
+        self.assertEqual(phases["case_annotation"]["complete_total_tokens"], 200)
+        self.assertEqual(phases["simulated_patient_reply"]["complete_total_tokens"], 300)
+        self.assertEqual(phases["record_scoring"]["complete_total_tokens"], 0)
+        self.assertIsNone(report["M3"]["phases"]["deployment_inference_proxy"]["complete_total_tokens"])
+        self.assertIsNone(report["M3"]["phases"]["deployment_inference_proxy"]["calls_in_saved_details"])

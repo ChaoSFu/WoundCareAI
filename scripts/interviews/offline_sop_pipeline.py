@@ -628,8 +628,48 @@ def cmd_approve_transcript(args: argparse.Namespace) -> None:
     print(f"{args.demo_id} 转写校对已确认，审核人={args.reviewer}")
 
 
+def _chat_value_sha256(value: Any) -> str:
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _chat_request_diagnostic(payload: dict, wire_body: bytes) -> dict:
+    roles = {"system", "developer", "user", "assistant", "tool", "function"}
+    messages = []
+    for message in payload["messages"]:
+        role = message.get("role") if isinstance(message, dict) else None
+        messages.append({"role": role if isinstance(role, str) and role in roles else "unrecognized",
+                         "sha256": _chat_value_sha256(message)})
+    return {
+        "request_sha256": hashlib.sha256(wire_body).hexdigest(),
+        "messages": messages,
+        "parameters": {key: value for key, value in payload.items() if key != "messages"},
+        "response_sha256": None, "content_sha256": None, "parsed_output_sha256": None,
+        "http_status": None, "request_id": None, "response_id": None, "finish_reason": None,
+        "status": "error", "error_stage": None, "error_type": None,
+    }
+
+
+def _chat_response_header(diagnostic: dict, response: Any) -> None:
+    status = getattr(response, "status", None)
+    diagnostic["http_status"] = status if type(status) is int else None
+    headers = getattr(response, "headers", None)
+    for name in ("x-request-id", "request-id", "x-correlation-id"):
+        value = headers.get(name) if headers is not None else None
+        if isinstance(value, str) and value:
+            diagnostic["request_id"] = value
+            break
+
+
 def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int, *,
-               usage_observer=None, seed: int | None = None) -> Any:
+               usage_observer=None, seed: int | None = None,
+               request_observer: Callable[[dict], None] | None = None,
+               response_content_observer: Callable[[str], None] | None = None) -> Any:
+    """Call the local provider. Attempt diagnostics expose hashes and protocol metadata only.
+
+    The separate content observer receives transient provider text before output validation.
+    Callers are responsible for keeping that text in the authorized process or data directory.
+    """
     if not model.strip():
         raise PipelineError("--model 不能为空")
     parsed = urllib.parse.urlparse(base_url)
@@ -664,46 +704,94 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
     }
     if seed is not None:
         payload["seed"] = seed
+    wire_body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        endpoint, data=json.dumps(payload).encode("utf-8"),
+        endpoint, data=wire_body,
         headers={"Content-Type": "application/json"}, method="POST",
     )
+    diagnostic = _chat_request_diagnostic(payload, wire_body) if request_observer is not None else None
+    stage = "http_exchange"
     try:
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-                return None
+        try:
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+                    return None
 
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        if usage_observer is not None:
-            usage_observer(body.get("usage"))
-        choice = body["choices"][0]
-        content = choice["message"].get("content")
-    except urllib.error.HTTPError as exc:
-        raise PipelineError(f"本机 LLM 请求失败，HTTP {exc.code}。检查服务、模型名及 OpenAI-compatible 接口。") from exc
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, AttributeError,
-            json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise PipelineError(f"无法读取本机 LLM 的结构化响应（{type(exc).__name__}）") from exc
-    if choice.get("finish_reason") == "length":
-        raise LLMOutputError(f"本机 LLM 达到生成上限（{max_tokens} tokens），响应可能被截断")
-    if isinstance(content, list):
-        text_parts = []
-        for part in content:
-            if isinstance(part, str):
-                text_parts.append(part)
-            elif isinstance(part, dict) and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
-        content = "".join(text_parts)
-    if not isinstance(content, str):
-        raise LLMOutputError(f"本机 LLM 返回了不支持的 message.content 类型：{type(content).__name__}")
-    cleaned = strip_json_fence(content)
-    try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise LLMOutputError(
-            f"本机 LLM 输出无法解析为 JSON（第 {exc.lineno} 行第 {exc.colno} 列，共 {len(cleaned)} 字符）"
-        ) from exc
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+            with opener.open(request, timeout=timeout) as response:
+                if diagnostic is not None:
+                    _chat_response_header(diagnostic, response)
+                raw_response = response.read()
+                if diagnostic is not None:
+                    diagnostic["response_sha256"] = hashlib.sha256(raw_response).hexdigest()
+            stage = "response_decode"
+            body = json.loads(raw_response.decode("utf-8"))
+            stage = "response_envelope"
+            if diagnostic is not None and isinstance(body, dict):
+                if isinstance(body.get("id"), str):
+                    diagnostic["response_id"] = body["id"]
+                if diagnostic["request_id"] is None and isinstance(body.get("request_id"), str):
+                    diagnostic["request_id"] = body["request_id"]
+            if usage_observer is not None:
+                usage_observer(body.get("usage"))
+            choice = body["choices"][0]
+            if diagnostic is not None and isinstance(choice, dict) and isinstance(choice.get("finish_reason"), str):
+                diagnostic["finish_reason"] = choice["finish_reason"]
+            content = choice["message"].get("content")
+        except urllib.error.HTTPError as exc:
+            if diagnostic is not None:
+                _chat_response_header(diagnostic, exc)
+                diagnostic["http_status"] = exc.code
+                try:
+                    diagnostic["response_sha256"] = hashlib.sha256(exc.read()).hexdigest()
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
+            raise PipelineError(f"本机 LLM 请求失败，HTTP {exc.code}。检查服务、模型名及 OpenAI-compatible 接口。") from exc
+        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, AttributeError,
+                json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PipelineError(f"无法读取本机 LLM 的结构化响应（{type(exc).__name__}）") from exc
+
+        stage = "message_content"
+        finish_reason = choice.get("finish_reason")
+        if isinstance(content, list):
+            text_parts = []
+            for part in content:
+                if isinstance(part, str):
+                    text_parts.append(part)
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+            content = "".join(text_parts)
+        if isinstance(content, str):
+            if diagnostic is not None:
+                diagnostic["content_sha256"] = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
+            if response_content_observer is not None:
+                response_content_observer(content)
+        if finish_reason == "length":
+            stage = "finish_reason"
+            raise LLMOutputError(f"本机 LLM 达到生成上限（{max_tokens} tokens），响应可能被截断")
+        if not isinstance(content, str):
+            raise LLMOutputError(f"本机 LLM 返回了不支持的 message.content 类型：{type(content).__name__}")
+        stage = "assistant_json"
+        cleaned = strip_json_fence(content)
+        try:
+            result = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise LLMOutputError(
+                f"本机 LLM 输出无法解析为 JSON（第 {exc.lineno} 行第 {exc.colno} 列，共 {len(cleaned)} 字符）"
+            ) from exc
+        if diagnostic is not None:
+            diagnostic.update(status="success", parsed_output_sha256=_chat_value_sha256(result))
+        return result
+    except Exception as exc:
+        if diagnostic is not None:
+            cause = exc.__cause__ or exc
+            diagnostic.update(error_stage=stage, error_type=type(cause).__name__)
+            if isinstance(cause, json.JSONDecodeError):
+                diagnostic["json_error_position"] = {"line": cause.lineno, "column": cause.colno}
+        raise
+    finally:
+        if diagnostic is not None:
+            request_observer(diagnostic)
 
 
 def strip_json_fence(text: str) -> str:

@@ -94,10 +94,8 @@ def _public_row(result: dict) -> dict:
     return {key: result[key] for key in keys}
 
 
-def run_probe(source: Path, out: Path, *, resume: bool = False) -> dict:
-    source, out = source.resolve(), out.resolve()
-    if out == source or source in out.parents:
-        raise ValueError("纠错探针须写入原运行之外的目录。")
+def load_frozen_retry_cases(source: Path) -> tuple[dict, dict, list, dict]:
+    """Verify the four terminal decision points before any new requests."""
     plan, mapping, runs, lineage = _load(source, None)
     config, config_sha = read_frozen(MECHANISM_CONFIG)
     setup = plan["setup"]
@@ -108,7 +106,15 @@ def run_probe(source: Path, out: Path, *, resume: bool = False) -> dict:
                                                        "max_correction_attempts"))):
         raise ValueError("须使用已冻结的四例五组机制试跑。")
     cases = [(checkpoint, sha, _last_rejection(checkpoint, setup)) for checkpoint, sha in selected]
-    identity = {**lineage, "mechanism_config_sha256": config_sha, "code_sha256": core_code_hashes(),
+    return setup, mapping["knowledge"], cases, {**lineage, "mechanism_config_sha256": config_sha}
+
+
+def run_probe(source: Path, out: Path, *, resume: bool = False) -> dict:
+    source, out = source.resolve(), out.resolve()
+    if out == source or source in out.parents:
+        raise ValueError("纠错探针须写入原运行之外的目录。")
+    setup, guidance, cases, lineage = load_frozen_retry_cases(source)
+    identity = {**lineage, "code_sha256": core_code_hashes(),
                 "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 "mode": "M2", "policies": list(POLICIES), "fixed_common_scene_seed": True,
                 "source_checkpoint_sha256": {cp["case_id"]: sha for cp, sha, _ in cases}}
@@ -132,7 +138,7 @@ def run_probe(source: Path, out: Path, *, resume: bool = False) -> dict:
                     if (result["source_checkpoint_sha256"], result["policy"]) != (sha, policy):
                         raise ValueError("已保存的纠错探针来源不符。")
                 else:
-                    result = probe_decision(checkpoint, setup, mapping["knowledge"], initial, policy)
+                    result = probe_decision(checkpoint, setup, guidance, initial, policy)
                     result["source_checkpoint_sha256"] = sha
                     save_json(path, result)
                 rows.append({"case_id": checkpoint["case_id"], **_public_row(result)})
