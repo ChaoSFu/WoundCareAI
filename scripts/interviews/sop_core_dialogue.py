@@ -52,7 +52,8 @@ TEXTUAL_SOP_INSTRUCTION = """
 PROMPT_MODES = ("M0", "M1", "M2")
 LEGACY_REPEAT_POLICY = "legacy_global_loop_stop"
 BOUNDED_REPEAT_POLICY = "bounded_repeat_recovery"
-REPEAT_POLICIES = (LEGACY_REPEAT_POLICY, BOUNDED_REPEAT_POLICY)
+DIVERSIFIED_REPEAT_POLICY = "diversified_repeat_recovery"
+REPEAT_POLICIES = (LEGACY_REPEAT_POLICY, BOUNDED_REPEAT_POLICY, DIVERSIFIED_REPEAT_POLICY)
 DEFAULT_MAX_CORRECTION_ATTEMPTS = 3
 DOCTOR_ACTIONS = (
     "model_proposed_finish", "accepted_natural_finish", "budget_exhaustion",
@@ -65,6 +66,11 @@ CORRECTION_MESSAGES = {
     "doctor_finish_contains_question": "上一轮结束动作含有向患者提问的内容。继续提问请用 ask，结束请使用不含提问的 finish。",
 }
 DEFAULT_CORRECTION_MESSAGE = "上一轮输出未通过格式校验。请按规定格式重新提交完整 JSON。"
+REPEAT_RETRY_INSTRUCTIONS = (
+    ("identify_duplicate", "对照 repeated_question_turn_ids 排除重复问句。请生成一个不同的合法动作。"),
+    ("choose_distinct_action", "重选本轮动作。若继续，请选择不同的问句。若结束，请使用不含提问的陈述。"),
+    ("check_before_submitting", "提交前请将拟发送的问句与已发送的话轮对照。若拟发送问句重复，请重选合法动作。只返回要求的 JSON。"),
+)
 
 
 def doctor_system_prompt(mode: str) -> str:
@@ -93,6 +99,20 @@ def doctor_chart_view(chart: list[dict]) -> list[dict]:
         {key: entry[key] for key in keys if key in entry}
         for entry in chart if entry.get("applicable_to_current_visit") is True
     ]
+
+
+def doctor_decision_payload(mode: str, fields: dict, guidance: dict | None, chart: list[dict],
+                            turns: list[dict], remaining_questions: int) -> dict:
+    """Build the public input for one doctor decision from accepted turns."""
+    payload = {"dialogue": _dialogue(turns), "remaining_questions": remaining_questions}
+    common_chart = doctor_chart_view(chart)
+    if common_chart:
+        payload["initial_chart"] = common_chart
+    if mode in ("M1", "M2"):
+        payload["fields"] = fields
+    if mode == "M2":
+        payload["sop"] = guidance
+    return payload
 
 
 class PatientActor:
@@ -212,6 +232,10 @@ def _next_doctor_action(system: str, payload: dict, turns: list[dict], doctor_ch
             correction = {"reason": reason}
             if not legacy:
                 correction["message"] = CORRECTION_MESSAGES.get(reason, DEFAULT_CORRECTION_MESSAGE)
+            if repeat_policy == DIVERSIFIED_REPEAT_POLICY and repeated:
+                strategy, message = REPEAT_RETRY_INSTRUCTIONS[min(attempt, len(REPEAT_RETRY_INSTRUCTIONS) - 1)]
+                correction.update(message=message, attempt=attempt + 1, strategy=strategy,
+                                  repeated_question_turn_ids=[turn["turn_id"] for turn in turns[-4:-1:2]])
         except (PipelineError, OSError, ValueError) as error:
             entry["reason"] = f"model_call_failed_{type(error).__name__}"
             action_counts["engineering_failure"] += 1
@@ -248,7 +272,6 @@ def run_prompt_dialogue(mode: str, fields: dict, guidance: dict | None, chart: l
 
     turns = [{"turn_id": "T001", "role": "patient", "action": "opening",
               "text": opening["text"], "disclosures": opening["disclosures"]}]
-    common_chart = doctor_chart_view(chart)
     flags = []
     diagnostics = []
     action_counts = Counter({action: 0 for action in DOCTOR_ACTIONS})
@@ -260,13 +283,7 @@ def run_prompt_dialogue(mode: str, fields: dict, guidance: dict | None, chart: l
     try:
         while questions < max_questions:
             stage = "doctor"
-            payload = {"dialogue": _dialogue(turns), "remaining_questions": max_questions - questions}
-            if common_chart:
-                payload["initial_chart"] = common_chart
-            if mode in ("M1", "M2"):
-                payload["fields"] = fields
-            if mode == "M2":
-                payload["sop"] = guidance
+            payload = doctor_decision_payload(mode, fields, guidance, chart, turns, max_questions - questions)
             accepted = _next_doctor_action(system, payload, turns, doctor_chat, repeat_policy=repeat_policy,
                                            max_correction_attempts=max_correction_attempts, flags=flags,
                                            diagnostics=diagnostics, action_counts=action_counts)

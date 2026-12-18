@@ -77,6 +77,7 @@ class CoreMechanismAuditTest(unittest.TestCase):
             loss = read_frozen(out / "record_loss_detail.json")[0]["facts"][0]
             self.assertEqual(loss["candidate_loss_codes"], ["unresolved_requires_review"])
             self.assertIsNone(loss["retained"])
+            self.assertIsNone(loss["capture_turn_not_linked_in_cited_record"])
 
     def test_replay_disallows_mutating_original_capture_or_record(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -126,3 +127,25 @@ class CoreMechanismAuditTest(unittest.TestCase):
         fact = audit._record_loss(self.run, {**self.run, "doctor_record": record, "record_score": score})[0]
         self.assertEqual(fact["candidate_loss_codes"], ["wrong_scope", "missing_evidence_reference"])
         self.assertFalse(fact["retained"])
+
+    def test_state_mismatch_and_capture_link_are_independent_diagnostics(self):
+        cases = [
+            ("uncertain", "T003", "unsupported", ["reference_state_mismatch"], False),
+            ("present", "T005", "correct", [], True),
+        ]
+        for state, referenced_turn, supported, codes, unlinked in cases:
+            with self.subTest(state=state):
+                record = {"summary": "", "entries": [{"field": self.fact["field"], "state": state,
+                          "value": self.fact["value"], "scope": "current", "temporal_status": "current",
+                          "turn_ids": [referenced_turn]}]}
+                score = {"fact_ratings": [{"fact_id": self.fact["id"], "record": {"status": "correct",
+                         "evidence": [{"record_id": "entry_01", "quote": self.fact["value"]}]},
+                         "rating_status": "complete", "supported_record_status": supported,
+                         "dialogue_support": [{"record_id": "entry_01", "turn_id": referenced_turn,
+                                               "quote": self.fact["value"]}]}]}
+                result = audit._record_loss(self.run, {**self.run, "doctor_record": record,
+                                                       "record_score": score})[0]
+                self.assertEqual(result["candidate_loss_codes"], codes)
+                self.assertIs(result["capture_turn_not_linked_in_cited_record"], unlinked)
+                self.assertEqual(result["supported_record_status"], supported)
+                self.assertEqual(result["retained"], supported == "correct")

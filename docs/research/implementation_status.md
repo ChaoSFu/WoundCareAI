@@ -121,6 +121,29 @@ for fact in facts:
 PY
 ```
 
+### 冻结前缀纠错探针
+
+四场 M2 的末次决策均在三次纠错后继续返回相同问句。`sop_core_retry_probe.py` 对照原 `bounded_repeat_recovery` 与 `diversified_repeat_recovery`。同场共用冻结问答、首次被拒输出、剩余问数、服务、模型、采样参数及种子。新策略按纠错次数调整通用工程说明，使用已发送的重复话轮编号。每条件最多调用医生模型 3 次，合计最多 24 次。探针只比较下一动作，结束动作与通过重复校验的新提问分别计数。原问诊检查点只读，医生文本留在本地私有 `review/`。原试跑和新对照分别保存。探针结果不能作为完整采集评估。
+
+010 的重新审计额外输出 `reference_state_mismatch` 和 `capture_turn_not_linked_in_cited_record`。前者标出引用的结构化终稿与确认或否认参照不一致。后者表明正确采集的评分引用与被引结构化记录的出处没有交集，其他话轮仍可能提供支持。两项标记只用于审核，沿用已经保存的评分和记录。
+
+```bash
+root=/data/code/WoundCareAI
+base="$root/data/processed/interviews/sop_evaluation"
+source="$base/core-mechanism-pilot-4x5-v1"
+py=/data/conda_envs/envs/wound-asr/bin/python
+git -C "$root" fetch origin codex/wound-sop-research-v2
+checkout=$(mktemp -d /tmp/woundcare-retry-probe.XXXXXX)
+git -C "$root" worktree add --detach "$checkout/code" FETCH_HEAD
+"$py" "$checkout/code/scripts/interviews/sop_core_retry_probe.py" \
+  --source "$source" --out "$base/core-mechanism-pilot-m2-retry-probe-v1"
+"$py" "$checkout/code/scripts/interviews/sop_core_mechanism_audit.py" \
+  --source "$source" --out "$base/core-mechanism-pilot-4x5-audit-v2"
+cat "$base/core-mechanism-pilot-m2-retry-probe-v1/report.md"
+```
+
+探针中断后对同一结果目录加 `--resume`。该轮的主要终点是通过现有校验的新提问次数，结束和重试耗尽作为单独的结局。是否加入整场对照，取决于新问句的复核、探针差异和事前锁定的条件。010 的评审优先核对五条确定性冲突、同一记录跨时段使用、糖尿病范围和当前处理话轮关联。冻结参照如有需修订之处，须由原话支持并另行留档。
+
 ### Adaptive SOP 后续设计（独立方法版本）
 
 先依照 `state_handoff.csv` 和 `execution_analysis.json` 对照采集盲评与状态观察。逐项核对已采集却交接、伤口及时间范围冲突、无证据观测、充分性、未询问及未知状态、既有病历适用性。现有 M3 的全部 `reuse_confirmed` 设置及 clarify 原条件需继续记录。字段级状态与原子事实的粒度差意味着有证据的事实也可能需要交接，语义修订应由医护核对后另存。

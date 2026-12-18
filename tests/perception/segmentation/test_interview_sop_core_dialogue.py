@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from scripts.interviews.sop_core_dialogue import (
     BOUNDED_REPEAT_POLICY,
+    DIVERSIFIED_REPEAT_POLICY,
     LEGACY_REPEAT_POLICY,
     GENERAL_INTERVIEW_STRATEGY,
     PURE_DOCTOR_SYSTEM,
@@ -177,6 +178,7 @@ class TestCoreDialogue(unittest.TestCase):
             self.assertEqual(len(corrections), 2)
             self.assertTrue(all(correction["reason"] == "doctor_repeated_question" for correction in corrections))
             self.assertIn("不同的合法动作或结束", corrections[0]["message"])
+            self.assertEqual(corrections[0], corrections[1])
             common_corrections.append(corrections)
 
             if mode == "M0":
@@ -203,21 +205,74 @@ class TestCoreDialogue(unittest.TestCase):
         self.assertEqual(common_corrections[0], common_corrections[1])
         self.assertEqual(common_corrections[1], common_corrections[2])
 
+    def test_diversified_repeat_feedback_changes_each_attempt_without_new_inputs(self):
+        repeat = {"action": "ask", "text": "请补充说明？"}
+        distinct = {"action": "ask", "text": "您何时第一次注意到？"}
+        all_corrections = []
+        for mode in ("M0", "M1", "M2"):
+            with self.subTest(mode=mode):
+                doctor = Mock(side_effect=[repeat, repeat, repeat, repeat, repeat, distinct])
+                patient = Mock(return_value={"text": "我说不准。", "disclosures": []})
+                result = run_prompt_dialogue(mode, self.fields, self.guidance, self.chart, doctor, patient,
+                                             opening=self.opening, max_questions=3,
+                                             repeat_policy=DIVERSIFIED_REPEAT_POLICY)
+                self.assertEqual(result["stop_reason"], "budget_exhaustion")
+                self.assertEqual(result["doctor_questions"], 3)
+                self.assertEqual(result["doctor_action_counts"]["repeat_recovery_success"], 1)
+                self.assertEqual(patient.call_count, 3)
+                self.assertEqual(doctor.call_count, 6)
+                self.assertEqual([turn["text"] for turn in result["turns"] if turn["action"] == "ask"],
+                                 [repeat["text"], repeat["text"], distinct["text"]])
+                calls = doctor.call_args_list[2:]
+                payloads = [json.loads(call.args[0][1]["content"]) for call in calls]
+                self.assertEqual([payload["remaining_questions"] for payload in payloads], [1, 1, 1, 1])
+                corrections = [payload.pop("response_correction") for payload in payloads[1:]]
+                self.assertTrue(all(payload == payloads[0] for payload in payloads))
+                self.assertEqual([item["attempt"] for item in corrections], [1, 2, 3])
+                self.assertEqual(len({item["message"] for item in corrections}), 3)
+                self.assertEqual(len({item["strategy"] for item in corrections}), 3)
+                self.assertTrue(all(item["reason"] == "doctor_repeated_question" for item in corrections))
+                self.assertTrue(all(item["repeated_question_turn_ids"] == ["T002", "T004"] for item in corrections))
+                self.assertEqual([item["response_correction"] for item in result["doctor_diagnostics"]][2:],
+                                 [None, *corrections])
+                if mode == "M0":
+                    self.assertEqual(set(payloads[0]), {"dialogue", "initial_chart", "remaining_questions"})
+                    self.assertTrue(all(call.args[0][0]["content"] == PURE_DOCTOR_SYSTEM for call in calls))
+                    self.assertNotIn("clinical_catalog_marker", str(calls))
+                    self.assertNotIn("qwen_step_marker", str(calls))
+                all_corrections.append(corrections)
+        self.assertTrue(all(corrections == all_corrections[0] for corrections in all_corrections))
+
+    def test_diversified_policy_preserves_format_only_correction(self):
+        format_only = []
+        for policy in (BOUNDED_REPEAT_POLICY, DIVERSIFIED_REPEAT_POLICY):
+            doctor = Mock(side_effect=[
+                {"action": "finish", "text": "还有需要补充的吗？"},
+                {"action": "finish", "text": "谢谢您的回答。"},
+            ])
+            result = run_prompt_dialogue("M0", self.fields, self.guidance, self.chart, doctor, Mock(),
+                                         opening=self.opening, max_questions=3, repeat_policy=policy)
+            self.assertEqual(result["doctor_diagnostics"][0]["reason"], "doctor_finish_contains_question")
+            format_only.append(doctor.call_args.args[0])
+        self.assertEqual(format_only[0], format_only[1])
+
     def test_bounded_recovery_stops_after_configured_attempts_without_new_questions(self):
-        doctor = Mock(return_value={"action": "ask", "text": "请补充说明？"})
-        patient = Mock(return_value={"text": "我说不准。", "disclosures": []})
-        result = run_prompt_dialogue("M2", self.fields, self.guidance, self.chart, doctor, patient,
-                                     opening=self.opening, max_questions=5,
-                                     repeat_policy=BOUNDED_REPEAT_POLICY, max_correction_attempts=2)
-        self.assertEqual(result["stop_reason"], "loop_guard")
-        self.assertEqual(result["termination_category"], "repeat_recovery_failed")
-        self.assertFalse(result["natural_finish_accepted"])
-        self.assertEqual(result["doctor_questions"], 2)
-        self.assertEqual(patient.call_count, 2)
-        self.assertEqual(doctor.call_count, 5)
-        self.assertEqual(result["doctor_action_counts"]["repeated_question_rejected"], 3)
-        self.assertEqual(result["doctor_action_counts"]["repeat_recovery_failed"], 1)
-        self.assertEqual(result["doctor_action_counts"]["accepted_natural_finish"], 0)
+        for policy in (BOUNDED_REPEAT_POLICY, DIVERSIFIED_REPEAT_POLICY):
+            with self.subTest(policy=policy):
+                doctor = Mock(return_value={"action": "ask", "text": "请补充说明？"})
+                patient = Mock(return_value={"text": "我说不准。", "disclosures": []})
+                result = run_prompt_dialogue("M2", self.fields, self.guidance, self.chart, doctor, patient,
+                                             opening=self.opening, max_questions=5,
+                                             repeat_policy=policy, max_correction_attempts=2)
+                self.assertEqual(result["stop_reason"], "loop_guard")
+                self.assertEqual(result["termination_category"], "repeat_recovery_failed")
+                self.assertFalse(result["natural_finish_accepted"])
+                self.assertEqual(result["doctor_questions"], 2)
+                self.assertEqual(patient.call_count, 2)
+                self.assertEqual(doctor.call_count, 5)
+                self.assertEqual(result["doctor_action_counts"]["repeated_question_rejected"], 3)
+                self.assertEqual(result["doctor_action_counts"]["repeat_recovery_failed"], 1)
+                self.assertEqual(result["doctor_action_counts"]["accepted_natural_finish"], 0)
 
     def test_distinct_clarification_and_repeated_patient_reply_are_accepted(self):
         doctor = Mock(side_effect=[

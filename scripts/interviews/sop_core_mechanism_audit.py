@@ -318,6 +318,9 @@ def _record_loss(run: dict, record_run: dict) -> list[dict]:
                     codes.append("wrong_scope")
                 if any(not _same_time(item, fact) for item in cited):
                     codes.append("wrong_temporal_status")
+                if fact.get("state") in {"present", "absent"} and any(
+                        "state" in item and item["state"] != fact["state"] for item in cited):
+                    codes.append("reference_state_mismatch")
                 if grade == "wrong" and not codes:
                     codes.append("wrong_value")
                 if grade in {"correct", "partial"} and not rating.get("dialogue_support"):
@@ -328,6 +331,11 @@ def _record_loss(run: dict, record_run: dict) -> list[dict]:
                 if not codes:
                     codes.append("unresolved_requires_review")
         pointers = (captured.get("dialogue") or {}).get("evidence", [])
+        capture_turn_ids = {pointer["turn_id"] for pointer in pointers if pointer["turn_id"] in patients}
+        cited_turn_ids = {turn_id for item in cited for turn_id in references.get(item["record_id"], [])}
+        # Compare the saved capture anchors to cited structured entries only. Another patient turn may support the fact.
+        capture_turn_not_linked = (capture_turn_ids.isdisjoint(cited_turn_ids)
+                                   if dialogue_status == "correct" and capture_turn_ids and cited else None)
         out.append({
             "case_id": run["case_id"], "case": run["case"], "repeat": run["repeat"], "arm": run["arm"],
             "fact_number": index, "field": fact["field"], "reference_fact": fact,
@@ -335,6 +343,7 @@ def _record_loss(run: dict, record_run: dict) -> list[dict]:
             "record_rating_status": rating.get("rating_status"), "counted_from_chart": rating.get("counted_from_chart"),
             "retained": (supported == "correct" and not rating.get("counted_from_chart"))
             if dialogue_status == "correct" and supported is not None else None,
+            "capture_turn_not_linked_in_cited_record": capture_turn_not_linked,
             "record_present": bool(record_run.get("doctor_record")), "stored_capture_evidence": pointers,
             "patient_turns": [patients[pointer["turn_id"]] for pointer in pointers if pointer["turn_id"] in patients],
             "summary": record.get("summary"), "candidate_records": [
@@ -489,7 +498,7 @@ def audit(source: Path, out: Path, replay: Path | None = None) -> dict:
     save_json(out / "record_loss_detail.json", {"facts": losses, "lineage": lineage})
     _csv(out / "record_loss.csv", losses, ["case_id", "repeat", "arm", "fact_number", "field", "capture_status",
          "record_grade", "record_rating_status", "supported_record_status", "counted_from_chart",
-         "retained", "candidate_loss_codes", "review_status"])
+         "retained", "capture_turn_not_linked_in_cited_record", "candidate_loss_codes", "review_status"])
     cost_summary = {}
     for arm in dict.fromkeys(row["arm"] for row, *_ in runs):
         arm_costs = [row for row in costs if row["arm"] == arm]
