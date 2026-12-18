@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError, local_chat, secure_write
-from scripts.interviews.sop_core_analysis import analyze_core_run, summarize_core_runs
+from scripts.interviews.sop_core_analysis import MECHANISM_ARMS, MECHANISM_CONTRASTS, analyze_core_run, summarize_core_runs
 from scripts.interviews.sop_core_dialogue import (
     doctor_chart_view,
     doctor_system_prompt,
@@ -29,7 +29,9 @@ from scripts.interviews.sop_core_dialogue import (
     public_initial_chart,
     run_prompt_dialogue,
 )
-from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop, run_qwen_executable
+from scripts.interviews.sop_core_executable import (
+    FROZEN_QWEN_SHA256, map_qwen_sop, map_qwen_static, run_qwen_executable, run_qwen_static,
+)
 from scripts.interviews.sop_dialogue_evaluation import CASE_SCHEMA, DEFAULT_URL, load_saved_dialogue_run, save_json
 from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, recover_doctor_record
 from scripts.interviews.sop_independent_scoring import RECORD_SCHEMA, score_capture, score_record
@@ -39,6 +41,7 @@ from src.perception.segmentation.interview_simulation_state import session_write
 
 
 CONFIG = ROOT / "docs/research/sop_v2_four_arm_config.json"
+MECHANISM_CONFIG = ROOT / "docs/research/sop_v2_mechanism_config.json"
 ARMS = ("M0", "M1", "M2", "M3")
 SCHEMA = "wound-sop-core-study/v1"
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -144,6 +147,10 @@ class ModelCalls:
 
         def call(messages):
             entry = {"role": role, "usage": None, "status": "failed"}
+            if role == "doctor" and self.setup.get("study_kind") == "mechanism":
+                correction = json.loads(messages[1]["content"]).get("response_correction")
+                if isinstance(correction, dict):
+                    entry["doctor_correction_reason"] = correction.get("reason")
             self.rows.append(entry)
 
             def usage(metadata):
@@ -170,7 +177,7 @@ class ModelCalls:
         usage = {name: [row["usage"][name] for row in self.rows if row["usage"] and name in row["usage"]]
                  for name in TOKEN_FIELDS}
         total = {name: sum(values) if len(values) == len(self.rows) else None for name, values in usage.items()}
-        return {
+        result = {
             "model_calls": len(self.rows),
             "doctor_model_calls": by_role["doctor"] + by_role["extractor"],
             "state_extraction_calls": by_role["extractor"],
@@ -179,6 +186,14 @@ class ModelCalls:
             "observed_token_usage": {name: sum(values) for name, values in usage.items()},
             "calls_reporting_token_usage": {name: len(values) for name, values in usage.items()},
         }
+        if self.setup.get("study_kind") == "mechanism":
+            repairs = [row for row in self.rows if "doctor_correction_reason" in row]
+            result.update(doctor_correction_calls=len(repairs),
+                          doctor_correction_seconds=round(sum(row["elapsed_seconds"] for row in repairs), 3))
+            for name in TOKEN_FIELDS:
+                values = [row["usage"][name] for row in repairs if row["usage"] and name in row["usage"]]
+                result[f"doctor_correction_{name}"] = sum(values) if len(values) == len(repairs) else None
+        return result
 
 
 def _judge_config(setup: dict, phase: str) -> dict:
@@ -211,10 +226,15 @@ def run_arm(case: dict, arm: str, opening: dict, labels: dict, mapping: dict, se
     if arm == "M3":
         dialogue = run_qwen_executable(mapping, labels, doctor_chart_view(chart), calls.chat("extractor"), actor.reply,
                                       opening=opening, max_questions=setup["max_questions"])
+    elif arm == "M3_static":
+        dialogue = run_qwen_static(map_qwen_static(mapping), labels, doctor_chart_view(chart), actor.reply,
+                                   opening=opening, max_questions=setup["max_questions"])
     else:
+        recovery = ({"repeat_policy": setup["repeat_policy"], "max_correction_attempts": setup["max_correction_attempts"]}
+                    if setup.get("study_kind") == "mechanism" else {})
         dialogue = run_prompt_dialogue(
             arm, labels, mapping["knowledge"], chart, calls.chat("doctor"), actor.reply,
-            opening=opening, max_questions=setup["max_questions"],
+            opening=opening, max_questions=setup["max_questions"], **recovery,
         )
     question_phase_seconds = round(monotonic() - started, 3)
     dialogue["initial_chart"] = chart
@@ -259,19 +279,20 @@ def run_arm(case: dict, arm: str, opening: dict, labels: dict, mapping: dict, se
     return checkpoint
 
 
-def _order(seed: int, case: int, repeat: int) -> list[str]:
-    arms = list(ARMS)
+def _order(seed: int, case: int, repeat: int, arm_names: tuple[str, ...] = ARMS) -> list[str]:
+    arms = list(arm_names)
     random.Random(seed).shuffle(arms)
     offset = (case + repeat - 2) % len(arms)
     return arms[offset:] + arms[:offset]
 
 
 def _run_plan(cases: list[dict], setup: dict, provenance: dict) -> dict:
+    arms = MECHANISM_ARMS if setup.get("study_kind") == "mechanism" else ARMS
     return {
         "schema": SCHEMA, "setup": setup, "provenance": provenance,
         "cases": [{"case_id": case["case_id"], "source_revision": case["source_revision"],
                    "group": case.get("group_id") or case.get("demo_id") or case["case_id"]} for case in cases],
-        "scenes": [{"case": n, "repeat": repeat, "order": _order(setup["seed"], n, repeat),
+        "scenes": [{"case": n, "repeat": repeat, "order": _order(setup["seed"], n, repeat, arms),
                     "seed": random.Random(f"{setup['seed']}:{case['case_id']}:{repeat}").randrange(2**31)}
                    for n, case in enumerate(cases, 1) for repeat in range(1, setup["repeats"] + 1)],
     }
@@ -308,10 +329,36 @@ def verify_smoke(report_path: Path, setup: dict, provenance: dict) -> str:
     return digest
 
 
+def mechanism_setup(report_path: Path, provenance: dict) -> tuple[dict, dict, dict]:
+    baseline, digest = read_frozen(report_path)
+    config, config_hash = read_frozen(MECHANISM_CONFIG)
+    plan = baseline["plan"]
+    original = plan["setup"]
+    scenes = plan["scenes"]
+    expected = {(scene["case"], scene["repeat"], arm) for scene in scenes for arm in scene["order"]}
+    actual = {(row["case"], row["repeat"], row["arm"]) for row in baseline["runs"]}
+    if (baseline.get("schema") != SCHEMA or original.get("study_kind") is not None
+            or len(plan["cases"]) != 11 or len(expected) != 44 or expected != actual
+            or len(baseline["runs"]) != 44 or any(set(scene["order"]) != set(ARMS) for scene in scenes)):
+        raise ValueError("机制试跑须使用完整 11 例四组历史报告。")
+    if any(plan["provenance"].get(key) != provenance.get(key)
+           for key in ("source_sop_sha256", "sop_input_sha256", "m2_m3_shared_knowledge_sha256")):
+        raise ValueError("机制试跑须使用原冻结 Qwen SOP。")
+    if any(original[key] != config[key] for key in ("repeats", "max_questions", "seed")):
+        raise ValueError("机制试跑预算、轮数和随机种子与预登记配置不一致。")
+    if list(MECHANISM_ARMS) != config["arms"]:
+        raise ValueError("机制试跑组别与预登记配置不一致。")
+    setup = {**original, "study_kind": "mechanism", "repeat_policy": config["repeat_policy"],
+             "max_correction_attempts": config["max_correction_attempts"]}
+    return setup, config, {"mechanism_baseline_report_sha256": digest, "mechanism_config_sha256": config_hash,
+                           "mechanism_baseline_provenance": plan["provenance"]}
+
+
 def _save_report(out: Path, report: dict) -> None:
     save_json(out / "report.json", report)
     lines = [
-        "# 冻结 Qwen SOP 四组开发对照", "",
+        ("# 冻结 Qwen SOP 五组机制开发对照" if report["plan"]["setup"].get("study_kind") == "mechanism"
+         else "# 冻结 Qwen SOP 四组开发对照"), "",
         "同一病例和轮次共享一次开场，随后分别问诊。缺失评分与失败保留在计划分母里。"
         "自动评分和失败候选待医护复核。", "",
     ]
@@ -366,6 +413,10 @@ def _save_report(out: Path, report: dict) -> None:
 def run_study(out: Path, cases: list[dict], labels: dict, mapping: dict, setup: dict, provenance: dict, *,
               resume: bool = False) -> dict:
     plan = _run_plan(cases, setup, provenance)
+    mechanism = setup.get("study_kind") == "mechanism"
+    static_mapping = None
+    if mechanism:
+        static_mapping = map_qwen_static(mapping)
     plan_path = out / "run_plan.json"
     with session_write_lock(plan_path):
         if resume:
@@ -373,11 +424,15 @@ def run_study(out: Path, cases: list[dict], labels: dict, mapping: dict, setup: 
             old_mapping, _ = read_frozen(out / "sop_mapping.json")
             if old != plan or old_mapping != mapping:
                 raise ValueError("续跑须匹配原病例、模型配置、规则和代码哈希。")
+            if mechanism and read_frozen(out / "sop_static_mapping.json")[0] != static_mapping:
+                raise ValueError("续跑须匹配原静态消融映射。")
         elif plan_path.exists() or any(path != plan_path.with_suffix(".lock") for path in out.iterdir()):
             raise FileExistsError("请选择新结果目录或使用 --resume。")
         else:
             save_json(plan_path, plan)
             save_json(out / "sop_mapping.json", mapping)
+            if mechanism:
+                save_json(out / "sop_static_mapping.json", static_mapping)
             secure_write(out / "m0_doctor_prompt.txt", doctor_system_prompt("M0") + "\n")
             save_json(out / "knowledge_consistency.json", {
                 "source_sop_sha256": mapping["source_sop_sha256"],
@@ -451,12 +506,16 @@ def run_study(out: Path, cases: list[dict], labels: dict, mapping: dict, setup: 
                 row["measures"] = {**analysis.get("measures", {}),
                                    **{key: value for key, value in checkpoint["runtime_metrics"].items()
                                       if key != "model_calls_detail"}}
+                if mechanism:
+                    row["termination_category"] = checkpoint["dialogue"].get("termination_category", row["stop_reason"])
+                    row["doctor_action_counts"] = checkpoint["dialogue"].get("doctor_action_counts", {})
                 if "opening_error" in shared:
                     row["shared_opening_failed"] = True
                 rows.append(row)
                 print(f"病例 {number}/{len(cases)} · 第 {repeat} 轮 · {arm} · {row['status']}", flush=True)
         summary = summarize_core_runs(rows, {i: entry["group"] for i, entry in enumerate(plan["cases"], 1)},
-                                      seed=setup["seed"])
+                                      seed=setup["seed"], **({"arm_names": MECHANISM_ARMS,
+                                      "contrast_pairs": MECHANISM_CONTRASTS} if mechanism else {}))
         report = {**summary, "summary_schema": summary["schema"], "schema": SCHEMA, "plan": plan,
                   "runs": rows, "shared_openings": opening_metrics}
         _save_report(out, report)
@@ -476,15 +535,16 @@ def main() -> None:
     run.add_argument("--case-id", action="append")
     run.add_argument("--all-cases", action="store_true", help="执行通过试跑验收后的全部病例。")
     run.add_argument("--accepted-smoke-report", type=Path, help="用于核验全批配置和第一阶段四组链路。")
+    run.add_argument("--mechanism-from-report", type=Path, help="采用原 11 例实验配置执行预登记的四病例五组机制试跑。")
     run.add_argument("--resume", action="store_true")
     run.add_argument("--max-questions", type=int)
     run.add_argument("--repeats", type=int)
     run.add_argument("--seed", type=int)
     run.add_argument("--timeout", type=int)
-    run.add_argument("--model-revision", required=True, help="原机部署版本或权重及服务版本记录。")
-    run.add_argument("--llm-base-url", default=os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL)
+    run.add_argument("--model-revision", help="原机部署版本或权重及服务版本记录。机制试跑从历史报告读取。")
+    run.add_argument("--llm-base-url")
     for role in ("doctor", "patient", "judge"):
-        run.add_argument(f"--{role}-model", default="qwen-vl-wound")
+        run.add_argument(f"--{role}-model")
     run.add_argument("--skip-case-annotation", action="store_true", help="先做确定性证据与轨迹分析。")
     args = parser.parse_args()
     try:
@@ -502,7 +562,7 @@ def main() -> None:
             raise ValueError("--case-id 和 --all-cases 不能同时使用。")
         if args.all_cases and args.accepted_smoke_report is None:
             raise ValueError("全批前请提供已验收的小规模报告 --accepted-smoke-report。")
-        if not args.model_revision.strip():
+        if not args.mechanism_from_report and not (args.model_revision or "").strip():
             raise ValueError("须登记模型部署版本。")
         if args.original_run_dir and args.original_run_dir.resolve() in (args.out.resolve(), *args.out.resolve().parents):
             raise ValueError("新实验结果须保存在原运行目录以外。")
@@ -512,16 +572,45 @@ def main() -> None:
             "seed": args.seed if args.seed is not None else defaults["seed"],
             "sampling": {"temperature": 0.1, "scene_seed_sent_to_backend": True},
             "timeout_seconds": args.timeout if args.timeout is not None else defaults["timeout_seconds"],
-            "model_revision": args.model_revision.strip(), "annotate": not args.skip_case_annotation,
-            "models": {key: getattr(args, f"{key}_model") for key in ("doctor", "patient", "judge")},
-            "endpoints": {key: args.llm_base_url for key in ("doctor", "patient", "judge")},
+            "model_revision": (args.model_revision or "").strip(), "annotate": not args.skip_case_annotation,
+            "models": {key: getattr(args, f"{key}_model") or "qwen-vl-wound" for key in ("doctor", "patient", "judge")},
+            "endpoints": {key: args.llm_base_url or os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL
+                          for key in ("doctor", "patient", "judge")},
             "max_tokens": {"doctor": 1800, "extractor": 3000, "patient": 900, "opening": 900, "record": 1800,
                            "capture_judge": 9000, "record_judge": 9000, "case_judge": 9000},
         }
+        if args.mechanism_from_report:
+            if args.all_cases or args.case_id or args.accepted_smoke_report:
+                raise ValueError("机制试跑使用预登记四个病例和历史全批报告。")
+            if not args.original_run_dir:
+                raise ValueError("请指定原配对实验目录以冻结病例参照。")
+            setup, mechanism, lineage = mechanism_setup(args.mechanism_from_report, provenance)
+            if args.mechanism_from_report.resolve().parent in (args.out.resolve(), *args.out.resolve().parents):
+                raise ValueError("机制试跑须保存到历史全批目录以外。")
+            for key, value in (("max_questions", args.max_questions), ("repeats", args.repeats),
+                               ("seed", args.seed), ("timeout_seconds", args.timeout), ("model_revision", args.model_revision)):
+                if value is not None and value != setup[key]:
+                    raise ValueError(f"机制试跑的 {key} 须与预登记历史配置一致。")
+            if args.skip_case_annotation and setup["annotate"]:
+                raise ValueError("机制试跑使用历史病例分析设置。")
+            for role in ("doctor", "patient", "judge"):
+                model = getattr(args, f"{role}_model")
+                if ((model is not None and model != setup["models"][role])
+                        or (args.llm_base_url is not None and args.llm_base_url != setup["endpoints"][role])):
+                    raise ValueError("机制试跑须使用历史模型及服务地址。")
+            baseline_provenance = lineage.pop("mechanism_baseline_provenance")
+            provenance.update(lineage)
+            args.case_id = mechanism["case_ids"]
         if min(setup["max_questions"], setup["repeats"], setup["timeout_seconds"]) < 1:
             raise ValueError("提问预算、重复次数和请求超时须为正数。")
         cases, case_source = select_cases(args.case_packet, args.original_run_dir, provenance["sop_input_sha256"],
                                           args.case_id, args.all_cases, config["smoke_cases"])
+        if args.mechanism_from_report:
+            if (any(case_source[key] != baseline_provenance.get(key)
+                    for key in ("case_packet_sha256", "source_run_plan_sha256"))
+                    or any(value != baseline_provenance.get("source_checkpoint_sha256", {}).get(key)
+                           for key, value in case_source["source_checkpoint_sha256"].items())):
+                raise ValueError("机制试跑病例来源或参照与原全批不一致。")
         provenance.update(case_source, config_sha256=config_hash, code_sha256=core_code_hashes())
         if args.all_cases:
             provenance["accepted_smoke_report_sha256"] = verify_smoke(args.accepted_smoke_report, setup, provenance)

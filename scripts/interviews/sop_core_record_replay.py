@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.interviews.sop_core_analysis import analyze_core_run, summarize_core_runs
+from scripts.interviews.sop_core_analysis import MECHANISM_ARMS, MECHANISM_CONTRASTS, analyze_core_run, summarize_core_runs
 from scripts.interviews.sop_core_study import (
     ARMS,
     PHASE_ERRORS,
@@ -157,6 +157,7 @@ def run_replay(source: Path, out: Path, *, resume: bool = False, incomplete_only
                 "record_scoring_protocol": RECORD_SCHEMA, "code_sha256": codes,
                 "incomplete_only": incomplete_only}
     setup = plan["setup"]
+    mechanism = setup.get("study_kind") == "mechanism"
     expected = {(scene["case"], scene["repeat"], arm): scene for scene in plan["scenes"] for arm in scene["order"]}
     prepared = []
     for row in report["runs"]:
@@ -228,7 +229,8 @@ def run_replay(source: Path, out: Path, *, resume: bool = False, incomplete_only
                   "· 新阶段错误", checkpoint["phase_errors"], "· 新模型错误", scoring.get("judge_error") or "—",
                   flush=True)
         summary = summarize_core_runs(rows, {i: item["group"] for i, item in enumerate(plan["cases"], 1)},
-                                      seed=setup["seed"])
+                                      seed=setup["seed"], **({"arm_names": MECHANISM_ARMS,
+                                      "contrast_pairs": MECHANISM_CONTRASTS} if mechanism else {}))
         result = {**summary, "summary_schema": summary["schema"], "schema": SCHEMA, "plan": plan,
                   "record_replay": identity, "runs": rows, "shared_openings": report["shared_openings"]}
         _save_report(out, result)
@@ -251,8 +253,10 @@ def main() -> None:
     scored = [row for row in runs if row["measures"].get("record_rate") is not None]
     complete = Counter((row["case"], row["repeat"]) for row in scored
                        if row["status"] == "completed" and row["measures"].get("capture_rate") is not None)
-    print(f"终稿有分 {len(scored)}/{len(runs)} 场 · 同病例同轮四组均完成且双评分 "
-          f"{sum(count == len(ARMS) for count in complete.values())}/{len(result['plan']['scenes'])}")
+    arms = MECHANISM_ARMS if result["plan"]["setup"].get("study_kind") == "mechanism" else ARMS
+    group_label = "四组" if len(arms) == 4 else "五组"
+    print(f"终稿有分 {len(scored)}/{len(runs)} 场 · 同病例同轮{group_label}均完成且双评分 "
+          f"{sum(count == len(arms) for count in complete.values())}/{len(result['plan']['scenes'])}")
 
 
 if __name__ == "__main__":

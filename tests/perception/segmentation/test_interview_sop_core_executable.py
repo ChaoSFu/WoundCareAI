@@ -2,9 +2,11 @@
 
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop, run_qwen_executable
+from scripts.interviews.sop_core_executable import (
+    FROZEN_QWEN_SHA256, map_qwen_sop, map_qwen_static, run_qwen_executable, run_qwen_static,
+)
 from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 
 
@@ -90,6 +92,55 @@ class FrozenQwenExecutableTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_qwen_executable(mapping, self.fields, [], Mock(), Mock(),
                                 opening={"text": "您好"}, max_questions=3)
+        with self.assertRaises(ValueError):
+            map_qwen_static(mapping)
+
+    def test_static_asks_collect_despite_known_state_and_skips_all_clarifications(self):
+        self.draft["steps"][0]["reuse_confirmed"] = True
+        dynamic = map_qwen_sop(self.draft, self.source, FROZEN_QWEN_SHA256)
+        mapping = map_qwen_static(dynamic)
+        self.assertEqual(mapping["knowledge"], dynamic["knowledge"])
+        self.assertEqual(mapping["source_sop_sha256"], dynamic["source_sop_sha256"])
+        self.assertTrue(dynamic["rules"][0]["reuse_confirmed"])
+        self.assertEqual([row["executable_rule_id"] for row in mapping["rules"]],
+                         [row["executable_rule_id"] for row in dynamic["rules"]])
+        self.assertEqual(mapping["scheduled_prompt_counts"], {"collect": 1, "clarify": 0, "closing": 1})
+        self.assertNotIn("static_action", dynamic["rules"][0])
+        chart = [{"chart_id": "C001", "value": "有疼痛", "state": "present"}]
+        patient = Mock(side_effect=[{"text": "我不确定"}, {"text": "没有遗漏"}])
+        with (patch("scripts.interviews.sop_core_executable.StateTracker") as tracker,
+              patch("scripts.interviews.sop_core_executable.model_callbacks") as extractor):
+            run = run_qwen_static(mapping, self.fields, chart, patient,
+                                  opening={"text": "有疼痛"}, max_questions=3)
+        tracker.assert_not_called()
+        extractor.assert_not_called()
+        self.assertEqual([turn["text"] for turn in run["turns"] if turn["action"] == "ask"],
+                         ["伤口疼吗？具体是什么情况？", "请确认是否需要更正。"])
+        self.assertEqual(run["initial_chart"], chart)
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["stop_reason"], "static_schedule_completed")
+        self.assertEqual(run["trace"][2]["reason"], "static_ablation_no_conditions")
+        self.assertIsNone(run["states"])
+        self.assertIsNone(run["handoff"])
+        self.assertFalse(run["clinical_completion_assessed"])
+        self.assertEqual(patient.call_count, 2)
+        for call in patient.call_args_list:
+            self.assertTrue(all(set(turn) == {"turn_id", "role", "action", "text"} for turn in call.args[0]))
+
+    def test_static_preserves_budget_and_failure_stage(self):
+        mapping = map_qwen_static(map_qwen_sop(self.draft, self.source, FROZEN_QWEN_SHA256))
+        patient = Mock(return_value={"text": "我不确定"})
+        short = run_qwen_static(mapping, self.fields, [], patient, opening={"text": "您好"}, max_questions=1)
+        self.assertEqual(short["doctor_questions"], 1)
+        self.assertEqual(short["stop_reason"], "budget_exhaustion")
+        self.assertEqual(short["trace"][-2]["executable_rule_id"], "CLOSE.CONFIRM")
+        self.assertEqual(patient.call_count, 1)
+        failed = run_qwen_static(mapping, self.fields, [], Mock(side_effect=ValueError("failed")),
+                                 opening={"text": "您好"}, max_questions=3)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["failure_stage"], "patient_reply")
+        self.assertEqual(failed["doctor_questions"], 1)
+        self.assertEqual(failed["trace"][-2]["error_type"], "ValueError")
 
     @unittest.skipUnless((DEFAULT_COMPARISON / "qwen_sop.json").is_file()
                          and (DEFAULT_COMPARISON / "sop_input.json").is_file(), "冻结材料仅存在于已授权工作区")
@@ -111,6 +162,13 @@ class FrozenQwenExecutableTest(unittest.TestCase):
                          [*prompts, draft["closing"]["summary_prompt"]])
         self.assertEqual(run["doctor_questions"], 17)
         self.assertEqual(run["stop_reason"], "unresolved_handoff")
+
+        static = run_qwen_static(map_qwen_static(mapping), fields, [], Mock(return_value={"text": "我不确定"}),
+                                 opening={"text": "您好"}, max_questions=25)
+        self.assertEqual([turn["text"] for turn in static["turns"] if turn["action"] == "ask"],
+                         [*prompts, draft["closing"]["summary_prompt"]])
+        self.assertEqual(static["doctor_questions"], 17)
+        self.assertEqual(sum(row.get("reason") == "static_ablation_no_conditions" for row in static["trace"]), 8)
 
         fields_by_prompt = {
             prompt: field for step in draft["steps"] for field, prompt in step["prompts"].items()

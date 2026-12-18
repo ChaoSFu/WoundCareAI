@@ -199,3 +199,49 @@ class InterviewSopCoreStudyTest(unittest.TestCase):
                 old = json.loads(path.read_text())
                 new = json.loads((out / "review" / path.name).read_text())
                 self.assertEqual(old["record_score"], new["record_score"])
+
+    def test_mechanism_study_shares_opening_across_five_arms(self):
+        setup = {**self.setup, "study_kind": "mechanism", "repeat_policy": "bounded_repeat_recovery",
+                 "max_correction_attempts": 3}
+        with tempfile.TemporaryDirectory() as temp, patch.object(core, "local_chat", side_effect=self.model) as model:
+            output = Path(temp) / "mechanism"
+            report = core.run_study(output, self.cases, self.labels, self.mapping, setup, {})
+            self.assertEqual(self.openings, 1)
+            self.assertEqual(set(report["arms"]), set(core.MECHANISM_ARMS))
+            self.assertEqual(set(report["contrasts"]), set(core.MECHANISM_CONTRASTS))
+            self.assertEqual(len(report["runs"]), 5)
+            self.assertEqual(self.recorder_inputs, [{"dialogue", "fields"}] * 5)
+            for row in report["runs"]:
+                self.assertEqual(row["measures"]["correct_capture"], 1)
+                self.assertEqual(row["measures"]["correct_record"], 1)
+                self.assertEqual(row["measures"]["doctor_correction_calls"], 0)
+            static = next(row for row in report["runs"] if row["arm"] == "M3_static")
+            self.assertEqual(static["measures"]["state_extraction_calls"], 0)
+            self.assertEqual(static["measures"]["doctor_model_calls"], 0)
+            self.assertTrue((output / "sop_static_mapping.json").is_file())
+            before = model.call_count
+            self.assertEqual(report, core.run_study(output, self.cases, self.labels, self.mapping, setup, {}, resume=True))
+            self.assertEqual(model.call_count, before)
+
+    def test_mechanism_setup_freezes_four_cases_and_original_service_configuration(self):
+        setup = {**self.setup, "max_questions": 25, "seed": 20261216}
+        cases = [{**self.cases[0], "case_id": f"fixture_{i}"} for i in range(11)]
+        provenance = {"source_sop_sha256": "sop", "sop_input_sha256": "input",
+                      "m2_m3_shared_knowledge_sha256": "knowledge"}
+        plan = core._run_plan(cases, setup, provenance)
+        runs = [{"case": scene["case"], "repeat": scene["repeat"], "arm": arm}
+                for scene in plan["scenes"] for arm in scene["order"]]
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.json"
+            report.write_text(json.dumps({"schema": core.SCHEMA, "plan": plan, "runs": runs}))
+            result, config, lineage = core.mechanism_setup(report, provenance)
+            self.assertEqual(len(config["case_ids"]), 4)
+            self.assertEqual(result["endpoints"], setup["endpoints"])
+            self.assertEqual(result["model_revision"], setup["model_revision"])
+            self.assertEqual(result["repeat_policy"], "bounded_repeat_recovery")
+            self.assertEqual(len(lineage["mechanism_baseline_report_sha256"]), 64)
+            with self.assertRaisesRegex(ValueError, "冻结 Qwen SOP"):
+                core.mechanism_setup(report, {**provenance, "source_sop_sha256": "other"})
+            report.write_text(json.dumps({"schema": core.SCHEMA, "plan": plan, "runs": runs[:-1]}))
+            with self.assertRaisesRegex(ValueError, "完整 11 例"):
+                core.mechanism_setup(report, provenance)

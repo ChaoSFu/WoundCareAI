@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from time import monotonic
 
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
@@ -49,6 +50,21 @@ TEXTUAL_SOP_INSTRUCTION = """
 """.strip()
 
 PROMPT_MODES = ("M0", "M1", "M2")
+LEGACY_REPEAT_POLICY = "legacy_global_loop_stop"
+BOUNDED_REPEAT_POLICY = "bounded_repeat_recovery"
+REPEAT_POLICIES = (LEGACY_REPEAT_POLICY, BOUNDED_REPEAT_POLICY)
+DEFAULT_MAX_CORRECTION_ATTEMPTS = 3
+DOCTOR_ACTIONS = (
+    "model_proposed_finish", "accepted_natural_finish", "budget_exhaustion",
+    "repeated_question_rejected", "repeat_recovery_success", "repeat_recovery_failed",
+    "format_failure", "engineering_failure",
+)
+
+CORRECTION_MESSAGES = {
+    "doctor_repeated_question": "上一轮输出与已发送的问题重复，请生成不同的合法动作或结束。",
+    "doctor_finish_contains_question": "上一轮结束动作含有向患者提问的内容。继续提问请用 ask，结束请使用不含提问的 finish。",
+}
+DEFAULT_CORRECTION_MESSAGE = "上一轮输出未通过格式校验。请按规定格式重新提交完整 JSON。"
 
 
 def doctor_system_prompt(mode: str) -> str:
@@ -153,19 +169,89 @@ def _doctor_action(response: object, turns: list[dict]) -> tuple[str, str]:
     return action, text.strip()
 
 
+def _next_doctor_action(system: str, payload: dict, turns: list[dict], doctor_chat: Chat, *,
+                        repeat_policy: str, max_correction_attempts: int, flags: list,
+                        diagnostics: list, action_counts: Counter) -> tuple[str, str] | None:
+    """Retry invalid doctor actions without changing accepted history or question budget."""
+    legacy = repeat_policy == LEGACY_REPEAT_POLICY
+    retries = 1 if legacy else max_correction_attempts
+    correction = None
+    repeat_rejected = False
+    for attempt in range(retries + 1):
+        if correction is not None:
+            flags.append({"code": "doctor_response_retried", "stage": "doctor", "reason": correction["reason"]})
+        entry = {
+            "questions_sent": sum(turn["action"] == "ask" for turn in turns),
+            "remaining_questions": payload["remaining_questions"], "attempt": attempt,
+            "response_correction": correction, "model_output": None,
+            "model_output_available": False, "status": "rejected", "reason": None,
+        }
+        request = payload if correction is None else {**payload, "response_correction": correction}
+        started = monotonic()
+        try:
+            response = doctor_chat(_messages(system, request))
+            entry.update(model_output=response, model_output_available=True)
+            if isinstance(response, dict) and response.get("action") == "finish":
+                action_counts["model_proposed_finish"] += 1
+            action, text = _doctor_action(response, turns)
+        except (InvalidModelOutput, LLMOutputError) as error:
+            reason = str(error) if isinstance(error, InvalidModelOutput) else "llm_output_error"
+            entry["reason"] = reason
+            repeated = reason == "doctor_repeated_question"
+            if repeated:
+                action_counts["repeated_question_rejected"] += 1
+                repeat_rejected = True
+            else:
+                action_counts["format_failure"] += 1
+            if attempt == retries:
+                if repeat_rejected:
+                    action_counts["repeat_recovery_failed"] += 1
+                if repeated:
+                    return None
+                raise
+            correction = {"reason": reason}
+            if not legacy:
+                correction["message"] = CORRECTION_MESSAGES.get(reason, DEFAULT_CORRECTION_MESSAGE)
+        except (PipelineError, OSError, ValueError) as error:
+            entry["reason"] = f"model_call_failed_{type(error).__name__}"
+            action_counts["engineering_failure"] += 1
+            if repeat_rejected:
+                action_counts["repeat_recovery_failed"] += 1
+            raise
+        else:
+            entry["status"] = "accepted"
+            if repeat_rejected:
+                action_counts["repeat_recovery_success"] += 1
+            if action == "finish":
+                action_counts["accepted_natural_finish"] += 1
+            return action, text
+        finally:
+            entry["elapsed_seconds"] = round(monotonic() - started, 3)
+            diagnostics.append(entry)
+    raise AssertionError("Doctor correction loop exhausted without a decision")
+
+
 def run_prompt_dialogue(mode: str, fields: dict, guidance: dict | None, chart: list[dict],
-                        doctor_chat: Chat, patient_reply, *, opening: dict, max_questions: int) -> dict:
+                        doctor_chat: Chat, patient_reply, *, opening: dict, max_questions: int,
+                        repeat_policy: str = LEGACY_REPEAT_POLICY,
+                        max_correction_attempts: int = DEFAULT_MAX_CORRECTION_ATTEMPTS) -> dict:
     """Run M0–M2 with the same accepted actions and patient-visible question cap."""
     system = doctor_system_prompt(mode)
     if type(max_questions) is not int or max_questions < 0:
         raise ValueError("患者可见提问上限须为非负整数。")
     if mode == "M2" and guidance is None:
         raise ValueError("M2 缺少冻结的 Qwen SOP。")
+    if repeat_policy not in REPEAT_POLICIES:
+        raise ValueError("未知的重复提问保护策略。")
+    if type(max_correction_attempts) is not int or max_correction_attempts < 1:
+        raise ValueError("纠错次数须为正整数。")
 
     turns = [{"turn_id": "T001", "role": "patient", "action": "opening",
               "text": opening["text"], "disclosures": opening["disclosures"]}]
     common_chart = doctor_chart_view(chart)
     flags = []
+    diagnostics = []
+    action_counts = Counter({action: 0 for action in DOCTOR_ACTIONS})
     started = monotonic()
     questions = 0
     status, stop_reason = "completed", "budget_exhaustion"
@@ -181,20 +267,13 @@ def run_prompt_dialogue(mode: str, fields: dict, guidance: dict | None, chart: l
                 payload["fields"] = fields
             if mode == "M2":
                 payload["sop"] = guidance
-            try:
-                action, text = _doctor_action(doctor_chat(_messages(system, payload)), turns)
-            except (InvalidModelOutput, LLMOutputError) as error:
-                reason = str(error) if isinstance(error, InvalidModelOutput) else "llm_output_error"
-                flags.append({"code": "doctor_response_retried", "stage": stage, "reason": reason})
-                correction = {**payload, "response_correction": {"reason": reason}}
-                try:
-                    action, text = _doctor_action(doctor_chat(_messages(system, correction)), turns)
-                except InvalidModelOutput as retry_error:
-                    if str(retry_error) != "doctor_repeated_question":
-                        raise
-                    stop_reason = "loop_guard"
-                    break
-
+            accepted = _next_doctor_action(system, payload, turns, doctor_chat, repeat_policy=repeat_policy,
+                                           max_correction_attempts=max_correction_attempts, flags=flags,
+                                           diagnostics=diagnostics, action_counts=action_counts)
+            if accepted is None:
+                stop_reason = "loop_guard"
+                break
+            action, text = accepted
             turns.append({"turn_id": f"T{len(turns) + 1:03d}", "role": "doctor", "action": action, "text": text})
             if action == "finish":
                 stop_reason = "natural_finish"
@@ -209,8 +288,25 @@ def run_prompt_dialogue(mode: str, fields: dict, guidance: dict | None, chart: l
     except (PipelineError, OSError, ValueError) as error:
         status, stop_reason, failure_stage = "failed", f"model_call_failed_{type(error).__name__}", stage
 
+    if stop_reason == "budget_exhaustion":
+        action_counts["budget_exhaustion"] += 1
+    if failure_stage == "patient_reply":
+        termination_category = "patient_reply_failure"
+    elif stop_reason == "natural_finish":
+        termination_category = "accepted_natural_finish"
+    elif stop_reason == "loop_guard":
+        termination_category = "repeat_recovery_failed"
+    elif failure_stage == "doctor":
+        termination_category = ("engineering_failure" if action_counts["engineering_failure"] else "format_failure")
+    else:
+        termination_category = stop_reason
     return {
         "status": status, "stop_reason": stop_reason, "failure_stage": failure_stage, "turns": turns,
         "initial_chart": chart, "doctor_flags": flags, "doctor_questions": questions,
+        "repeat_policy": repeat_policy, "max_correction_attempts": (
+            1 if repeat_policy == LEGACY_REPEAT_POLICY else max_correction_attempts),
+        "doctor_diagnostics": diagnostics, "doctor_action_counts": dict(action_counts),
+        "termination_category": termination_category,
+        "natural_finish_accepted": stop_reason == "natural_finish",
         "model_elapsed_seconds": round(monotonic() - started, 3),
     }

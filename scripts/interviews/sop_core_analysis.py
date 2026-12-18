@@ -19,6 +19,12 @@ CONTRASTS = {
     "M3_minus_M2": ("M3", "M2"),
     "M3_minus_M0": ("M3", "M0"),
 }
+MECHANISM_ARMS = (*ARMS, "M3_static")
+MECHANISM_CONTRASTS = {
+    **CONTRASTS,
+    "M3_static_minus_M2": ("M3_static", "M2"),
+    "M3_minus_M3_static": ("M3", "M3_static"),
+}
 RATE_METRICS = (
     "capture_rate", "record_rate", "evidence_retention", "semantic_repeat_rate", "patient_turn_unflagged_rate",
     "unsupported_record_item_rate", "completion_rate",
@@ -28,6 +34,8 @@ COUNT_METRICS = (
     "state_extraction_calls", "prompt_tokens", "completion_tokens", "total_tokens", "elapsed_seconds",
     "elapsed_question_phase", "elapsed_through_record_scoring",
     "correct_record", "chart_supported_record", "patient_claim_issues", "unsupported_claims",
+    "doctor_correction_calls", "doctor_correction_prompt_tokens", "doctor_correction_completion_tokens",
+    "doctor_correction_total_tokens", "doctor_correction_seconds",
 )
 METRICS = (*RATE_METRICS, *COUNT_METRICS)
 
@@ -274,24 +282,29 @@ def _arm_curve(rows: list[dict]) -> list[dict]:
 
 
 def summarize_core_runs(runs: list[dict], groups: dict[int, str], *, seed: int = 20261216,
-                        bootstrap_samples: int = 2000) -> dict:
+                        bootstrap_samples: int = 2000, arm_names: tuple[str, ...] = ARMS,
+                        contrast_pairs: dict[str, tuple[str, str]] | None = None) -> dict:
     """Compute planned and observed denominators without replacing unavailable scores."""
     if type(bootstrap_samples) is not int or bootstrap_samples < 0 or bootstrap_samples == 1:
         raise ValueError("重采样次数须为 0 或至少 2 次。")
+    if contrast_pairs is None:
+        contrast_pairs = CONTRASTS
+    if any(left not in arm_names or right not in arm_names for left, right in contrast_pairs.values()):
+        raise ValueError("对比组须包含在运行计划中。")
     indexed = defaultdict(dict)
     for row in runs:
         key = row["case"], row["repeat"]
         arm = row["arm"]
-        if any(type(item) is not int or item < 1 for item in key) or arm not in ARMS or arm in indexed[key]:
+        if any(type(item) is not int or item < 1 for item in key) or arm not in arm_names or arm in indexed[key]:
             raise ValueError("运行行的病例、轮次或组别无效或重复。")
         indexed[key][arm] = row
     planned = {
         key: {arm: rows.get(arm, {"case": key[0], "repeat": key[1], "arm": arm, "status": "planned",
-                                "measures": None}) for arm in ARMS}
+                                "measures": None}) for arm in arm_names}
         for key, rows in sorted(indexed.items())
     }
     arms = {}
-    for arm in ARMS:
+    for arm in arm_names:
         rows = [items[arm] for items in planned.values()]
         macros = {}
         for metric in METRICS:
@@ -309,7 +322,7 @@ def summarize_core_runs(runs: list[dict], groups: dict[int, str], *, seed: int =
             "cumulative_capture": _arm_curve(rows),
         }
     contrasts = {}
-    for label, (lhs, rhs) in CONTRASTS.items():
+    for label, (lhs, rhs) in contrast_pairs.items():
         pairs = []
         unmatched_references = []
         for key, rows in planned.items():

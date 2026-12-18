@@ -1,0 +1,13 @@
+{
+  "schema": "wound-sop-mechanism-pilot/v1",
+  "baseline_run": "core-four-arm-full-11-record-v2",
+  "case_ids": ["demo_002_e001", "demo_004_e001", "demo_010_e001", "demo_011_e001"],
+  "arms": ["M0", "M1", "M2", "M3", "M3_static"],
+  "repeat_policy": "bounded_repeat_recovery",
+  "max_correction_attempts": 3,
+  "repeats": 1,
+  "seed": 20261216,
+  "max_questions": 25,
+  "primary_contrasts": [["M3_static", "M2"], ["M3", "M3_static"]],
+  "purpose": "Four development cases with shared opening and frozen clinical content. Estimate the contribution of fixed scheduling and the combined contribution of state-dependent conditions and reuse. A single repeat is an engineering mechanism pilot, followed by a separately frozen study."
+}

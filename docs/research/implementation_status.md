@@ -10,6 +10,69 @@
 | 服务器试跑 | 004、011 的 8 场已完成问诊，复评补齐全部终稿评分，2/2 病例达到同轮四组双评分验收。M3 合计采集 15/16，M2 为 7/16。按 M2 实际停止的回合数核对，两组各 7 条。下一轮为 11 例、44 场的四组开发对照。 [服务器试跑审计](current_state_audit.md) |
 | 医护待审核 | 语义可用性、事实粒度、关键事实、充分回答和必要补问。当前结构与合成测试属于工程验证。 |
 
+## 四组全批后的机制研究
+
+`ddeaf96` 全批 11 例、44 场已记录。44 场有采集分，43 场完成，38 场有证据支持的完整终稿覆盖。M2 全部循环保护停止，M3 全部带未决字段交接。当前阶段优先进行机制排查，历史病例参照和冻结 Qwen SOP 保持原始版本。详情见 [全批结果](current_state_audit.md#11-例四组开发对照)。
+
+| 任务 | 当前状态 |
+| --- | --- |
+| A、D、E、F 原场次审计 | `sop_core_mechanism_audit.py` 读取检查点、运行计划和保存的映射，汇总循环日志、源步骤问答、状态交接、累计采集和终稿事实损失候选。历史被拒绝的模型输出若未保存则标为不可恢复。仅本地读写，无模型请求。真实产物待服务器运行。 |
+| E 终稿缺分 | 独立兼容版本 `073de08` 增加 `--incomplete-only`，沿用已通过完整评分的 v2 场次，对原缺分及未完成审查做补评。已有终稿保留。真实复评待运行。 |
+| B 共同循环纠错 | 保留 `legacy_global_loop_stop`，新增 `bounded_repeat_recovery`。M0–M2 相同通用纠错、每次决策最多三次纠错调用；患者仅接收通过校验的问句。记录拒绝的已解析 JSON、纠错、分类、额外调用和 token，无法从模型服务获取的原始文字标为缺失。保留原精确重复检测器，合理语义澄清需结合逐轮审核。 |
+| C 静态消融 | `M3_static` 遍历相同 16 个 collect 问句和结束确认，全跳过原 8 个条件澄清。无状态抽取、无已知信息复用、无状态交接判定。保存独立映射；状态和临床完成为未评估。原 M3 的基础映射与条件规则沿用冻结版本。 |
+| G 下一轮 | [机制配置](sop_v2_mechanism_config.json) 已冻结 002、004、010、011、每组 1 轮、共同 25 问上限和随机种子。M0–M3 加 M3_static 共 20 场。模型、病例、评分和分析从原全批报告继承，先完成历史审计再发起。报告保存新增两个机制配对差。此轮用于工程机制验证，后续独立病例与多轮评估另行登记。 |
+
+### 先审计已有 44 场，再复评缺分
+
+在授权服务器执行。先产出历史审计，再使用只改变记录复评入口的兼容提交，最后把补评分作为独立层再次审计。输出目录均为新目录；若已经有复评计划，复评命令加 `--resume`。临床原话及逐事实详情留在服务器，只需汇报 `mechanism_audit.md` 和复评状态码。
+
+```bash
+root=/data/code/WoundCareAI
+base="$root/data/processed/interviews/sop_evaluation"
+full="$base/core-four-arm-full-11-record-v2"
+py=/data/conda_envs/envs/wound-asr/bin/python
+git -C "$root" fetch origin codex/wound-sop-research-v2
+checkout=$(mktemp -d /tmp/woundcare-mechanism.XXXXXX)
+git -C "$root" worktree add --detach "$checkout/code" FETCH_HEAD
+git -C "$root" worktree add --detach "$checkout/replay" 073de08
+"$py" "$checkout/code/scripts/interviews/sop_core_mechanism_audit.py" \
+  --source "$full" --out "$base/core-full-mechanism-audit-v1"
+"$py" "$checkout/replay/scripts/interviews/sop_core_record_replay.py" \
+  --source "$full" --out "$base/core-four-arm-full-11-record-v2-incomplete-replay" --incomplete-only
+"$py" "$checkout/code/scripts/interviews/sop_core_mechanism_audit.py" \
+  --source "$full" --record-replay "$base/core-four-arm-full-11-record-v2-incomplete-replay" \
+  --out "$base/core-full-mechanism-audit-replayed-v1"
+cat "$base/core-full-mechanism-audit-replayed-v1/mechanism_audit.md"
+```
+
+### 四例机制试跑
+
+历史审计完成后执行。配置校验原冻结 SOP、病例包、原配对参照和 44 场计划。沿用历史模型服务记录，现有权重修订仍未核实。M2 的原结果作为历史对照，与修复后的 M2 分开报告；M3_static−M2 比较确定性采集清单及其停止机制，M3−M3_static 比较状态依赖的条件澄清、复用与交接组合。该试跑仍使用既有开发病例，不能给出独立临床有效性结论。
+
+```bash
+"$py" "$checkout/code/scripts/interviews/sop_core_study.py" run \
+  --comparison-dir "$root/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a" \
+  --original-run-dir "$base/20261210-20261216-pair-v1" \
+  --mechanism-from-report "$full/report.json" --out "$base/core-mechanism-pilot-4x5-v1"
+cat "$base/core-mechanism-pilot-4x5-v1/report.md"
+```
+
+相同参数加 `--resume` 可以续跑 20 场机制试验。所有失败场次和缺分纳入计划分母。查看各组问题数量、累计曲线、采集和记录配对差，重点核对 002 的饱和后提问、004 的改问以及 010、011 的信息与终稿流失。完成后在同一审计工具中读取新运行目录，输出到新目录。
+
+### Adaptive SOP 后续设计（独立方法版本）
+
+先依照 `state_handoff.csv` 和 `execution_analysis.json` 对照采集盲评与状态观察。逐项核对已采集却交接、伤口及时间范围冲突、无证据观测、充分性、未询问及未知状态、既有病历适用性。现有 M3 的全部 `reuse_confirmed` 设置及 clarify 原条件需继续记录。字段级状态与原子事实的粒度差意味着有证据的事实也可能需要交接，语义修订应由医护核对后另存。
+
+| 下一阶段组件 | 设计输入与拟验证方式 |
+| --- | --- |
+| 就诊场景及适用性 | 42 份开发录音的审核归类、专家审核的适用规则。用额外病例评估规则准确性和必采字段遗漏。 |
+| 原子事实状态 | 字段内独立子项、值、时段、伤口范围、来源和充分性。先在患者提供多项信息及多轮补充的合成病例上验证累积、冲突与纠正。 |
+| 主动披露复用和澄清 | 从可定位患者证据更新对应子项，再按审核过的充分性和条件规则选择合法问句。比较复用数量、充分性、漏采和重复率。 |
+| 主题预算与停止 | 分开记录个别主题无法推进、全局预算、自然结束和未决交接。各主题上限及停止条件在开发材料和专家审核中确定，使用冻结的独立评价病例检验。 |
+| 规则登记 | 每条新增临床知识保留来源、版本、适用范围、审核状态和规则 ID。Adaptive 独立配置和实验组，在当前 M3、静态消融结果之后验证。 |
+
+本轮审计结果出来前，暂未修改原 M3 的临床适用性或状态语义规则。Adaptive SOP 的效果需依赖下一次真实数据和医护审核。
+
 ### 服务器试跑四组
 
 使用授权服务器上的原数据目录。先查看已有运行，再核验冻结映射。将 `MODEL_REVISION` 设置为实际权重和推理服务版本记录。
