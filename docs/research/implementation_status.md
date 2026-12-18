@@ -7,7 +7,7 @@
 | 已实现 | M0 最小问诊提示、M1 字段和通用策略、M2 冻结 Qwen 文字流程、M3 基于原步骤和状态的确定性执行。四组共用一次开场，随后各自产生问答。记录生成在结束后执行，采集与记录独立评分。 |
 | 已测试 | 锁定实际 Qwen 文件和 16 字段。全源映射在无澄清触发时走 17 个提问回合，全部触发时走 25 个，均包含末尾核对。用实际冻结文件和 SP01、SP02 病例包完成 8 场离线模拟，验证 2 次共享开场、M0 提示隔离、独立评分、累计曲线、成本统计、试跑验收和中断续跑。模型响应来自测试脚本。 |
 | 基线与科研解释 | 旧配对结果照常使用原评分协议。新对照统一独立评分，单列 M1−M0、M2−M1、M3−M2 和 M3−M0。M3 的源顺序、条件谓词与停止交接是组合干预。 |
-| 服务器试跑 | 004、011 的 8 场已完成并获得独立采集评分。M3 合计 15/16，M2 为 7/16。按 M2 实际停止的回合数核对，两组各 7 条。8 场完整终稿覆盖均缺分，待冻结问答复评。 [服务器试跑审计](current_state_audit.md) |
+| 服务器试跑 | 004、011 的 8 场已完成问诊，复评补齐全部终稿评分，2/2 病例达到同轮四组双评分验收。M3 合计采集 15/16，M2 为 7/16。按 M2 实际停止的回合数核对，两组各 7 条。下一轮为 11 例、44 场的四组开发对照。 [服务器试跑审计](current_state_audit.md) |
 | 医护待审核 | 语义可用性、事实粒度、关键事实、充分回答和必要补问。当前结构与合成测试属于工程验证。 |
 
 ### 服务器试跑四组
@@ -54,13 +54,54 @@ out="$base/core-four-arm-smoke-20261218-092837-record-v2"
 cat "$out/report.md"
 ```
 
-核对试跑报告、运行失败和病例分析后，执行全批。入口核验来源和相同运行配置，试跑中至少须有一例同轮四组完成独立采集与记录评分。输出保留计划场次和缺失原因。
+### 全批 11 例开发对照
+
+使用 `ddeaf96` 及通过验收的终稿复评报告。以下命令从验收报告读取模型服务、问诊预算、随机配置和病例分析开关。入口另行校验冻结 SOP、病例参照和代码版本。11 例各运行一轮四组，计划 44 场，包含 004、011。每场的失败和缺分保留。使用相同命令可续跑已有计划。
 
 ```bash
-full="$base/core-four-arm-full-$(date +%Y%m%d-%H%M%S)"
-"$py" "$study" run --comparison-dir "$source" --original-run-dir "$history" \
-  --model-revision "${MODEL_REVISION:?请先设置实际模型部署版本}" \
-  --all-cases --accepted-smoke-report "$out/report.json" --out "$full"
+(
+  set -e
+  root=/data/code/WoundCareAI
+  base="$root/data/processed/interviews/sop_evaluation"
+  smoke="$base/core-four-arm-smoke-20261218-092837-record-v2/report.json"
+  full="$base/core-four-arm-full-11-record-v2"
+  git -C "$root" fetch origin codex/wound-sop-research-v2
+  checkout=$(mktemp -d /tmp/woundcare-sop-full.XXXXXX)
+  git -C "$root" worktree add --detach "$checkout/code" ddeaf96
+  /data/conda_envs/envs/wound-asr/bin/python - "$checkout/code" "$root" "$smoke" "$full" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+code, root, smoke, out = map(Path, sys.argv[1:])
+setup = json.loads(smoke.read_text(encoding="utf-8"))["plan"]["setup"]
+data = root / "data/processed/interviews"
+history = data / "sop_evaluation/20261210-20261216-pair-v1"
+source = data / "demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+case_count = len(json.loads((history / "run_plan.json").read_text(encoding="utf-8"))["cases"])
+if case_count != 11 or setup["repeats"] != 1:
+    raise SystemExit("请核对全批计划，预期为 11 例、每组 1 轮。")
+
+args = [
+    sys.executable, str(code / "scripts/interviews/sop_core_study.py"), "run",
+    "--comparison-dir", str(source), "--original-run-dir", str(history),
+    "--all-cases", "--accepted-smoke-report", str(smoke), "--out", str(out),
+    "--model-revision", setup["model_revision"], "--llm-base-url", setup["endpoints"]["doctor"],
+    "--max-questions", str(setup["max_questions"]), "--repeats", str(setup["repeats"]),
+    "--seed", str(setup["seed"]), "--timeout", str(setup["timeout_seconds"]),
+]
+for role in ("doctor", "patient", "judge"):
+    args.extend((f"--{role}-model", setup["models"][role]))
+if not setup["annotate"]:
+    args.append("--skip-case-annotation")
+if (out / "run_plan.json").is_file():
+    args.append("--resume")
+print(f"计划 {case_count} 例 · {case_count * 4} 场 · {out}", flush=True)
+os.execv(sys.executable, args)
+PY
+  cat "$full/report.md"
+)
 ```
 
 ## 核心方法开发
