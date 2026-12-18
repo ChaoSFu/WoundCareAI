@@ -16,8 +16,8 @@
 
 | 任务 | 当前状态 |
 | --- | --- |
-| A、D、E、F 原场次审计 | `sop_core_mechanism_audit.py` 读取检查点、运行计划和保存的映射，汇总循环日志、源步骤问答、状态交接、累计采集和终稿事实损失候选。历史被拒绝的模型输出若未保存则标为不可恢复。仅本地读写，无模型请求。真实产物待服务器运行。 |
-| E 终稿缺分 | 独立兼容版本 `073de08` 增加 `--incomplete-only`，沿用已通过完整评分的 v2 场次，对原缺分及未完成审查做补评。已有终稿保留。真实复评待运行。 |
+| A、D、E、F 原场次审计 | 服务器已审计全部 44 场。按 M2 实际停止点，累计正确采集为 M2 21 条、M3 16 条，M3 后续新增 43 条。M3 发生两次条件澄清、零次复用，59 条正确采集中 58 条首次有效评分引文在基础采集问答后。11 场 M2 均缺被拒绝的模型输出。 |
+| E 终稿缺分 | 服务器完成 `073de08` 缺分复评后，仍有 38/44 场取得终稿覆盖分。三场生成失败，三场已有终稿、评分部分通过。保留复评结果和原缺分，继续用逐事实证据区分终稿内容、引用和评分问题。 |
 | B 共同循环纠错 | 保留 `legacy_global_loop_stop`，新增 `bounded_repeat_recovery`。M0–M2 相同通用纠错、每次决策最多三次纠错调用；患者仅接收通过校验的问句。记录拒绝的已解析 JSON、纠错、分类、额外调用和 token，无法从模型服务获取的原始文字标为缺失。保留原精确重复检测器，合理语义澄清需结合逐轮审核。 |
 | C 静态消融 | `M3_static` 遍历相同 16 个 collect 问句和结束确认，全跳过原 8 个条件澄清。无状态抽取、无已知信息复用、无状态交接判定。保存独立映射；状态和临床完成为未评估。原 M3 的基础映射与条件规则沿用冻结版本。 |
 | G 下一轮 | [机制配置](sop_v2_mechanism_config.json) 已冻结 002、004、010、011、每组 1 轮、共同 25 问上限和随机种子。M0–M3 加 M3_static 共 20 场。模型、病例、评分和分析从原全批报告继承，先完成历史审计再发起。报告保存新增两个机制配对差。此轮用于工程机制验证，后续独立病例与多轮评估另行登记。 |
@@ -47,17 +47,37 @@ cat "$base/core-full-mechanism-audit-replayed-v1/mechanism_audit.md"
 
 ### 四例机制试跑
 
-历史审计完成后执行。配置校验原冻结 SOP、病例包、原配对参照和 44 场计划。沿用历史模型服务记录，现有权重修订仍未核实。M2 的原结果作为历史对照，与修复后的 M2 分开报告；M3_static−M2 比较确定性采集清单及其停止机制，M3−M3_static 比较状态依赖的条件澄清、复用与交接组合。该试跑仍使用既有开发病例，不能给出独立临床有效性结论。
+历史审计已完成。配置校验原冻结 SOP、病例包、原配对参照和 44 场计划。沿用历史模型服务记录，现有权重修订仍未核实。修复前后的 M2 比较属于历史机制线索。新 M3_static−M2 比较确定性采集清单和停止机制的组合，M3−M3_static 比较状态依赖的条件澄清、复用与交接组合。四个试跑病例中，原 M3 仅在 010 触发过条件澄清，同轮静态和动态对照的解释应记录实际执行差异。该试跑用于开发阶段机制验证。
 
 ```bash
-"$py" "$checkout/code/scripts/interviews/sop_core_study.py" run \
-  --comparison-dir "$root/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a" \
-  --original-run-dir "$base/20261210-20261216-pair-v1" \
-  --mechanism-from-report "$full/report.json" --out "$base/core-mechanism-pilot-4x5-v1"
-cat "$base/core-mechanism-pilot-4x5-v1/report.md"
+(
+  set -e
+  root=/data/code/WoundCareAI
+  data="$root/data/processed/interviews"
+  base="$data/sop_evaluation"
+  out="$base/core-mechanism-pilot-4x5-v1"
+  py=/data/conda_envs/envs/wound-asr/bin/python
+  git -C "$root" fetch origin codex/wound-sop-research-v2
+  checkout=$(mktemp -d /tmp/woundcare-sop-pilot.XXXXXX)
+  git -C "$root" worktree add --detach "$checkout/code" 4a6caac
+
+  resume=()
+  if [ -f "$out/run_plan.json" ]; then resume=(--resume); fi
+  "$py" "$checkout/code/scripts/interviews/sop_core_study.py" run \
+    --comparison-dir "$data/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a" \
+    --original-run-dir "$base/20261210-20261216-pair-v1" \
+    --mechanism-from-report "$base/core-four-arm-full-11-record-v2/report.json" \
+    --out "$out" "${resume[@]}"
+  cat "$out/report.md"
+  audit="$base/core-mechanism-pilot-4x5-audit-v1"
+  if [ ! -f "$audit/mechanism_audit.md" ]; then
+    "$py" "$checkout/code/scripts/interviews/sop_core_mechanism_audit.py" --source "$out" --out "$audit"
+  fi
+  cat "$audit/mechanism_audit.md"
+)
 ```
 
-相同参数加 `--resume` 可以续跑 20 场机制试验。所有失败场次和缺分纳入计划分母。查看各组问题数量、累计曲线、采集和记录配对差，重点核对 002 的饱和后提问、004 的改问以及 010、011 的信息与终稿流失。完成后在同一审计工具中读取新运行目录，输出到新目录。
+重执行同一命令可续跑 20 场机制试验。所有失败场次和缺分纳入计划分母。查看各组问题数量、累计曲线、采集和记录配对差，重点核对 002 的饱和后提问、004 的改问以及 010、011 的信息与终稿流失。命令以只读审计汇总新运行，临床原话保存在服务器。
 
 ### Adaptive SOP 后续设计（独立方法版本）
 
