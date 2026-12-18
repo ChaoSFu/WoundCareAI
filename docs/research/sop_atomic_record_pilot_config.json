@@ -1,0 +1,13 @@
+{
+  "schema": "sop-atomic-record-pilot/v1",
+  "source_run": "core-four-arm-full-11-record-v2",
+  "case_ids": ["demo_010_e001", "demo_009_e001", "demo_006_e001", "demo_004_e001", "demo_011_e001"],
+  "arm": "M3",
+  "repeat": 1,
+  "methods": ["G0", "G1", "G2"],
+  "extractor_max_tokens": 6000,
+  "g0_source": "saved_original_record",
+  "g1_g2_catalog": "frozen_engineering_extraction_definitions",
+  "evaluation": "structured_only_common_projection",
+  "review_status": "development_pending_semantic_and_clinical_review"
+}

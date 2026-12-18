@@ -20,6 +20,7 @@ EVIDENCE_KEYS = frozenset({"source_type", "source_id", "quote"})
 SOURCE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 EXPLICIT_CORRECTION = re.compile(r"说错了|记错了|更正|纠正|不是.{1,80}?而是|\bi meant\b|\bi misspoke\b|\bcorrection\b", re.I)
 SCHEMA = "clinical-fact-ledger/v1"
+ENGINEERING_REVIEW_STATUS = "engineering_frozen"
 
 
 def _nonblank(value: object) -> bool:
@@ -28,7 +29,7 @@ def _nonblank(value: object) -> bool:
 
 @dataclass(frozen=True)
 class FactDefinition:
-    """Approved field description and identity scope, supplied by the study caller."""
+    """Reviewed or explicitly registered engineering-only field description."""
 
     concept_id: str
     label: str
@@ -37,27 +38,35 @@ class FactDefinition:
     subfield_id: str | None = None
     subject_types: tuple[str, ...] = ("unknown",)
     value_cardinality: str = "multiple"
+    definition: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.concept_id, str) or not IDENTIFIER.fullmatch(self.concept_id)
                 or (self.subfield_id is not None and (not isinstance(self.subfield_id, str)
                                                      or not IDENTIFIER.fullmatch(self.subfield_id)))
                 or not _nonblank(self.label) or not _nonblank(self.source)
-                or self.review_status != "approved" or self.value_cardinality not in ("single", "multiple")
+                or self.review_status not in ("approved", ENGINEERING_REVIEW_STATUS)
+                or (self.definition is not None and not _nonblank(self.definition))
+                or self.value_cardinality not in ("single", "multiple")
                 or not isinstance(self.subject_types, tuple) or not self.subject_types
                 or any(item not in SUBJECT_TYPES for item in self.subject_types)
                 or len(self.subject_types) != len(set(self.subject_types))):
-            raise ValueError("原子事实仅接受来源明确且已审核的字段定义。")
+            raise ValueError("原子事实须使用来源明确、已审核或已登记为冻结工程研究的字段定义。")
 
 
 class ClinicalFactLedger:
     """Validate provenance and track candidate interpretations and reviewed revisions."""
 
-    def __init__(self, definitions: Iterable[FactDefinition], *, subjects: Mapping[str, Iterable[str]]):
+    def __init__(self, definitions: Iterable[FactDefinition], *, subjects: Mapping[str, Iterable[str]],
+                 allow_engineering_fields: bool = False):
+        if type(allow_engineering_fields) is not bool:
+            raise ValueError("工程字段许可须为布尔值。")
         self._definitions: dict[tuple[str, str | None], FactDefinition] = {}
         for definition in definitions:
             if not isinstance(definition, FactDefinition):
                 raise ValueError("原子事实字段定义无效。")
+            if definition.review_status == ENGINEERING_REVIEW_STATUS and not allow_engineering_fields:
+                raise ValueError("冻结工程研究字段仅允许显式选择研究模式后用于事实抽取。")
             key = definition.concept_id, definition.subfield_id
             if key in self._definitions:
                 raise ValueError("原子事实字段定义重复。")
@@ -73,6 +82,9 @@ class ClinicalFactLedger:
                 raise ValueError("可见对象编号无效。")
             self._subjects[kind] = tuple(sorted(set(values)))
         self._turns: dict[str, dict] = {}
+        self._question_context: dict[str, dict] = {}
+        self._pending_question: dict | None = None
+        self._include_question_context = False
         self._chart: dict[str, dict] = {}
         self._facts: dict[str, dict] = {}
         self._history: list[dict] = []
@@ -85,19 +97,45 @@ class ClinicalFactLedger:
             raise ValueError("引用来源编号指向不同内容。")
         target[identifier] = item
 
-    def register_turns(self, visible_dialogue: Iterable[Mapping]) -> None:
-        """Project visible patient wording without disclosing hidden actor metadata."""
+    def register_turns(self, visible_dialogue: Iterable[Mapping], *, include_question_context: bool = False) -> None:
+        """Project visible patient wording and optional preceding questions, without hidden actor metadata.
+
+        A preceding question provides context for short answers. Only patient
+        turn wording can be cited through the patient_turn evidence source.
+        """
+        if type(include_question_context) is not bool:
+            raise ValueError("是否保留问题上下文须为布尔值。")
         staged = dict(self._turns)
+        context = dict(self._question_context)
+        question = self._pending_question if include_question_context else None
+        carried = question is not None
         for turn in visible_dialogue:
             if not isinstance(turn, Mapping):
                 raise ValueError("患者来源话轮无效。")
+            if include_question_context and turn.get("role") == "doctor" and turn.get("action") == "ask":
+                if (not _nonblank(turn.get("text")) or not isinstance(turn.get("turn_id"), str)
+                        or not SOURCE_IDENTIFIER.fullmatch(turn["turn_id"])):
+                    raise ValueError("医护问题上下文格式无效。")
+                question = {"doctor_turn_id": turn["turn_id"], "text": turn["text"]}
+                carried = False
+                continue
             if turn.get("role") != "patient":
+                question = None
+                carried = False
                 continue
             if not _nonblank(turn.get("text")):
                 raise ValueError("患者来源话轮缺少可见文字。")
             item = {key: turn.get(key) for key in ("turn_id", "role", "text")}
+            duplicate = item["turn_id"] in staged
             self._register_source(staged, item["turn_id"], item)
+            if question is not None and not (carried and duplicate):
+                self._register_source(context, item["turn_id"], question)
+            question = None
+            carried = False
         self._turns = staged
+        self._question_context = context
+        self._pending_question = question
+        self._include_question_context |= include_question_context
 
     def register_chart(self, approved_chart: Iterable[Mapping]) -> None:
         """Project relevant visible chart rows without using hidden case facts."""
@@ -118,10 +156,13 @@ class ClinicalFactLedger:
         self._chart = staged
 
     def extraction_input(self) -> dict:
-        """Return only approved definitions, known identities, and visible evidence sources."""
-        return deepcopy({"field_definitions": [asdict(item) for item in self._definitions.values()],
-                         "subjects": self._subjects, "patient_turns": list(self._turns.values()),
-                         "initial_chart": list(self._chart.values())})
+        """Return registered definitions, identities, and public evidence sources."""
+        payload = {"field_definitions": [asdict(item) for item in self._definitions.values()],
+                   "subjects": self._subjects, "patient_turns": list(self._turns.values()),
+                   "initial_chart": list(self._chart.values())}
+        if self._include_question_context:
+            payload["question_context"] = self._question_context
+        return deepcopy(payload)
 
     def _evidence(self, refs: object, concept: str) -> list[dict]:
         if not isinstance(refs, list) or not refs:
