@@ -20,7 +20,7 @@
 | E 终稿缺分 | 服务器完成 `073de08` 缺分复评后，仍有 38/44 场取得终稿覆盖分。三场生成失败，三场已有终稿、评分部分通过。保留复评结果和原缺分，继续用逐事实证据区分终稿内容、引用和评分问题。 |
 | B 共同循环纠错 | 保留 `legacy_global_loop_stop`，新增 `bounded_repeat_recovery`。M0–M2 相同通用纠错、每次决策最多三次纠错调用；患者仅接收通过校验的问句。记录拒绝的已解析 JSON、纠错、分类、额外调用和 token，无法从模型服务获取的原始文字标为缺失。保留原精确重复检测器，合理语义澄清需结合逐轮审核。 |
 | C 静态消融 | `M3_static` 遍历相同 16 个 collect 问句和结束确认，全跳过原 8 个条件澄清。无状态抽取、无已知信息复用、无状态交接判定。保存独立映射；状态和临床完成为未评估。原 M3 的基础映射与条件规则沿用冻结版本。 |
-| G 下一轮 | [机制配置](sop_v2_mechanism_config.json) 已冻结 002、004、010、011、每组 1 轮、共同 25 问上限和随机种子。M0–M3 加 M3_static 共 20 场。模型、病例、评分和分析从原全批报告继承，先完成历史审计再发起。报告保存新增两个机制配对差。此轮用于工程机制验证，后续独立病例与多轮评估另行登记。 |
+| G 四例机制试跑 | 已按[冻结配置](sop_v2_mechanism_config.json)运行 002、004、010、011，共 20 场。采集分 20/20，完整终稿分 18/20。M3 和 M3_static 均采集 24/25 并正确记录 14/25，静态组模型调用和 token 分别少 43.6% 和 49.2%。M2 的四场仍由循环保护结束。 [详细结果](current_state_audit.md#四例五组机制试跑) |
 
 ### 先审计已有 44 场，再复评缺分
 
@@ -78,6 +78,48 @@ cat "$base/core-full-mechanism-audit-replayed-v1/mechanism_audit.md"
 ```
 
 重执行同一命令可续跑 20 场机制试验。所有失败场次和缺分纳入计划分母。查看各组问题数量、累计曲线、采集和记录配对差，重点核对 002 的饱和后提问、004 的改问以及 010、011 的信息与终稿流失。命令以只读审计汇总新运行，临床原话保存在服务器。
+
+### 核查 M2 拒绝日志和 010 终稿
+
+试跑后从现有审计文件读取 M2 每次循环停止的拒绝序列，核对重复输出、同字段候选和患者回答标注。当前纠错在理由相同时使用相同请求和场景种子，需据实际保存结果判断输出是否重复。010 逐事实对照动态和静态终稿，区分终稿内容、时段与范围、引文以及评分问题。以下命令只输出代码和话轮编号。
+
+```bash
+/data/conda_envs/envs/wound-asr/bin/python - <<'PY'
+import json
+from pathlib import Path
+
+audit = Path('/data/code/WoundCareAI/data/processed/interviews/sop_evaluation/core-mechanism-pilot-4x5-audit-v1')
+loops = json.loads((audit / 'loop_failure_analysis.json').read_text(encoding='utf-8'))['runs']
+for run in loops:
+    if run['arm'] != 'M2':
+        continue
+    attempts = run['attempts'] or []
+    tail = [a for a in attempts if a['questions_sent'] == run['questions_used']]
+    outputs = {json.dumps(a['model_output'], sort_keys=True) for a in tail if a['model_output_available']}
+    accepted_repairs = [a['questions_sent'] + 1 for a in attempts if a['attempt'] and a['status'] == 'accepted']
+    last_questions = [{'turn': q['turn_id'], 'fields': (q['saved_annotation'] or {}).get('fields'),
+                       'answer_relation': (q['saved_annotation'] or {}).get('answer_relation'),
+                       'matched_steps': [m['source_step_id'] for m in q['source_template_exact_matches']]}
+                      for q in run['questions'][-2:]]
+    print(run['case_id'], '已问/剩余', run['questions_used'], run['remaining_questions'],
+          '末两问', last_questions, '收尾拒绝', [a['reason'] for a in tail],
+          '收尾不同输出数', len(outputs), '成功改问回合', accepted_repairs)
+
+facts = json.loads((audit / 'record_loss_detail.json').read_text(encoding='utf-8'))['facts']
+for fact in facts:
+    if fact['case_id'] != 'demo_010_e001' or fact['arm'] not in {'M3', 'M3_static'}:
+        continue
+    rating, ref = fact['rating'], fact['reference_fact']
+    print(fact['arm'], fact['fact_number'], fact['field'], fact['capture_status'],
+          fact['record_grade'], fact['supported_record_status'], fact['retained'],
+          '候选原因', fact['candidate_loss_codes'], '评分提示', rating.get('support_warnings', []),
+          '参照状态/时段/范围', (ref.get('state'), ref.get('temporal_status'), ref.get('scope')),
+          '同字段记录', [(r['record_id'], r.get('state'), r.get('temporal_status'), r.get('scope'), r['turn_ids'])
+                        for r in fact['candidate_records']],
+          '评分引用', [r['record_id'] for r in (rating.get('record') or {}).get('evidence', [])],
+          '患者话轮', [r['turn_id'] for r in fact['stored_capture_evidence']])
+PY
+```
 
 ### Adaptive SOP 后续设计（独立方法版本）
 
