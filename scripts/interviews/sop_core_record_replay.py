@@ -51,13 +51,28 @@ def _error_counts(scoring: dict) -> dict:
     }
 
 
-def _replay_record(checkpoint: dict, setup: dict, source_sha: str) -> None:
+def _replay_record(checkpoint: dict, setup: dict, source_sha: str, *, incomplete_only: bool = False) -> None:
     existing = checkpoint.get("doctor_record")
     capture = checkpoint.get("capture")
     dialogue = checkpoint["dialogue"]
     case = {"facts": checkpoint["reference_facts"]}
     original_score = checkpoint.get("record_score") or {}
     original_errors = checkpoint.get("phase_errors", {})
+    if (incomplete_only and existing is not None and capture is not None
+            and original_score.get("scoring_protocol_version") == RECORD_SCHEMA
+            and original_score.get("capture_sha256") == capture["capture_sha256"]
+            and original_score.get("record_rate") is not None
+            and original_score.get("record_fact_rating_status") == "complete"
+            and original_score.get("record_claim_issue_status") == "complete"):
+        checkpoint["record_replay"] = {
+            "source_checkpoint_sha256": source_sha,
+            "previous": {"record_generated": True, "record_sha256": _digest(existing),
+                         "judge_error": original_score.get("judge_error"), "errors": _error_counts(original_score),
+                         "phase_errors": original_errors},
+            "capture_sha256": capture["capture_sha256"], "record_generation_replayed": False,
+            "preserved_complete_score": True, "cost": ModelCalls(setup, checkpoint["seed"]).metrics(),
+        }
+        return
     errors = {key: value for key, value in original_errors.items()
               if key not in {"record_generation", "record_scoring"}}
     previous = {
@@ -127,7 +142,7 @@ def _refresh_row(row: dict, checkpoint: dict) -> dict:
     }
 
 
-def run_replay(source: Path, out: Path, *, resume: bool = False) -> dict:
+def run_replay(source: Path, out: Path, *, resume: bool = False, incomplete_only: bool = False) -> dict:
     source, out = source.resolve(), out.resolve()
     if source == out or source in out.parents:
         raise ValueError("终稿复评结果须保存到原试跑目录以外。")
@@ -139,7 +154,8 @@ def run_replay(source: Path, out: Path, *, resume: bool = False) -> dict:
     if not same_core_inputs_for_replay(plan["provenance"]["code_sha256"], codes):
         raise ValueError("当前问诊、分析或输入处理代码与原试跑不一致。")
     identity = {"source_report_sha256": report_sha, "source_run_plan_sha256": plan_sha,
-                "record_scoring_protocol": RECORD_SCHEMA, "code_sha256": codes}
+                "record_scoring_protocol": RECORD_SCHEMA, "code_sha256": codes,
+                "incomplete_only": incomplete_only}
     setup = plan["setup"]
     expected = {(scene["case"], scene["repeat"], arm): scene for scene in plan["scenes"] for arm in scene["order"]}
     prepared = []
@@ -198,7 +214,7 @@ def run_replay(source: Path, out: Path, *, resume: bool = False) -> dict:
                     raise ValueError(f"复评检查点与原文件不符 · {name}")
                 checkpoint = saved
             else:
-                _replay_record(checkpoint, setup, sha)
+                _replay_record(checkpoint, setup, sha, incomplete_only=incomplete_only)
                 save_json(path, checkpoint)
             updated = _refresh_row(row, checkpoint)
             rows.append(updated)
@@ -224,9 +240,10 @@ def main() -> None:
     parser.add_argument("--source", type=Path, required=True, help="已完成的原四组试跑目录。")
     parser.add_argument("--out", type=Path, required=True, help="新的终稿阶段复评目录。")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--incomplete-only", action="store_true", help="保留新版协议已完整评分的场次，仅补评缺失或未完成的终稿评分。")
     args = parser.parse_args()
     try:
-        result = run_replay(args.source, args.out, resume=args.resume)
+        result = run_replay(args.source, args.out, resume=args.resume, incomplete_only=args.incomplete_only)
     except PHASE_ERRORS as exc:
         parser.exit(1, f"终稿阶段复评失败 · {exc}\n")
     print(args.out / "report.md")

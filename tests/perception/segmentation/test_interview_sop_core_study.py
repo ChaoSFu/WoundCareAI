@@ -184,3 +184,18 @@ class InterviewSopCoreStudyTest(unittest.TestCase):
                     self.assertEqual(previous["doctor_record"], updated["doctor_record"])
             self.assertTrue(all(row["measures"]["record_rate"] == 1 for row in result["runs"]))
             self.assertEqual(len(core.verify_smoke(out / "report.json", self.setup, {"code_sha256": current})), 64)
+
+    def test_record_replay_incomplete_only_reuses_complete_v2_scores(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, out = Path(temp) / "original", Path(temp) / "replay"
+            with patch.object(core, "local_chat", side_effect=self.model):
+                core.run_study(source, self.cases, self.labels, self.mapping, self.setup,
+                               {"code_sha256": core.core_code_hashes()})
+            with patch.object(core, "local_chat") as model:
+                result = replay.run_replay(source, out, incomplete_only=True)
+                model.assert_not_called()
+            self.assertTrue(all(row["record_replay"]["preserved_complete_score"] for row in result["runs"]))
+            for path in (source / "review").glob("*.json"):
+                old = json.loads(path.read_text())
+                new = json.loads((out / "review" / path.name).read_text())
+                self.assertEqual(old["record_score"], new["record_score"])
