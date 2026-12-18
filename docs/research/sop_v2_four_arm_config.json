@@ -1,0 +1,34 @@
+{
+  "schema": "wound-sop-core-four-arm/v1",
+  "purpose": "Compare source knowledge and execution controls on frozen development cases.",
+  "source": {
+    "comparison_revision": "2026-12-10-03819e4a",
+    "file": "qwen_sop.json",
+    "sha256": "e38fc2733fd0fee6ee30479b9ef7b14c266221cbb631eead9962f0fffead3092",
+    "historical_run": "20261210-20261216-pair-v1"
+  },
+  "arms": {
+    "M0": {"name": "Pure LLM", "field_catalog": false, "general_strategy": false, "qwen_sop": false, "executable": false},
+    "M1": {"name": "Without SOP", "field_catalog": true, "general_strategy": true, "qwen_sop": false, "executable": false},
+    "M2": {"name": "Textual SOP", "field_catalog": true, "general_strategy": true, "qwen_sop": true, "executable": false},
+    "M3": {"name": "Executable SOP", "field_catalog": true, "general_strategy": true, "qwen_sop": true, "executable": true}
+  },
+  "contrasts": {
+    "M1-M0": ["M1", "M0"],
+    "M2-M1": ["M2", "M1"],
+    "M3-M2": ["M3", "M2"],
+    "M3-M0": ["M3", "M0"]
+  },
+  "smoke_cases": ["demo_011_e001", "demo_004_e001"],
+  "focus_cases": ["demo_011_e001", "demo_004_e001", "demo_009_e001", "demo_003_e001", "demo_008_e001"],
+  "defaults": {"max_questions": 25, "repeats": 1, "seed": 20261216, "timeout_seconds": 90},
+  "common": {
+    "question_protocol": "frozen prompt or rule rendered patient-visible turns",
+    "opening": "one validated patient opening per case and repeat",
+    "capture": "independent frozen capture",
+    "documentation": "same post-interview record generation",
+    "record_scoring": "independent record against that run's frozen capture",
+    "case_grouping": "original recording group or standardized fixture group",
+    "review_status": "development_pending_clinical_review"
+  }
+}

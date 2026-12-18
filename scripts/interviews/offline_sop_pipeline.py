@@ -628,7 +628,8 @@ def cmd_approve_transcript(args: argparse.Namespace) -> None:
     print(f"{args.demo_id} 转写校对已确认，审核人={args.reviewer}")
 
 
-def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int) -> Any:
+def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int, *,
+               usage_observer=None, seed: int | None = None) -> Any:
     if not model.strip():
         raise PipelineError("--model 不能为空")
     parsed = urllib.parse.urlparse(base_url)
@@ -653,15 +654,20 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
     if parsed.scheme != "http" or not is_loopback:
         raise PipelineError("为防止上传病患语料，LLM 地址只允许 http://localhost、127.0.0.1 或 [::1] 的本机服务。")
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    payload = json.dumps({
+    payload = {
         "model": model,
         "messages": messages,
         "temperature": 0.1,
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "chat_template_kwargs": {"enable_thinking": False},
-    }).encode("utf-8")
-    request = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    }
+    if seed is not None:
+        payload["seed"] = seed
+    request = urllib.request.Request(
+        endpoint, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
     try:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
@@ -670,6 +676,8 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(request, timeout=timeout) as response:
             body = json.loads(response.read().decode("utf-8"))
+        if usage_observer is not None:
+            usage_observer(body.get("usage"))
         choice = body["choices"][0]
         content = choice["message"].get("content")
     except urllib.error.HTTPError as exc:

@@ -1,5 +1,55 @@
 # SOP V2 实施状态
 
+## 四组核心实验
+
+| 状态 | 内容 |
+| --- | --- |
+| 已实现 | M0 最小问诊提示、M1 字段和通用策略、M2 冻结 Qwen 文字流程、M3 基于原步骤和状态的确定性执行。四组共用一次开场，随后各自产生问答。记录生成在结束后执行，采集与记录独立评分。 |
+| 已测试 | 锁定实际 Qwen 文件和 16 字段。全源映射在无澄清触发时走 17 个提问回合，全部触发时走 25 个，均包含末尾核对。四组集成测试使用模拟模型响应，验证同一开场、M0 提示隔离、独立评分、成本统计和中断续跑。 |
+| 基线与科研解释 | 旧配对结果照常使用原评分协议。新对照统一独立评分，单列 M1−M0、M2−M1、M3−M2 和 M3−M0。M3 的源顺序、条件谓词与停止交接是组合干预。 |
+| 服务器待验证 | 在原 11 例已冻结的病例包中优先试跑 011、004。真实模型输出、逐轮失败候选、累计曲线和四组差值都待服务器产物。 |
+| 医护待审核 | 语义可用性、事实粒度、关键事实、充分回答和必要补问。当前结构与合成测试属于工程验证。 |
+
+### 服务器试跑四组
+
+使用授权服务器上的原数据目录。先查看已有运行，再核验冻结映射。将 `MODEL_REVISION` 设置为实际权重和推理服务版本记录。
+
+```bash
+root=/data/code/WoundCareAI
+git -C "$root" fetch origin codex/wound-sop-research-v2
+git -C "$root" worktree list
+checkout=$(mktemp -d /tmp/woundcare-sop-core.XXXXXX)
+git -C "$root" worktree add --detach "$checkout/code" FETCH_HEAD
+git -C "$checkout/code" log -1 --oneline
+py=/data/conda_envs/envs/wound-asr/bin/python
+base="$root/data/processed/interviews/sop_evaluation"
+source="$root/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+history="$base/20261210-20261216-pair-v1"
+study="$checkout/code/scripts/interviews/sop_core_study.py"
+out="$base/core-four-arm-smoke-$(date +%Y%m%d-%H%M%S)"
+find "$base" -maxdepth 2 -name report.md -path '*core-four-arm*' -print
+"$py" "$study" map --comparison-dir "$source" --out "$checkout/qwen-mapping.json"
+```
+
+默认选取 011 和 004。程序核对原运行的病例包哈希，复用原两组保存的参照。若病例包放在评估目录外，可加 `--case-packet` 指向原文件。当前默认预算为 25 个患者可见提问回合，兼容源 SOP 全部 8 项条件触发和一次收尾核对。各组均按同一预算运行。
+
+```bash
+"$py" "$study" run --comparison-dir "$source" --original-run-dir "$history" \
+  --model-revision "${MODEL_REVISION:?请先设置实际模型部署版本}" --out "$out"
+cat "$out/report.md"
+```
+
+输出中的 `m0_doctor_prompt.txt` 为实际 M0 模板，`knowledge_consistency.json` 记录两组共享知识哈希和执行语义，`sop_mapping.json` 保存各问句映射。 `report.json` 含逐问题、逐事实候选和四组配对统计，`cumulative_capture.csv` 提供累计曲线数据。曲线按评分首次引用话轮定位。共享开场调用单列，后端未返回的 token 用量保留为空。原话轮、结构化终稿和语义证据保存在服务器权限受控的 `review/`。
+
+中断时使用相同参数和输出目录加 `--resume`。核对试跑报告、运行失败和病例分析后，执行全批。入口核验来源和相同运行配置，试跑中至少须有一例同轮四组完成独立采集与记录评分。输出保留计划场次和缺失原因。
+
+```bash
+full="$base/core-four-arm-full-$(date +%Y%m%d-%H%M%S)"
+"$py" "$study" run --comparison-dir "$source" --original-run-dir "$history" \
+  --model-revision "${MODEL_REVISION:?请先设置实际模型部署版本}" \
+  --all-cases --accepted-smoke-report "$out/report.json" --out "$full"
+```
+
 ## 核心方法开发
 
 | 模块 | 实施和验证状态 |
