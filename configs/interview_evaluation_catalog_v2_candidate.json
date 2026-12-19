@@ -1,0 +1,593 @@
+{
+  "schema": "interview-evaluation-catalog/v2-candidate",
+  "version": "2.0.0-candidate.1",
+  "status": "pending_clinical_review",
+  "targets": [
+    {
+      "evaluation_id": "visit.purpose",
+      "concept_id": "visit.purpose",
+      "definition": "本次就诊目的",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "purpose",
+          "definition": "来诊主要事项",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "purpose": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的来诊主要事项。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的来诊主要事项。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.location",
+      "concept_id": "wound.location",
+      "definition": "当前目标伤口的部位",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "site",
+          "definition": "身体部位",
+          "requires_present_reference": false
+        },
+        {
+          "id": "laterality",
+          "definition": "适用时的侧别",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "site": 1,
+        "laterality": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的身体部位。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的身体部位。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.onset",
+      "concept_id": "wound.onset",
+      "definition": "伤口首次发生或发现时间",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "onset",
+          "definition": "首次发生或发现的时间",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "onset": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的首次发生或发现的时间。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的首次发生或发现的时间。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.cause",
+      "concept_id": "wound.cause",
+      "definition": "受访者报告的伤口成因",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "cause",
+          "definition": "可能的发生经过或原因",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "cause": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的可能的发生经过或原因。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的可能的发生经过或原因。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.change",
+      "concept_id": "wound.change",
+      "definition": "伤口近期是否变化及变化内容",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "presence",
+          "definition": "是否变化",
+          "requires_present_reference": false
+        },
+        {
+          "id": "detail",
+          "definition": "变化内容或趋势",
+          "requires_present_reference": true
+        }
+      ],
+      "component_weights": {
+        "presence": 1,
+        "detail": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的是否变化。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的是否变化。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.pain",
+      "concept_id": "wound.pain",
+      "definition": "目标伤口的疼痛自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "presence",
+          "definition": "疼痛存在性",
+          "requires_present_reference": false
+        },
+        {
+          "id": "timing_or_trigger",
+          "definition": "疼痛时机或诱发因素",
+          "requires_present_reference": true
+        },
+        {
+          "id": "intensity",
+          "definition": "疼痛程度",
+          "requires_present_reference": true
+        }
+      ],
+      "component_weights": {
+        "presence": 1,
+        "timing_or_trigger": 1,
+        "intensity": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的疼痛存在性。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的疼痛存在性。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.exudate",
+      "concept_id": "wound.exudate",
+      "definition": "目标伤口的渗液自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "presence",
+          "definition": "渗液存在性",
+          "requires_present_reference": false
+        },
+        {
+          "id": "detail",
+          "definition": "渗液特征",
+          "requires_present_reference": true
+        }
+      ],
+      "component_weights": {
+        "presence": 1,
+        "detail": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的渗液存在性。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的渗液存在性。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "wound.odor",
+      "concept_id": "wound.odor",
+      "definition": "目标伤口的气味自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "presence",
+          "definition": "气味存在性",
+          "requires_present_reference": false
+        },
+        {
+          "id": "detail",
+          "definition": "气味描述",
+          "requires_present_reference": true
+        }
+      ],
+      "component_weights": {
+        "presence": 1,
+        "detail": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的气味存在性。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的气味存在性。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "history.diabetes",
+      "concept_id": "history.diabetes",
+      "definition": "糖尿病史自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "history",
+          "definition": "是否有糖尿病史",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "history": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的是否有糖尿病史。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的是否有糖尿病史。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "history.hypertension",
+      "concept_id": "history.hypertension",
+      "definition": "高血压史自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "history",
+          "definition": "是否有高血压史",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "history": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的是否有高血压史。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的是否有高血压史。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "history.allergies",
+      "concept_id": "history.allergies",
+      "definition": "过敏史自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "presence",
+          "definition": "是否有过敏经历",
+          "requires_present_reference": false
+        },
+        {
+          "id": "agent",
+          "definition": "报告的过敏对象",
+          "requires_present_reference": true
+        }
+      ],
+      "component_weights": {
+        "presence": 1,
+        "agent": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的是否有过敏经历。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的是否有过敏经历。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "medication.current",
+      "concept_id": "medication.current",
+      "definition": "当前用药自述",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "medication",
+          "definition": "当前用药情况",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "medication": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的当前用药情况。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的当前用药情况。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "care.current_treatment",
+      "concept_id": "care.current_treatment",
+      "definition": "目前或已经实施的伤口处理",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "treatment",
+          "definition": "实际伤口处理方式",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "treatment": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的实际伤口处理方式。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的实际伤口处理方式。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "care.dressing_change",
+      "concept_id": "care.dressing_change",
+      "definition": "换药经历与安排",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "dressing",
+          "definition": "与目标时段相符的换药经历或安排",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "dressing": 1
+      },
+      "subject_scope": "wound",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的与目标时段相符的换药经历或安排。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的与目标时段相符的换药经历或安排。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "care.support",
+      "concept_id": "care.support",
+      "definition": "居家照护支持",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "support",
+          "definition": "是否有照护人员或资源",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "support": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的是否有照护人员或资源。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的是否有照护人员或资源。"
+      ],
+      "review_status": "pending_clinical_review"
+    },
+    {
+      "evaluation_id": "patient.goal",
+      "concept_id": "patient.goal",
+      "definition": "患者最关注或希望改善的事项",
+      "applicability": "开发病例可评参照支持同字段目标范围，病例级适用性待专家冻结；症状细节仅在可评参照确立存在性时纳入默认目标。",
+      "components": [
+        {
+          "id": "goal",
+          "definition": "目标或期望",
+          "requires_present_reference": false
+        }
+      ],
+      "component_weights": {
+        "goal": 1
+      },
+      "subject_scope": "patient",
+      "temporal_scope": [
+        "past",
+        "current",
+        "planned",
+        "unspecified"
+      ],
+      "full_coverage_criteria": "所有适用属性均被实际向患者询问，且对象与时间范围一致。",
+      "partial_coverage_criteria": "至少一个适用属性由可见问句明确询问。跨轮次按属性去重。",
+      "reuse_criteria": "此前的可用资料或患者披露支持同一对象、时段及全部适用属性，且医生有明确复用或处理行为。",
+      "clarification_criteria": "此前回答出现明确缺口或歧义，针对可询问的适用属性澄清；需盲审临床必要性。",
+      "positive_examples": [
+        "患者回答不清楚，但医生明确询问了同一对象的目标或期望。"
+      ],
+      "negative_examples": [
+        "医生仅询问另一个伤口或不同时间范围的目标或期望。"
+      ],
+      "review_status": "pending_clinical_review"
+    }
+  ]
+}

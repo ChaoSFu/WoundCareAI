@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Freeze, replay or run the six-arm wound interview mechanism study."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.interviews.offline_sop_pipeline import PipelineError, digest_file, local_chat, secure_write, write_json
+from scripts.interviews.sop_clinical_field_catalog import build_frozen_field_catalog
+from scripts.interviews.sop_core_dialogue import doctor_chart_view, prepare_patient, public_initial_chart
+from scripts.interviews.sop_core_executable import map_qwen_static, run_qwen_executable, run_qwen_static
+from scripts.interviews.sop_core_study import (
+    PHASE_ERRORS, SCHEMA as LEGACY_SCHEMA, _digest, _judge_config, _order, core_code_hashes,
+    generate_terminal_record, load_source, select_cases,
+)
+from scripts.interviews.sop_dialogue_evaluation import DEFAULT_URL
+from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
+from scripts.interviews.sop_independent_scoring import score_capture, score_record
+from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, replay_observed
+from scripts.interviews.sop_mechanism_v2_coverage import REFERENCE_SCHEMA, freeze_reference, score_questions
+from scripts.interviews.sop_mechanism_v2_policy import ARMS, PROMPT_ARMS, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_report import write_report
+from src.perception.segmentation.interview_simulation_state import session_write_lock
+
+
+SCHEMA = "wound-sop-mechanism-study/v2"
+PILOT = ("demo_002_e001", "demo_004_e001", "demo_010_e001", "demo_011_e001")
+CATALOG = ROOT / "configs/interview_evaluation_catalog_v2_candidate.json"
+ROLES = {
+    "opening": ("patient", 900), "patient": ("patient", 900), "doctor": ("doctor", 1800),
+    "extractor": ("doctor", 3000), "record": ("doctor", 1800),
+    "repeat_guard": ("judge", 900), "coverage_judge": ("judge", 2000), "behavior_judge": ("judge", 8500),
+    "patient_judge": ("judge", 6500), "observed_extractor": ("judge", 4000),
+    "capture_judge": ("judge", 9000), "record_judge": ("judge", 9000),
+}
+
+
+class Calls:
+    def __init__(self, setup: dict, seed: int):
+        self.setup, self.seed, self.rows = setup, seed, []
+
+    def chat(self, role: str):
+        service, tokens = ROLES[role]
+
+        def call(messages):
+            entry = {"role": role, "usage": None, "status": "failed"}
+            self.rows.append(entry)
+            start = monotonic()
+            try:
+                output = local_chat(
+                    self.setup["endpoints"][service], self.setup["models"][service], messages, self.setup["timeout_seconds"],
+                    tokens, seed=self.seed,
+                    usage_observer=lambda usage: entry.update(usage=usage if isinstance(usage, dict) else None),
+                )
+                entry["status"] = "returned"
+                return output
+            finally:
+                entry["elapsed_seconds"] = round(monotonic() - start, 3)
+        return call
+
+
+def _checkpoint(path: Path, identity: dict, generate) -> tuple[dict, str]:
+    if path.is_file():
+        saved, sha = read_frozen(path)
+        if saved.get("identity") != identity or saved.get("value_sha256") != _digest(saved["value"]):
+            raise ValueError("检查点校验失败。")
+        return saved["value"], sha
+    value = generate()
+    write_json(path, {"identity": identity, "value": value, "value_sha256": _digest(value)})
+    return value, digest_file(path)
+
+
+def _provenance() -> dict:
+    dirty = False
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True))
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+    files = sorted(Path(__file__).parent.glob("sop_mechanism_v2*.py"))
+    files += [Path(__file__).with_name(file) for file in ("sop_clinical_fact_ledger.py", "sop_clinical_record_methods.py",
+                                                         "sop_clinical_field_catalog.py")]
+    return {"git_commit": commit, "working_tree_dirty": dirty,
+            "code_sha256": core_code_hashes() | {path.name: digest_file(path) for path in files}}
+
+
+def _setup(args: argparse.Namespace) -> dict:
+    revision = (args.model_revision or "").strip()
+    if not revision:
+        raise ValueError("须登记本机模型部署版本。")
+    endpoint = args.llm_base_url or os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL
+    if args.timeout <= 0:
+        raise ValueError("模型超时须为正整数。")
+    return {
+        "max_questions": 25, "seed": 20261216, "repeats": 1, "max_corrections": 3,
+        "model_revision": revision, "sampling": {"temperature": 0.1, "paired_provider_seed": True},
+        "timeout_seconds": args.timeout, "models": {key: getattr(args, f"{key}_model") for key in ("doctor", "patient", "judge")},
+        "endpoints": dict.fromkeys(("doctor", "patient", "judge"), endpoint),
+        "max_tokens": {role: spec[1] for role, spec in ROLES.items()},
+    }
+
+
+def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dict, calls: Calls) -> dict:
+    started = monotonic()
+    setup = calls.setup
+    chart = public_initial_chart(case)
+    patient = prepare_patient(case, calls.chat("patient"))
+    if arm == "M3":
+        dialogue = run_qwen_executable(mapping, labels, doctor_chart_view(chart), calls.chat("extractor"), patient.reply,
+                                      opening=opening, max_questions=setup["max_questions"])
+    elif arm == "M3_static":
+        dialogue = run_qwen_static(map_qwen_static(mapping), labels, doctor_chart_view(chart), patient.reply,
+                                  opening=opening, max_questions=setup["max_questions"])
+    else:
+        dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
+                              patient.reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
+                              corrections=setup["max_corrections"])
+    dialogue["initial_chart"] = chart
+    dialogue["actor_flags"] = patient.flags
+    question_seconds = round(monotonic() - started, 3)
+    capture, record, final = None, None, None
+    errors = {}
+    try:
+        capture = score_capture(case, dialogue, calls.chat("capture_judge"), judge_model=setup["models"]["judge"],
+                                judge_configuration=_judge_config(setup, "capture_judge"))
+    except PHASE_ERRORS as exc:
+        errors["capture_scoring"] = type(exc).__name__
+    try:
+        record, _ = generate_terminal_record(dialogue, labels, calls.chat("record"))
+    except PHASE_ERRORS as exc:
+        errors["record_generation"] = type(exc).__name__
+    if capture is not None and record is not None:
+        try:
+            final = score_record(case, dialogue, record, capture, calls.chat("record_judge"),
+                                 judge_model=setup["models"]["judge"], judge_configuration=_judge_config(setup, "record_judge"))
+        except PHASE_ERRORS as exc:
+            errors["record_scoring"] = type(exc).__name__
+    return {"case_id": case["case_id"], "reference_facts": case["facts"], "arm": arm, "dialogue": dialogue,
+            "capture": capture, "doctor_record": record, "record_score": final, "phase_errors": errors,
+            "runtime_metrics": {"model_calls_detail": calls.rows, "elapsed_question_phase": question_seconds,
+                                "elapsed_seconds": round(monotonic() - started, 3)}}
+
+
+def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, calls: Calls) -> dict:
+    dialogue = record["dialogue"]
+    targets = case_targets["targets"]
+    coverage = score_questions(dialogue["turns"], targets, calls.chat("coverage_judge"))
+    behavior = audit_behavior(dialogue, coverage, targets, calls.chat("behavior_judge"))
+    patient = audit_patient(dialogue, record["reference_facts"], calls.chat("patient_judge"))
+    observed_error = None
+    try:
+        observed = replay_observed(dialogue, atomic_catalog, calls.chat("observed_extractor"))
+    except PHASE_ERRORS as exc:
+        observed, observed_error = [], type(exc).__name__
+    return {"coverage": coverage, "behavior": behavior, "patient": patient, "observed": observed,
+            "observed_error": observed_error, "calls": calls.rows}
+
+
+def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict, evaluation: dict) -> dict:
+    dialogue, runtime = record["dialogue"], record.get("runtime_metrics", {})
+    coverage = evaluation["coverage"]
+    capture = record.get("capture") or {}
+    final = record.get("record_score") or {}
+    calls = runtime.get("model_calls_detail")
+    by_role = Counter(item["role"] for item in calls or [])
+    tokens = [item["usage"].get("total_tokens") if item.get("usage") else None for item in calls or []]
+    primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed" or dialogue["stop_reason"] == "loop_guard")
+    question_count = len(coverage["questions"])
+    progress = dialogue.get("sop_progress_events")
+    return {
+        "scene_key": key, "case_id": scene["case_id"], "group": scene["group"], "repeat": scene["repeat"], "arm": arm,
+        "reference_sha256": case_targets["reference_sha256"], "target_sha256": case_targets["target_sha256"],
+        "status": dialogue["status"], "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue.get("failure_stage"),
+        "program_success_rate": int(dialogue["status"] == "completed"),
+        "abnormal_termination_rate": int(dialogue["status"] == "failed" or dialogue["stop_reason"] == "loop_guard"),
+        "loop_interrupted": dialogue["stop_reason"] == "loop_guard",
+        "progress_nodes_visited": len(progress[-1]["visited_node_ids"]) if progress else None,
+        "progress_nodes_deferred": len(progress[-1]["deferred_node_ids"]) if progress else None,
+        "target_count": coverage["target_count"], "coverage_points": coverage["coverage_points"] if primary else None,
+        "complete_target_count": coverage["complete_target_count"] if primary else None,
+        "prefix_cqcr": coverage["cqcr"] if dialogue["turns"] else None, "cqcr": coverage["cqcr"] if primary else None,
+        "complete_coverage": coverage["complete_coverage"] if primary else None,
+        "coverage_gain_per_question": coverage["coverage_points"] / question_count if
+        primary and coverage["coverage_points"] is not None and question_count else None,
+        "questions": question_count if dialogue["turns"] else None,
+        "correct_capture": capture.get("correct_capture"), "capture_rate": capture.get("capture_rate"),
+        "old_capture_rate": record.get("historic_capture_rate"), "correct_record": final.get("correct_record"),
+        "record_rate": final.get("record_rate"), "evidence_retention": final.get("evidence_retention"),
+        "eligible_facts": sum(fact["scorable"] is True for fact in record["reference_facts"]),
+        "elapsed_seconds": runtime.get("elapsed_seconds"), "model_calls": len(calls) if calls is not None else None,
+        "doctor_calls": by_role["doctor"] if calls is not None else None,
+        "patient_calls": by_role["patient"] if calls is not None else None,
+        "state_extraction_calls": by_role["extractor"] if calls is not None else None,
+        "repeat_guard_calls": by_role["repeat_guard"] if calls is not None else None,
+        "total_tokens": sum(tokens) if calls is not None and all(type(item) is int for item in tokens) else None,
+        "evaluation_model_calls": len(evaluation["calls"]), "scoring_failed_turns": coverage["scoring_failed_turns"],
+        "evaluation_tokens": sum(item["usage"]["total_tokens"] for item in evaluation["calls"])
+        if all(item.get("usage") and type(item["usage"].get("total_tokens")) is int for item in evaluation["calls"])
+        else None,
+        "behavior_status": evaluation["behavior"]["status"], "patient_diagnostics_status": evaluation["patient"]["status"],
+        "observed_replay_error": evaluation["observed_error"],
+        "observed_extraction_issues": sum(item["status"] in {"partial_candidate", "extraction_failed"}
+                                          for item in evaluation["observed"]),
+        **evaluation["behavior"]["measures"],
+    }
+
+
+def _historical(source_dir: Path, target_cases: dict, provenance: dict) -> tuple[list[dict], dict, str]:
+    saved, report_sha = read_frozen(source_dir / "report.json")
+    plan = saved["plan"]
+    if (saved["schema"] != LEGACY_SCHEMA or plan["provenance"]["source_sop_sha256"] != provenance["source_sop_sha256"]
+            or plan["provenance"]["sop_input_sha256"] != provenance["sop_input_sha256"]):
+        raise ValueError("历史运行不匹配冻结实验。")
+    plan_path = source_dir / "run_plan.json"
+    if plan_path.is_file() and read_frozen(plan_path)[0] != plan:
+        raise ValueError("历史计划与报告不一致。")
+    rows = {}
+    for row in saved["runs"]:
+        key = row["case"], row["repeat"], row["arm"]
+        if key in rows:
+            raise ValueError("历史报告有重复场次。")
+        rows[key] = row
+    scenes, checkpoints = [], {}
+    for historical in plan["scenes"]:
+        index, repeat = historical["case"], historical["repeat"]
+        case = plan["cases"][index - 1]
+        case_id = case["case_id"]
+        frozen = target_cases[case_id]
+        if case["source_revision"] != frozen["source_revision"]:
+            raise ValueError("历史病例与冻结适用目标的版本不符。")
+        scenes.append({"case": index, "case_id": case_id, "group": case["group"], **historical})
+        for arm in historical["order"]:
+            key = f"{index:04d}-{repeat:02d}-{arm}"
+            record, sha = read_frozen(source_dir / "review" / f"{key}.json")
+            expected = rows.pop((index, repeat, arm))
+            if (record["case_id"] != case_id or record["seed"] != historical["seed"]
+                    or (record["case"], record["repeat"], record["arm"]) != (index, repeat, arm)
+                    or _digest(record["reference_facts"]) != frozen["reference_sha256"]
+                    or record["dialogue"]["stop_reason"] != expected["stop_reason"]
+                    or record["dialogue"]["status"] != expected["status"]):
+                raise ValueError("历史检查点和报告或参照不一致。")
+            checkpoints[key] = ({**record, "historic_capture_rate": expected.get("measures", {}).get("capture_rate")}, sha)
+    if rows:
+        raise ValueError("原报告有计划外运行。")
+    return scenes, checkpoints, {"historical_report_sha256": report_sha, "historical_interview_setup": plan["setup"],
+                                  "historical_provenance": plan["provenance"]}
+
+
+def _freeze(args, labels: dict, provenance: dict) -> None:
+    cases, case_source = select_cases(args.case_packet, args.original_run_dir, provenance["sop_input_sha256"],
+                                      None, True, [])
+    catalog, catalog_sha = read_frozen(args.catalog)
+    overrides = read_frozen(args.targets_override)[0] if args.targets_override is not None else None
+    data = freeze_reference(cases, catalog, set(labels), overrides=overrides)
+    data.update(provenance, **case_source, catalog_file_sha256=catalog_sha,
+                overrides_sha256=digest_file(args.targets_override) if args.targets_override else None,
+                mode="retrospective_development_targets")
+    with session_write_lock(args.out):
+        if args.out.exists():
+            raise ValueError("冻结目标文件已存在。")
+        write_json(args.out, data)
+    print(args.out)
+
+
+def _destination(out: Path, source: Path | None, project: Path) -> Path:
+    out = out.resolve()
+    research = (project / "data/processed/interviews/sop_evaluation").resolve()
+    if research not in out.parents or (source and source.resolve() in (out, *out.parents)):
+        raise ValueError("输出须在独立的 sop_evaluation 子目录。")
+    return out
+
+
+def _load_or_start(out: Path, plan: dict, frozen: dict, *, resume: bool) -> str:
+    planfile = out / "experiment_plan.json"
+    targets_file = out / "case_evaluation_targets.json"
+    if resume:
+        previous, _ = read_frozen(planfile)
+        if previous != plan or (targets_file.is_file() and read_frozen(targets_file)[0] != frozen):
+            raise ValueError("续跑须使用相同源文件、评价目标和模型设置。")
+    else:
+        if planfile.is_file() or any(path != planfile.with_suffix(".lock") for path in out.iterdir()):
+            raise ValueError("结果目录已存在，请使用新目录或 --resume。")
+        write_json(planfile, plan)
+    if not targets_file.is_file():
+        write_json(targets_file, frozen)
+    if plan["phase"] != "historical-rescore":
+        for arm in PROMPT_ARMS:
+            prompt = out / f"doctor_prompt_{arm}.txt"
+            system = prompt_for(arm) + "\n"
+            if prompt.is_file():
+                if prompt.read_text(encoding="utf-8") != system:
+                    raise ValueError("保存的医生提示词与运行计划实现不符。")
+            else:
+                secure_write(prompt, system)
+    return digest_file(planfile)
+
+
+def _check_pilot(path: Path, plan: dict) -> str:
+    report, revision = read_frozen(path)
+    pilot = report["plan"]
+    expected = {(case, arm) for case in PILOT for arm in ARMS}
+    found = {(row["case_id"], row["arm"]) for row in report["runs"] if row["repeat"] == 1}
+    if (pilot["phase"] != "pilot" or pilot["setup"] != plan["setup"]
+            or pilot["targets_sha256"] != plan["targets_sha256"] or pilot["provenance"] != plan["provenance"]
+            or pilot["arms"] != list(ARMS) or {scene["case_id"] for scene in pilot["scenes"]} != set(PILOT)
+            or len(report["runs"]) != len(expected) or found != expected
+            or any(row["cqcr"] is None or row["patient_diagnostics_status"] != "automatic_candidate"
+                   or row["behavior_status"] != "automatic_candidate" for row in report["runs"])):
+        raise ValueError("完整六组运行须匹配已完成 CQCR 和诊断校验的小规模试跑。")
+    return revision
+
+
+def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -> dict:
+    setup = _setup(args)
+    targets, targets_sha = read_frozen(args.targets)
+    if (targets["schema"] != REFERENCE_SCHEMA or any(targets.get(key) != provenance[key] for key in
+            ("sop_input_sha256", "source_sop_sha256", "m2_m3_shared_knowledge_sha256"))):
+        raise ValueError("病例评价目标版本或 SOP 来源不符。")
+    for frozen in targets["cases"].values():
+        if frozen["target_sha256"] != _digest(frozen["targets"]):
+            raise ValueError("病例目标被改动。")
+    out = _destination(args.out, getattr(args, "source", None), args.project_root)
+    historical = args.command == "replay"
+    checkpoints, by_id = {}, {}
+    case_source = {}
+    if historical:
+        phase = "historical-rescore"
+        scenes, checkpoints, case_source = _historical(args.source, targets["cases"], provenance)
+        arms = list(dict.fromkeys(arm for scene in scenes for arm in scene["order"]))
+        case_source["historical_checkpoints_sha256"] = {key: entry[1] for key, entry in checkpoints.items()}
+    else:
+        phase = args.phase
+        cases, case_source = select_cases(args.case_packet, args.original_run_dir, provenance["sop_input_sha256"],
+                                          list(PILOT), phase == "full", [])
+        if any(case_source[key] != targets[key] for key in ("case_packet_sha256", "source_run_plan_sha256")):
+            raise ValueError("当前病例包与冻结目标来源不一致。")
+        by_id = {case["case_id"]: case for case in cases}
+        if phase == "full" and len(cases) != 11:
+            raise ValueError("本轮完整开发计划固定为已登记的 11 例。")
+        scenes = []
+        for index, case in enumerate(cases, 1):
+            case_id = case["case_id"]
+            if _digest(case["facts"]) != targets["cases"][case_id]["reference_sha256"]:
+                raise ValueError("实跑参照事实和评价目标的参照版本不一致。")
+            scenes.append({"case": index, "case_id": case_id, "repeat": 1,
+                           "group": case.get("group_id") or case.get("demo_id") or case_id,
+                           "order": _order(setup["seed"], index, 1, ARMS),
+                           "seed": random.Random(f"{setup['seed']}:{case_id}:1").randrange(2**31)})
+        arms = list(ARMS)
+    plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
+            "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
+            "scenes": scenes, "arms": arms}
+    if phase == "full":
+        if args.accepted_pilot is None:
+            raise ValueError("完整实验需要 --accepted-pilot。")
+        plan["accepted_pilot_sha256"] = _check_pilot(args.accepted_pilot, plan)
+    atomic_catalog = build_frozen_field_catalog(source, provenance)
+    rows, processed = [], {}
+    planfile = out / "experiment_plan.json"
+    with session_write_lock(planfile):
+        plan_sha = _load_or_start(out, plan, targets, resume=args.resume)
+        references = {record["case_id"]: record["reference_facts"] for record, _ in checkpoints.values()} if historical else {
+            case_id: case["facts"] for case_id, case in by_id.items()
+        }
+        _, reference_ledger_sha = _checkpoint(
+            out / "reference_fact_ledger.json", {"plan_sha256": plan_sha, "targets_sha256": targets_sha},
+            lambda: {case_id: {"facts": facts, **targets["cases"][case_id]} for case_id, facts in references.items()},
+        )
+        shared_openings = []
+        for scene in scenes:
+            case_id, seed = scene["case_id"], scene["seed"]
+            frozen = targets["cases"][case_id]
+            prefix = f"{scene['case']:04d}-{scene['repeat']:02d}"
+            shared, opening_sha = {}, None
+            if not historical:
+                def generate_opening():
+                    calls = Calls(setup, seed)
+                    patient = prepare_patient(by_id[case_id], calls.chat("opening"))
+                    try:
+                        return {"opening": patient.opening(), "calls": calls.rows}
+                    except PHASE_ERRORS as exc:
+                        return {"error": type(exc).__name__, "calls": calls.rows}
+
+                shared, opening_sha = _checkpoint(out / "openings" / f"{prefix}.json",
+                                                    {"plan_sha256": plan_sha, "case_id": case_id, "seed": seed}, generate_opening)
+                shared_openings.append({"case_id": case_id, "opening_sha256": opening_sha, "calls": shared["calls"]})
+            for arm in scene["order"]:
+                key = f"{prefix}-{arm}"
+                if historical:
+                    record, source_sha = checkpoints[key]
+                else:
+                    def generate_scene():
+                        if "opening" in shared:
+                            return _build_scene(by_id[case_id], arm, shared["opening"], mapping, labels, Calls(setup, seed))
+                        return {"case_id": case_id, "arm": arm, "reference_facts": by_id[case_id]["facts"],
+                                "dialogue": {"turns": [], "status": "failed", "stop_reason": "opening_failed",
+                                             "failure_stage": "opening"}, "phase_errors": {"opening": shared["error"]}}
+
+                    record, source_sha = _checkpoint(out / "review" / f"{key}.json",
+                                                     {"plan_sha256": plan_sha, "opening_sha256": opening_sha, "scene_key": key},
+                                                     generate_scene)
+                evaluation, _ = _checkpoint(
+                    out / "evaluation" / f"{key}.json",
+                    {"source_sha256": source_sha, "plan_sha256": plan_sha, "target_sha256": frozen["target_sha256"]},
+                    lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed)),
+                )
+                row = _shape_row(record, scene, arm, key, frozen, evaluation)
+                processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
+                rows.append(row)
+                print(f"{case_id} · {arm} · {row['status']} · CQCR {row['cqcr']}", flush=True)
+        write_json(out / "evaluation_manifest.json", {
+            "schema": SCHEMA, "experiment_plan_sha256": plan_sha, "frozen_targets_sha256": targets_sha,
+            "reference_fact_ledger_sha256": reference_ledger_sha,
+            "shared_openings": shared_openings, "clinical_review_status": "pending_clinical_review",
+            "statistics_include_historical_as_independent_cases": False,
+        })
+        return write_report(out, rows, processed, plan)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    freeze, replay, run = [sub.add_parser(command) for command in ("freeze", "replay", "run")]
+    for command in (freeze, replay, run):
+        command.add_argument("--comparison-dir", type=Path, default=DEFAULT_COMPARISON)
+        command.add_argument("--out", type=Path, required=True)
+        command.add_argument("--project-root", type=Path, default=ROOT)
+    for command in (freeze, run):
+        command.add_argument("--original-run-dir", type=Path, required=True)
+        command.add_argument("--case-packet", type=Path)
+    freeze.add_argument("--catalog", type=Path, default=CATALOG)
+    freeze.add_argument("--targets-override", type=Path)
+    replay.add_argument("--source", type=Path, required=True)
+    run.add_argument("--phase", choices=("pilot", "full"), required=True)
+    run.add_argument("--accepted-pilot", type=Path)
+    for command in (replay, run):
+        command.add_argument("--targets", type=Path, required=True)
+        command.add_argument("--model-revision", required=True)
+        command.add_argument("--llm-base-url")
+        command.add_argument("--timeout", type=int, default=240)
+        command.add_argument("--resume", action="store_true")
+        for role in ("doctor", "patient", "judge"):
+            command.add_argument(f"--{role}-model", default="qwen-vl-wound")
+    args = parser.parse_args()
+    try:
+        source, mapping, provenance = load_source(args.comparison_dir)
+        labels = {field["id"]: field["label"] for field in source["fields"]}
+        if args.command == "freeze":
+            args.out = _destination(args.out, args.original_run_dir, args.project_root)
+            _freeze(args, labels, provenance)
+        else:
+            execute(args, source, mapping, provenance, labels)
+            print(args.out / "report.md")
+    except PHASE_ERRORS as exc:
+        parser.exit(1, f"问诊机制 V2 · {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

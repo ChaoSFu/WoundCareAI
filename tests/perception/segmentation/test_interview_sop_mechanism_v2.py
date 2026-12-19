@@ -1,0 +1,291 @@
+"""Synthetic checks for the six-arm run, independent CQCR and state replay."""
+
+import json
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from scripts.interviews import sop_mechanism_v2 as study
+from scripts.interviews.offline_sop_pipeline import write_json
+from scripts.interviews.sop_clinical_field_catalog import build_frozen_field_catalog
+from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop
+from scripts.interviews.sop_dialogue_runtime import PATIENT_SYSTEM
+from scripts.interviews.sop_mechanism_v2_audit import BEHAVIOR_JUDGE, PATIENT_JUDGE, replay_observed
+from scripts.interviews.sop_mechanism_v2_coverage import CATALOG_SCHEMA, QUESTION_JUDGE, freeze_reference, score_questions
+from scripts.interviews.sop_mechanism_v2_policy import ARMS, SEMANTIC_GATE, prompt_for, run_policy
+
+
+FIELD = "wound.pain"
+SOURCE = {"fields": [{"id": FIELD, "label": "疼痛"}], "required_fields": [FIELD], "optional_fields": [],
+          "modules": [{"module_id": "symptom", "concept_ids": [FIELD]}]}
+PROVENANCE = {"sop_input_sha256": "a" * 64, "source_sop_sha256": FROZEN_QWEN_SHA256,
+              "m2_m3_shared_knowledge_sha256": "b" * 64}
+LABELS = {FIELD: "疼痛"}
+DRAFT = {
+    "schema": "sop-comparison/v1",
+    "steps": [{"id": "pain", "kind": "collect", "module": "symptom", "captures": "记录疼痛。",
+               "prompts": {FIELD: "这处伤口疼吗？"}, "when": [], "reuse_confirmed": False}],
+    "closing": {"summary_prompt": "还有什么要补充吗？", "complete": "谢谢。",
+                "unresolved": "待核对：{{missing_fields}}。"},
+}
+OPENING = {"text": "您好。", "disclosures": []}
+PRIVATE_VALUE = "合成参照答案，只供评分"
+CASE_SOURCE = {"case_packet_sha256": "c" * 64, "source_run_plan_sha256": "d" * 64}
+CATALOG = {
+    "schema": CATALOG_SCHEMA, "status": "pending_clinical_review", "version": "synthetic",
+    "targets": [{
+        "evaluation_id": FIELD, "concept_id": FIELD, "definition": "疼痛", "subject_scope": "wound",
+        "temporal_scope": ["current", "past"], "review_status": "pending_clinical_review",
+        "components": [{"id": component} for component in ("presence", "trigger", "intensity")],
+        "component_weights": dict.fromkeys(("presence", "trigger", "intensity"), 1),
+        "reuse_criteria": "证据", "clarification_criteria": "缺口",
+    }],
+}
+
+
+def case_for(case_id):
+    return {"case_id": case_id, "source_revision": f"{case_id}-v1", "facts": [
+        {"id": "private_fact", "field": FIELD, "state": "present", "scope": "current",
+         "temporal_status": "current", "scorable": True, "value": PRIVATE_VALUE, "disclosure": "on_request"},
+    ]}
+
+
+def payload(messages):
+    return json.loads(messages[1]["content"])
+
+
+def doctor(turn, text):
+    return {"turn_id": turn, "role": "doctor", "action": "ask", "text": text}
+
+
+def patient(turn, text):
+    return {"turn_id": turn, "role": "patient", "action": "reply", "text": text}
+
+
+def judge_answer(received, components):
+    return {"questions": [{
+        "turn_id": row["turn_id"], "matches": [
+            {"target_id": target, "component_id": component, "evidence": row["text"], "scope": scope}
+            for target, component, scope in components.get(row["turn_id"], [])
+        ],
+    } for row in received["questions"]]}
+
+
+class MechanismV2Test(unittest.TestCase):
+    def setUp(self):
+        self.mapping = map_qwen_sop(DRAFT, SOURCE, FROZEN_QWEN_SHA256)
+        self.case = case_for("demo_002_e001")
+        self.frozen = freeze_reference([self.case], CATALOG, set(LABELS))
+        self.targets = self.frozen["cases"][self.case["case_id"]]["targets"]
+
+    def test_cqcr_is_doctor_only_fractional_scope_aware_and_cumulative(self):
+        first = [doctor("T002", "这处伤口疼吗？"), patient("T003", "合成正确回答"),
+                 doctor("T004", "有多疼？"), doctor("T005", "疼吗？"), doctor("T006", "另一处伤口何时疼？"),
+                 doctor("T007", "上个月何时疼？")]
+        second = [{**item, "text": "拒绝或答错"} if item["role"] == "patient" else item for item in first]
+        judge = Mock(side_effect=lambda messages: judge_answer(payload(messages), {
+            "T002": [("E001", "presence", "matched")], "T004": [("E001", "intensity", "matched")],
+            "T005": [("E001", "presence", "matched")], "T006": [("E001", "trigger", "wrong_scope")],
+            "T007": [("E001", "trigger", "scope_unclear")],
+        }))
+        original = score_questions(first, self.targets, judge)
+        alternative = score_questions(second, self.targets, judge)
+        self.assertEqual(original, alternative)
+        self.assertEqual(judge.call_args_list[:5], judge.call_args_list[5:])
+        self.assertNotIn("另一处伤口何时疼？", json.dumps(judge.call_args_list[0].args, ensure_ascii=False))
+        self.assertNotIn("合成正确回答", json.dumps(judge.call_args.args, ensure_ascii=False))
+        self.assertAlmostEqual(original["cqcr"], 2 / 3)
+        self.assertEqual(original["complete_coverage"], 0)
+        self.assertEqual(original["questions"][2]["new_coverage_points"], 0)
+        self.assertEqual(original["components"]["E001"]["presence"], ["T002", "T005"])
+        failed = score_questions(first, self.targets, Mock(return_value={"questions": []}))
+        self.assertIsNone(failed["cqcr"])
+        self.assertEqual(len(failed["scoring_failed_turns"]), 5)
+        self.assertEqual(score_questions([], self.targets, Mock())["cqcr"], 0)
+
+    def test_reference_does_not_collapse_other_wounds_or_pass_answers_into_targets(self):
+        overrides = {self.case["case_id"]: [
+            {"evaluation_id": FIELD, "scope": scope, "period": period, "subject_label": label,
+             "component_ids": ["presence"]}
+            for scope, period, label in (("current", "current", "左侧伤口"), ("other_wound", "past", "右侧伤口"))
+        ]}
+        frozen = freeze_reference([self.case], CATALOG, set(LABELS), overrides=overrides)
+        targets = frozen["cases"][self.case["case_id"]]["targets"]
+        self.assertNotIn(PRIVATE_VALUE, json.dumps(frozen, ensure_ascii=False))
+        self.assertEqual([item["period"] for item in targets], ["current", "past"])
+        result = score_questions([doctor("T002", "以前右侧伤口疼过吗？")], targets, Mock(
+            side_effect=lambda messages: judge_answer(payload(messages), {"T002": [("E002", "presence", "matched")]}),
+        ))
+        self.assertEqual(result["cqcr"], .5)
+
+    def test_repeat_constraint_and_arm_specific_payloads(self):
+        asks = [{"action": "ask", "text": text} for text in ("会疼吗？", "是不是会疼？", "现在具体多疼？",
+                                                           "疼痛程度能确认吗？", "同一处到底多疼？")]
+        guard = Mock(side_effect=[
+            {"relation": "repeat", "related_turn_ids": ["T002"], "reason": "same_intent"},
+            {"relation": "clarify", "related_turn_ids": ["T002"], "reason": "missing_detail"},
+            {"relation": "clarify", "related_turn_ids": ["T002"], "reason": "missing_detail"},
+            {"relation": "repeat", "related_turn_ids": ["T004"], "reason": "same_intent"},
+        ])
+        chat = Mock(side_effect=asks)
+        reply = Mock(return_value={"text": "不确定。", "disclosures": []})
+        outcome = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, chat, reply, guard, corrections=1)
+        self.assertEqual(outcome["stop_reason"], "loop_guard")
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(reply.call_count, 2)
+        diagnostics = outcome["doctor_diagnostics"]
+        self.assertEqual([item["status"] for item in diagnostics], ["accepted", "rejected", "accepted", "rejected", "rejected"])
+        self.assertTrue(all(not {"fields", "sop", "sop_progress"} & payload(call.args[0]).keys()
+                            for call in chat.call_args_list))
+        ending = {"action": "finish", "text": "谢谢。"}
+        for arm, mode_fields in (("M1", {"fields"}), ("M2-R", {"fields", "sop"}),
+                                 ("M2-P", {"fields", "sop", "sop_progress"})):
+            candidate = {"action": "ask", "text": "您刚才说的是这处伤口吗？"}
+            if arm == "M2-P":
+                candidate |= {"node_id": "pain", "defer_node_ids": []}
+            finish = {**ending, "node_id": None, "defer_node_ids": ["pain"]} if arm == "M2-P" else ending
+            instance = Mock(side_effect=[candidate, finish])
+            run = run_policy(arm, LABELS, self.mapping["knowledge"], [], OPENING, instance, reply, Mock())
+            info = payload(instance.call_args.args[0])
+            self.assertEqual(mode_fields, info.keys() - {"dialogue", "remaining_questions"})
+            self.assertNotIn("clinical_state", info)
+            if arm == "M2-P":
+                self.assertEqual(info["sop_progress"]["visited_node_ids"], ["pain"])
+                self.assertEqual(run["sop_progress_events"][-1]["deferred_node_ids"], ["pain"])
+
+    def test_same_wording_needs_visible_scope_switch_to_ask_again(self):
+        from scripts.interviews.sop_mechanism_v2_policy import RepeatGuard
+
+        turns = [doctor("T002", "这里疼吗？"), patient("T003", "现在我说的是右脚另一处伤口。")]
+        new = {"relation": "new", "reason": "distinct", "related_turn_ids": []}
+        unsupported = RepeatGuard(Mock(return_value=new))
+        self.assertEqual(unsupported.evaluate("这里疼吗？", turns)["reason"], "exact_match")
+        grounded = RepeatGuard(Mock(return_value={**new, "scope_evidence": {
+            "turn_id": "T003", "quote": "右脚另一处伤口",
+        }}))
+        self.assertEqual(grounded.evaluate("这里疼吗？", turns)["relation"], "new")
+
+    def test_observed_facts_preserve_both_claims_and_only_use_visible_sources(self):
+        ledger_catalog = build_frozen_field_catalog(SOURCE, PROVENANCE)
+        dialogue = {"turns": [patient("T001", "疼。"), doctor("T002", "再核对一下疼痛？"), patient("T003", "不疼。")]}
+
+        def extract(messages):
+            data = payload(messages)
+            [row] = data["patient_turns"]
+            ident, phrase = row["turn_id"], row["text"]
+            self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
+            return {"facts": [{
+                "concept_id": FIELD, "subfield_id": None, "subject_type": "wound", "subject_id": "wound_current",
+                "assertion": "present" if ident == "T001" else "absent", "temporal_status": "current",
+                "event_time": None, "value": "疼痛" if ident == "T001" else None,
+                "evidence_refs": [{"source_type": "patient_turn", "source_id": ident, "quote": phrase}],
+            }]}
+
+        events = replay_observed(dialogue, ledger_catalog, extract)
+        self.assertEqual(len(events[0]["snapshot"]["facts"]), 1)
+        fact_a, fact_b = events[2]["snapshot"]["facts"]
+        self.assertEqual(fact_a["conflict_fact_ids"], [fact_b["fact_id"]])
+        self.assertEqual(fact_b["evidence_refs"][0]["source_id"], "T003")
+        self.assertIsNone(fact_a["superseded_by"])
+
+    def _synthetic_model(self, url, model, messages, timeout, max_tokens, *, usage_observer, seed):
+        system, data = messages[0]["content"], payload(messages)
+        usage_observer({"total_tokens": 10})
+        if system == PATIENT_SYSTEM:
+            self.assertFalse({"arm", "sop", "sop_progress", "targets", "field_definitions"} & data.keys())
+            return OPENING if data["phase"] == "opening" else {"text": "说不准。", "disclosures": []}
+        if system in {prompt_for(arm) for arm in study.PROMPT_ARMS}:
+            self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
+            already_asked = any(item["role"] == "doctor" for item in data["dialogue"])
+            response = {"action": "finish", "text": "谢谢。"} if already_asked else {"action": "ask", "text": "疼吗？"}
+            if "sop_progress" in data:
+                response |= {"node_id": None if already_asked else "pain", "defer_node_ids": []}
+            return response
+        if system == QUESTION_JUDGE:
+            self.assertNotIn("说不准", messages[1]["content"])
+            return judge_answer(data, {"T002": [("E001", "presence", "matched")]})
+        if system == BEHAVIOR_JUDGE:
+            return {"questions": [{"turn_id": row["turn_id"], "grade": "useful"} for row in data["dialogue"]
+                                  if row["action"] == "ask"], "followups": [], "termination": "appropriate",
+                    "handling": [{"target_id": "E001", "status": "untreated", "doctor_turn_id": None,
+                                  "source_id": None, "source_quote": None, "spontaneous_turn_ids": [], "chart_ids": []}]}
+        if system == PATIENT_JUDGE:
+            return {"patients": [{"turn_id": row["turn_id"], "codes": ["ok"], "quote": None}
+                                 for row in data["dialogue"] if row["role"] == "patient"]}
+        if "抽取为待审核原子事实" in system:
+            return {"facts": []}
+        if "只输出 {\"observations\"" in system:
+            self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
+            return {"observations": []}
+        self.fail("unexpected synthetic model phase")
+
+    def test_complete_six_arm_pilot_and_no_model_calls_on_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "data/processed/interviews/sop_evaluation"
+            frozen = base / "frozen.json"
+            cases = [case_for(case_id) for case_id in study.PILOT]
+            write_json(frozen, freeze_reference(cases, CATALOG, set(LABELS)) | PROVENANCE | CASE_SOURCE)
+            args = Namespace(project_root=root, command="run", phase="pilot", out=base / "pilot",
+                             model_revision="test", llm_base_url=None, doctor_model="test", patient_model="test",
+                             judge_model="test", timeout=5, targets=frozen, case_packet=None, original_run_dir=None, resume=False)
+            with (patch.object(study, "select_cases", return_value=(cases, CASE_SOURCE)),
+                  patch.object(study, "local_chat", side_effect=self._synthetic_model) as model,
+                  patch.object(study, "score_capture", return_value={"capture_rate": 0, "correct_capture": 0}),
+                  patch.object(study, "generate_terminal_record", return_value=({"entries": []}, [])),
+                  patch.object(study, "score_record", return_value={"record_rate": 0, "correct_record": 0})):
+                report = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertEqual(set(report["arms"]), set(ARMS))
+                self.assertEqual(len(report["runs"]), 24)
+                self.assertTrue(all(row["cqcr"] == 1 / 3 and row["capture_rate"] == 0 for row in report["runs"]))
+                self.assertEqual(study._check_pilot(args.out / "report.json", report["plan"]),
+                                 study.digest_file(args.out / "report.json"))
+                self.assertEqual(sum(len(scene["calls"]) for scene in json.loads(
+                    (args.out / "evaluation_manifest.json").read_text())["shared_openings"]), 4)
+                self.assertTrue(all(row["state_extraction_calls"] == 0 for row in report["runs"] if row["arm"] != "M3"))
+                jobs = model.call_count
+                args.resume = True
+                self.assertEqual(study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS), report)
+                self.assertEqual(model.call_count, jobs)
+                args.model_revision = "changed"
+                with self.assertRaisesRegex(ValueError, "续跑须使用相同"):
+                    study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+
+    def test_replays_historical_checkpoints_without_changing_source_or_resimulating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "data/processed/interviews/sop_evaluation"
+            source = base / "historical"
+            target = base / "frozen.json"
+            scene = {"case": 1, "repeat": 1, "seed": 3, "order": ["M2"]}
+            plan = {"cases": [{"case_id": self.case["case_id"], "source_revision": self.case["source_revision"],
+                               "group": "fixture"}], "scenes": [scene], "provenance": PROVENANCE, "setup": {}}
+            payload = {"case": 1, "repeat": 1, "arm": "M2", "status": "completed", "stop_reason": "loop_guard",
+                       "measures": {"capture_rate": .5}}
+            checkpoint = {"case": 1, "repeat": 1, "arm": "M2", "seed": 3, "case_id": self.case["case_id"],
+                          "reference_facts": self.case["facts"], "capture": {"capture_rate": .5},
+                          "dialogue": {"status": "completed", "stop_reason": "loop_guard",
+                                       "turns": [patient("T001", "您好。"), doctor("T002", "现在疼吗？"),
+                                                 patient("T003", "说不准。")]}}
+            write_json(target, self.frozen | PROVENANCE)
+            write_json(source / "review/0001-01-M2.json", checkpoint)
+            original_report = source / "report.json"
+            write_json(original_report, {"schema": study.LEGACY_SCHEMA, "plan": plan, "runs": [payload]})
+            previous = {item: item.read_bytes() for item in source.rglob("*.json")}
+            args = Namespace(project_root=root, command="replay", source=source, out=base / "replay",
+                             model_revision="test", llm_base_url=None, doctor_model="test", patient_model="test",
+                             judge_model="test", timeout=5, targets=target, resume=False)
+            with patch.object(study, "local_chat", side_effect=self._synthetic_model) as model:
+                report = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+            self.assertEqual(len(report["runs"]), 1)
+            self.assertEqual(report["runs"][0]["old_capture_rate"], .5)
+            self.assertEqual(report["runs"][0]["cqcr"], 1 / 3)
+            self.assertEqual(report["runs"][0]["appropriate_termination"], 0)
+            self.assertTrue(all(call.args[2][0]["content"] != PATIENT_SYSTEM for call in model.call_args_list))
+            self.assertEqual(previous, {item: item.read_bytes() for item in previous})
+
+
+if __name__ == "__main__":
+    unittest.main()

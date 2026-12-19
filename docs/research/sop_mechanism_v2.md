@@ -1,0 +1,112 @@
+# 伤口问诊机制 V2 开发研究
+
+## 审计结论与实验解释
+
+历史四组的 44 场里，M2 全部因循环保护停止。在 M2 的实际停止点，采集评分累计 M2 有 21 条，M3 有 16 条，M3 在之后累计取得另外 43 条。先前四例试跑中，静态组与动态组均正确采集 24/25 条。两条结果分别提示应控制可用问诊轮次，并保留静态执行消融。历史数值沿用原评分协议。[历史批次结果](current_state_audit.md)
+
+| 组别 | V2 处理 |
+| --- | --- |
+| M0 | 角色、安全、可见历史和适用病历，使用通用重复保护 |
+| M1 | 在 M0 基础上增加冻结字段和通用问诊策略 |
+| M2-R | 在 M1 基础上增加冻结 Qwen 文字 SOP。医生模型自主问诊 |
+| M2-P | 额外回传步骤访问次数、已访问、未访问、待核和可选节点。模型登记选中节点并自行生成问句 |
+| M3-static | 复用冻结静态执行，按固定顺序问基础问题与收尾核对 |
+| M3 | 复用冻结的状态追踪、动态规则和确定性动作执行 |
+
+M0、M1、M2-R 和 M2-P 使用同一重复保护。它处理过往所有实际问句，必要时允许每个意图一次澄清，用对象、时间和属性判断是否为新问题。原样重复只有在可见上下文内有明确对象或时段切换的逐字证据时才可通过。纠错最多三次，保存每次输出、拒绝原因和真正发给患者的问题。循环耗尽单列为问诊失败，保留实际问句的覆盖分。语义门控由独立模型判断，误拦、漏拦及澄清合理性仍需盲审。
+
+预设对比包括 M1−M0、M2-R−M1、M2-P−M2-R、M3-static−M2-P、M3−M3-static、M3−M0。静态执行和进度组之间同时存在问句模板、步骤顺序和分支使用差异。动态和静态组间的差值反映状态管理、条件澄清、复用与交接的联合差异。重复保护自身的独立增益尚未随机对照，历史 M2 可提供诊断线索。各组原临床知识和共用患者模拟器沿用冻结版本。评价目录及账本从不传入问诊决策、患者模拟和 M3 的临床状态。
+
+## 三个账本与计分
+
+1. 参照账本冻结事实、病例适用目标、对象、时段、属性和归一权重。开发默认从可评历史参照的结构字段得到本次范围目标，排除未消歧的其他伤口。对疼痛、渗液等症状，存在性已在病例参照确立才默认纳入细节属性。它是开发用分母，应在真实试跑前复核。对于明确的不同伤口及历史时段，可用 `--targets-override` 预先登记，具体适用项在所有组开始前写入新版本文件。旧实验的重评分回看已发生的对话，分母方法可冻结，研究设计仍属回顾性。
+2. 问诊覆盖账本逐轮看当前及此前的医生问句，排除患者答话及后续医生问句。评分模型只选目标、属性和范围状态，并逐字引用当前问句。程序累计同目标属性集合。仅靠医生问句无法消歧时记录 `scope_unclear`。主动披露、病历、复用和合理交接另用可见完整对话复核。
+3. 观察事实账本从可见病历和本轮患者答话提取候选，紧邻问句只用于解释回答。每次保存账本快照和增量。发生冲突时保留双方证据。明确更正先登记待审更正，原事实需要审核才能被替代。该账本在问诊冻结后逐轮回放，与临床执行隔离。
+
+### 指标与分母
+
+| 指标 | 分子与分母 | 缺失或适用条件 |
+| --- | --- | --- |
+| CQCR | 每个目标已询问属性权重占该目标适用属性权重的比例，再对适用目标平均 | 无适用目标、主评分校验失败或技术中断为缺失。技术中断仍保留实际问句前缀分 |
+| 完全覆盖率 | 所有适用属性均被询问的目标数 ÷ 适用目标数 | 与 CQCR 使用同一目标冻结版本 |
+| 合理处理率 | 完全询问、证据支持的复用或合理交接目标的并集 ÷ 适用目标数 | 待专家复核，判断不全则缺失 |
+| 必要追问召回 | 有引用且确有后续追问的候选机会数 ÷ 独立评审发现的候选机会数 | 分母随已发生的患者答话而变，无机会留空。临床必要性待复核 |
+| 有效提问率、语义重复率 | 有效或合理澄清问句数、无效重复问句数分别 ÷ 实际患者可见提问数 | 任何问句未能判断时，该场该指标留空 |
+| 单问覆盖增益 | 新增目标覆盖分之和 ÷ 实际患者可见提问数 | 无提问或无完整主分时留空 |
+| 事实采集率、终稿记录率 | 原独立协议判为采集正确、记录正确的参照事实分别 ÷ 可评事实数 | 与 CQCR 并列，不合成总分。采集受到患者模拟影响 |
+| 事实留存率 | 已正确采集且正确记录的事实数 ÷ 已正确采集事实数 | 复用历史独立评分口径 |
+| 合理终止率 | 自动评审认为可合理结束或交接的场次 ÷ 有终止判定的场次，另报计划数 | 循环耗尽记为不合理，技术中断留空。专家盲审前作为开发指标 |
+| 程序完成、异常停止 | 按计划场次统计完成、循环耗尽、技术失败和预算用尽 | 计划与有分场次独立报告，预算耗尽单列 |
+| 模型成本 | 医生、模拟患者、状态提取、重复判定、终稿与独立评价分开记录调用数及 token | 服务未返回 usage 时总 token 留空。共用开场单列 |
+
+例：病例目标有疼痛和部位两项。疼痛目标的三个等权属性中，医生问出存在性和程度，计 2/3。若部位的适用属性全部问到，计 1。整场 CQCR 为 5/6，即 83.3%，完整覆盖率为 1/2。患者回应“说不准”，同一句医生问句仍保留询问分。相同属性反复询问不会增加分数。患者回答是否有据和实际获得的事实由另外两套评分记录。
+
+报告提供病例宏平均、目标微平均、有分/计划场次、按原录音分组重采样的 95% 区间、留一病例敏感性，以及只看观察回合与终点延续两种累计曲线。四病例的区间宽度与发现只宜用于诊断。医生和患者各自造成的信息损失，以及问诊已采集但终稿未保留的差异可据独立的逐轮、逐事实结果复核。
+
+## 执行
+
+在授权服务器上操作。该环境不能读取真实语料和本机模型，以下阶段的真实结果待运行。历史四组和五组分别写报告，两个历史批次有相同病例，保持各自的样本和协议。
+
+```bash
+repo=/data/code/WoundCareAI
+cd "$repo" || exit
+git fetch origin codex/wound-sop-research-v2 || exit
+code="$(mktemp -d /tmp/woundcare-mechanism-v2.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD || exit
+py=/data/conda_envs/envs/wound-asr/bin/python
+script="$code/scripts/interviews/sop_mechanism_v2.py"
+base="$repo/data/processed/interviews/sop_evaluation"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+original="$base/20261210-20261216-pair-v1"
+study="$base/core-interview-mechanism-v2/$(date +%Y%m%d-%H%M%S)"
+frozen="$study/frozen-case-targets.json"
+revision='qwen-vl-wound | /data/models_home/qwen/Qwen3.6-35B-A3B | vLLM=0.24.0 | weights-revision=unverified'
+endpoint=http://127.0.0.1:8001/v1
+
+"$py" "$script" freeze --project-root "$repo" --comparison-dir "$comparison" \
+  --original-run-dir "$original" --out "$frozen"
+```
+
+以服务器当前部署核实并更新 `revision`。若原病例包未被找到，给 `freeze` 和 `run` 同时增加 `--case-packet` 指向原包。先核查冻结文件的病例、对象、时段及属性。人工覆盖 JSON 以病例 ID 为键，值为由 `evaluation_id`、`scope`、`period`、`subject_label`、`component_ids` 组成的目标列表。调整后使用新输出文件重新冻结，前后版本留存。
+
+### 1. 历史冻结对话复评
+
+```bash
+"$py" "$script" replay --project-root "$repo" --comparison-dir "$comparison" \
+  --source "$base/core-four-arm-full-11-record-v2" --targets "$frozen" \
+  --model-revision "$revision" --llm-base-url "$endpoint" --out "$study/historical-rescore"
+
+"$py" "$script" replay --project-root "$repo" --comparison-dir "$comparison" \
+  --source "$base/core-mechanism-pilot-4x5-v1" --targets "$frozen" \
+  --model-revision "$revision" --llm-base-url "$endpoint" --out "$study/historical-mechanism-rescore"
+```
+
+历史重评读取已保存的问答、旧采集分及终稿。新增 CQCR、患者披露诊断和逐轮事实账本，不重新模拟患者。每个医生问句调用一次主要评分，每个患者话轮调用一次候选事实提取。若评分格式校验失败，主要评分允许一次纠正请求。复评成本与原问诊成本分列。
+
+### 2. 六组试跑
+
+```bash
+"$py" "$script" run --phase pilot --project-root "$repo" --comparison-dir "$comparison" \
+  --original-run-dir "$original" --targets "$frozen" \
+  --model-revision "$revision" --llm-base-url "$endpoint" --out "$study/pilot-4x6"
+
+cat "$study/pilot-4x6/report.md"
+```
+
+24 场的执行和评分检查通过后，抽查 `scoring_review_candidates.csv` 中的覆盖差、语义重复、错误时段和答非所问。四个病例特别核对 002、004、010、011。术后或多个伤口导致的否定范围，以及问句无法消歧的目标，应保留候选状态。模拟器优化如有需要，另行版本化并对六组同时切换。
+
+### 3. 完整开发实验
+
+```bash
+"$py" "$script" run --phase full --project-root "$repo" --comparison-dir "$comparison" \
+  --original-run-dir "$original" --targets "$frozen" --accepted-pilot "$study/pilot-4x6/report.json" \
+  --model-revision "$revision" --llm-base-url "$endpoint" --out "$study/full-11x6"
+```
+
+完整运行要求相同模型、代码、目标文件和全部试跑对照有效 CQCR 及患者、行为诊断链路通过。验收条件不包含任何组的目标分数。若中途进程退出，用原命令加 `--resume`。程序重新校对源文件、配置、实例、开场和检查点。已完成的检查点直接复用，包括保存了缺分或异常的场次。若需改变评分配置或补做这些场次，用独立结果目录；留存原始失败记录。
+
+## 产物与审核
+
+`experiment_plan.json`、`evaluation_manifest.json`、`case_evaluation_targets.json` 和 `reference_fact_ledger.json` 记录实际提交、SOP、研究模型、病例版本、评价协议和参照。私有 `review/` 保留真实问答和试图发送的动作，`evaluation/` 保留分项裁决。各阶段同时输出 `question_level_scores.csv`、`component_level_scores.csv`、`fact_coverage_scores.csv`、`turn_state_snapshots.jsonl`、`patient_diagnostics.csv`、`old_vs_new_scores.csv`、`case_comparison.csv`、`field_statistics.csv`、`scoring_review_candidates.csv`、`report.json` 和 `report.md`。日志引用和个体语料保存在受控实验目录。
+
+论文使用前，盲审双评阅者对医生问句及属性覆盖、真正的必要追问、回答一致性和合理结束做独立抽样。对比自动与专家判定的分歧及各组分布，记录题目、参考属性和误差类型。11 例均已参与开发，结论限于开发机制。冻结评价规则后再收集或划分相互独立的病例用于确认。
