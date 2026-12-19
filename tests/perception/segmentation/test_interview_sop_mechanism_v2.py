@@ -18,7 +18,8 @@ from scripts.interviews.sop_mechanism_v2_coverage import (
     CATALOG_SCHEMA, QUESTION_JUDGE, CONTEXT_QUESTION_JUDGE, freeze_reference, score_questions,
 )
 from scripts.interviews.sop_mechanism_v2_policy import (
-    ALTERNATE_RECOVERY, ARMS, EARLY_RECOVERY, MECHANISM_REVISION, SEMANTIC_GATE, PROGRESS_REVIEW, prompt_for, run_policy,
+    ALTERNATE_RECOVERY, ARMS, EARLY_RECOVERY, MECHANISM_REVISION, REVIEW_GATED_REVISION,
+    SEMANTIC_GATE, PROGRESS_REVIEW, prompt_for, run_policy,
 )
 from scripts.interviews.sop_mechanism_v2_progress import ActionProgress
 from scripts.interviews.sop_mechanism_v2_review import REVIEW, audit_behavior_attributes, audit_disclosure
@@ -197,7 +198,7 @@ class MechanismV2Test(unittest.TestCase):
         doctor_chat = Mock(side_effect=[{"action": "ask", "text": "疼吗？"}, unsafe,
                                        {"actions": [unsafe, alternative]}, {"action": "finish", "text": "谢谢。"}])
         outcome = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, doctor_chat,
-                             Mock(return_value=OPENING), judge, mechanism_revision=MECHANISM_REVISION,
+                             Mock(return_value=OPENING), judge, mechanism_revision=REVIEW_GATED_REVISION,
                              recovery_policy=EARLY_RECOVERY)
         self.assertEqual(outcome["stop_reason"], "natural_finish")
         self.assertEqual(outcome["doctor_diagnostics"][1]["status"], "review_failed")
@@ -217,7 +218,7 @@ class MechanismV2Test(unittest.TestCase):
         judge = Mock(side_effect=[repeated, {}, {}, fresh])
         doctor_chat = Mock(side_effect=[same, same, {"actions": [unreviewable, other]}, finish])
         run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, doctor_chat,
-                         Mock(return_value=OPENING), judge, mechanism_revision=MECHANISM_REVISION,
+                         Mock(return_value=OPENING), judge, mechanism_revision=REVIEW_GATED_REVISION,
                          recovery_policy=EARLY_RECOVERY)
         self.assertEqual(run["status"], "completed")
         self.assertEqual([turn["text"] for turn in run["turns"] if turn["action"] == "ask"],
@@ -254,7 +255,7 @@ class MechanismV2Test(unittest.TestCase):
                                      {"action_match": None, "dispositions": {}}])
         run = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING,
                          Mock(side_effect=[wrong, {"actions": [right]}, finish]), Mock(return_value=OPENING), Mock(),
-                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
+                         mechanism_revision=REVIEW_GATED_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
         self.assertEqual(run["status"], "completed")
         self.assertEqual([turn["text"] for turn in run["turns"] if turn["action"] == "ask"], ["疼吗？"])
         self.assertEqual(run["doctor_diagnostics"][0]["reason"], "progress_action_question_mismatch")
@@ -288,7 +289,7 @@ class MechanismV2Test(unittest.TestCase):
         doctor_chat = Mock(side_effect=[first, first, {"actions": [clarify, fresh]}])
         run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING,
                          doctor_chat, Mock(return_value=OPENING), judge, max_questions=2,
-                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY)
+                         mechanism_revision=REVIEW_GATED_REVISION, recovery_policy=EARLY_RECOVERY)
         self.assertEqual([turn["text"] for turn in run["turns"] if turn.get("action") == "ask"],
                          [first["text"], fresh["text"]])
         self.assertEqual([item["status"] for item in run["recovery_events"][0]["candidates"]],
@@ -306,7 +307,7 @@ class MechanismV2Test(unittest.TestCase):
                                      {"action_match": None, "dispositions": {}}])
         run = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING,
                          Mock(side_effect=[first, finish, {"actions": [safe]}]), Mock(return_value=OPENING), Mock(),
-                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
+                         mechanism_revision=REVIEW_GATED_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
         self.assertEqual(run["stop_reason"], "natural_finish")
         self.assertEqual(run["sop_progress_events"][-1]["actions"]["A001"]["state"], "asked")
         self.assertEqual(payload(reviewer.call_args_list[2].args[0])["review_correction"]["required_disposition_keys"],
@@ -322,7 +323,7 @@ class MechanismV2Test(unittest.TestCase):
         catalog = build_frozen_field_catalog(SOURCE, PROVENANCE)
         calls = study.Calls(study._setup(Namespace(command="run", doctor_model="test", patient_model="test",
                                                        judge_model="test", model_revision="fixture", llm_base_url=None,
-                                                       timeout=1, mechanism_revision=MECHANISM_REVISION)), 1)
+                                                       timeout=1, mechanism_revision=REVIEW_GATED_REVISION)), 1)
 
         def model(*args, **kwargs):
             messages = args[2]
@@ -346,6 +347,63 @@ class MechanismV2Test(unittest.TestCase):
         missing = next(item for item in ledger if item["turn_id"] == "T003")
         self.assertEqual(missing["patient_answer_status"], "response_unavailable")
         self.assertIsNone(missing["patient_answer"])
+
+    def test_advisory_progress_errors_never_block_legal_question_or_finish(self):
+        malformed = {"action": "ask", "text": "疼吗？", "action_id": ["invalid"], "dispositions": {}}
+        review_failure = {**malformed, "text": "现在疼吗？", "action_id": "A001",
+                          "dispositions": [{"action_id": "A001", "state": "handled", "reason": "answered",
+                                            "turn_ids": ["T001"]}]}
+        finish = {"action": "finish", "text": "谢谢。", "finish_reason": "interview_complete",
+                  "dispositions": [{"action_id": "A001", "state": "handled", "reason": "answered",
+                                    "turn_ids": ["T003"]}]}
+        actor = Mock(return_value=OPENING)
+
+        def reject_metadata(messages):
+            self.assertEqual(actor.call_count, 2)
+            self.assertNotIn("T005", {row["turn_id"] for row in payload(messages)["dialogue"]})
+            return {"action_match": False, "dispositions": {}}
+
+        guard = Mock(side_effect=AssertionError("repeat guard should be offline"))
+        result = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING,
+                            Mock(side_effect=[malformed, review_failure, finish]), actor, guard,
+                            mechanism_revision=MECHANISM_REVISION, progress_judge=reject_metadata)
+        self.assertEqual(result["stop_reason"], "natural_finish")
+        self.assertEqual([row["text"] for row in result["turns"] if row["role"] == "doctor"],
+                         ["疼吗？", "现在疼吗？", "谢谢。"])
+        self.assertTrue(all(event["update_diagnostics"] for event in result["sop_progress_events"]))
+        self.assertEqual(result["sop_progress_events"][-1]["actions"]["A001"]["state"], "unvisited")
+        self.assertIsNone(result["sop_progress_events"][-1]["finish_reason"])
+        guard.assert_not_called()
+
+    def test_advisory_progress_preserves_valid_update_alongside_invalid_update(self):
+        invalid = {"action_id": "A002", "state": "handled", "reason": "answered", "turn_ids": ["T001"]}
+        handled = {"action_id": "A001", "state": "handled", "reason": "answered", "turn_ids": ["T003"]}
+        ask = {"action": "ask", "text": "疼吗？", "action_id": "A001", "dispositions": []}
+        finish = {"action": "finish", "text": "谢谢。", "finish_reason": "interview_complete",
+                  "dispositions": [invalid, handled]}
+        judge = Mock(side_effect=[{"action_match": True, "dispositions": {}},
+                                 {"action_match": None, "dispositions": {"D01": True}}])
+        result = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING, Mock(side_effect=[ask, finish]),
+                            Mock(return_value=OPENING), None, mechanism_revision=MECHANISM_REVISION, progress_judge=judge)
+        last = result["sop_progress_events"][-1]
+        self.assertEqual(last["dispositions"], [handled])
+        self.assertEqual(last["actions"]["A001"]["state"], "handled")
+        self.assertEqual(last["actions"]["A002"]["state"], "unvisited")
+        self.assertEqual(last["finish_reason"], "interview_complete")
+        self.assertEqual(last["update_diagnostics"][0]["index"], 0)
+
+    def test_audited_repeat_never_adds_coverage_from_a_new_match(self):
+        turns = [doctor("T002", "疼吗？"), patient("T003", "说不清。"), doctor("T004", "疼吗？")]
+        def score(messages):
+            return judge_answer(payload(messages), {
+                "T002": [("E001", "presence", "matched")],
+                "T004": [("E001", "presence", "matched"), ("E001", "intensity", "matched")],
+            })
+        result = score_questions(turns, self.targets, score, use_prior_context=True, repeat_turn_ids={"T004"})
+        self.assertEqual(result["cqcr"], 1 / 3)
+        self.assertEqual(result["questions"][-1]["new_coverage_points"], 0)
+        self.assertEqual(result["components"]["E001"]["presence"], ["T002"])
+        self.assertEqual(len(result["questions"][-1]["matches"]), 2)
 
     def test_behavior_and_patient_review_keep_valid_items_after_local_failures(self):
         dialogue = {"status": "completed", "stop_reason": "natural_finish", "turns": [
@@ -516,7 +574,7 @@ class MechanismV2Test(unittest.TestCase):
         chat = Mock(side_effect=[same, same, {"actions": [different]}, finish])
         run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, chat,
                          Mock(return_value=OPENING), Mock(side_effect=[repeated, fresh]), corrections=3,
-                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY)
+                         mechanism_revision=REVIEW_GATED_REVISION, recovery_policy=EARLY_RECOVERY)
         self.assertEqual(chat.call_count, 4)
         self.assertEqual(run["recovery_events"][0]["trigger_attempt"], 0)
         self.assertEqual(run["stop_reason"], "natural_finish")
@@ -670,7 +728,7 @@ class MechanismV2Test(unittest.TestCase):
                 args.reuse_openings = args.out
                 args.out = base / "controlled"
                 args.resume = False
-                args.mechanism_revision = MECHANISM_REVISION
+                args.mechanism_revision = REVIEW_GATED_REVISION
                 args.repeat_recovery = EARLY_RECOVERY
                 controlled = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
                 self.assertEqual(len(controlled["runs"]), 24)
@@ -685,6 +743,73 @@ class MechanismV2Test(unittest.TestCase):
                 compared = audit_saved_scores(old_dir, old_dir, args.out, "demo_002_e001", "M1")
                 self.assertEqual(len(compared["followup_diagnostics"]), 24)
                 self.assertEqual(compared["focus"]["previous_cqcr"], compared["focus"]["current_cqcr"])
+
+    def test_autonomous_pilot_all_six_arms_budget_and_evaluation(self):
+        from scripts.interviews.sop_mechanism_v2_coverage import KEY_QUESTION_SCHEMA, REPEAT_AUDITED_PROTOCOL
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "data/processed/interviews/sop_evaluation"
+            frozen, keys = base / "frozen.json", base / "keys.json"
+            cases = [case_for(case_id) for case_id in study.PILOT]
+            write_json(frozen, freeze_reference(cases, CATALOG, set(LABELS)) | PROVENANCE | CASE_SOURCE)
+            write_json(keys, {"schema": KEY_QUESTION_SCHEMA, "targets_sha256": study.digest_file(frozen),
+                              "cases": {case["case_id"]: {"E001": ["presence", "trigger"]} for case in cases}})
+            args = Namespace(project_root=root, command="run", phase="pilot", out=base / "autonomous",
+                             mechanism_revision=MECHANISM_REVISION, key_questions=keys, model_revision="fixture",
+                             llm_base_url=None, doctor_model="test", patient_model="test", judge_model="test",
+                             timeout=5, targets=frozen, case_packet=None, original_run_dir=None, resume=False)
+            systems = {prompt_for(arm, arm == "M2-P", advisory=True): arm for arm in study.PROMPT_ARMS}
+
+            def model(url, name, messages, timeout, max_tokens, *, usage_observer, seed):
+                system, data = messages[0]["content"], payload(messages)
+                if system in systems:
+                    arm = systems[system]
+                    self.assertEqual("fields" in data, arm != "M0")
+                    self.assertEqual("sop" in data, arm in ("M2-R", "M2-P"))
+                    self.assertEqual("sop_progress" in data, arm == "M2-P")
+                    self.assertFalse({"targets", "prior_turn_id", "reference_facts", "key_questions"} & data.keys())
+                    self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
+                    usage_observer({"total_tokens": 10})
+                    if arm == "M2-P":
+                        return {"action": "ask", "text": "疼吗？", "action_id": "A999", "dispositions": {}}
+                    return {"action": "ask", "text": "疼吗？"}
+                if system == REVIEW["questions"]:
+                    asked = {row["turn_id"]: row["text"] for row in data["dialogue"] if row["action"] == "ask"}
+                    first = next(iter(asked))
+                    return {"rows": [
+                        {"id": key, "grade": "semantic_repeat", "prior_turn_id": first}
+                        if key != first and asked[key] == asked[first] else {"id": key, "grade": "useful"}
+                        for key in data["items_to_review"]
+                    ]}
+                return self._synthetic_model(url, name, messages, timeout, max_tokens, usage_observer=usage_observer, seed=seed)
+
+            with (patch.object(study, "select_cases", return_value=(cases, CASE_SOURCE)),
+                  patch.object(study, "local_chat", side_effect=model),
+                  patch.object(study, "score_capture", return_value={"capture_rate": 0, "correct_capture": 0}),
+                  patch.object(study, "generate_terminal_record", return_value=({"entries": []}, [])),
+                  patch.object(study, "score_record", return_value={"record_rate": 0, "correct_record": 0})):
+                report = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+            self.assertEqual(len(report["runs"]), 24)
+            self.assertTrue(all(row["cqcr"] == 1 / 3 and row["key_question_coverage"] == 0.5 for row in report["runs"]))
+            self.assertEqual(report["plan"]["setup"]["max_questions"], 32)
+            self.assertEqual(report["plan"]["coverage_protocol"], REPEAT_AUDITED_PROTOCOL)
+            self.assertTrue(all(row["repeat_guard_calls"] == 0 and row["status"] == "completed" for row in report["runs"]))
+            for row in report["runs"]:
+                prompt_arm = row["arm"] in study.PROMPT_ARMS
+                self.assertEqual(row["completion_class"], "budget_exhaustion" if prompt_arm
+                                 else "deterministic_schedule_finished")
+                self.assertLessEqual(row["questions"], 32)
+                if prompt_arm:
+                    self.assertEqual(row["questions"], 32)
+                    self.assertEqual(row["semantic_repeat_rate"], 31 / 32)
+            self.assertTrue((args.out / "coverage_curve.csv").is_file())
+            self.assertTrue((args.out / "fact_question_turn_ledger.jsonl").is_file())
+            args.max_questions = 40
+            self.assertEqual(study._setup(args)["max_questions"], 40)
+            args.max_questions = 0
+            with self.assertRaisesRegex(ValueError, "提问预算"):
+                study._setup(args)
 
     def test_replays_historical_checkpoints_without_changing_source_or_resimulating(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -31,13 +31,17 @@ from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_independent_scoring import score_capture, score_record
 from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, recalculate_behavior, replay_observed
 from scripts.interviews.sop_mechanism_v2_coverage import (
-    CONTEXT_COVERAGE_PROTOCOL, COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions,
+    CONTEXT_COVERAGE_PROTOCOL, COVERAGE_PROTOCOL, REFERENCE_SCHEMA, REPEAT_AUDITED_PROTOCOL,
+    freeze_reference, score_key_questions, score_questions, validate_key_questions,
 )
 from scripts.interviews.sop_mechanism_v2_ledger import BRANCH_RISK_CODES, LiveAssessment, UNAVAILABLE_REPLY, evidence_dialogue
 from scripts.interviews.sop_mechanism_v2_policy import (
-    ALTERNATE_RECOVERY, EARLY_RECOVERY, MECHANISM_REVISION, ARMS, PROMPT_ARMS, prompt_for, run_policy,
+    ALTERNATE_RECOVERY, ARMS, CONTROLLED_REVISIONS, DEFAULT_QUESTION_BUDGET, EARLY_RECOVERY, MECHANISM_REVISION, PROMPT_ARMS,
+    REVIEW_GATED_REVISION, prompt_for, run_policy,
 )
-from scripts.interviews.sop_mechanism_v2_review import BEHAVIOR_PROTOCOL, PATIENT_PROTOCOL, audit_behavior_attributes, audit_disclosure
+from scripts.interviews.sop_mechanism_v2_review import (
+    BEHAVIOR_PROTOCOL, PATIENT_PROTOCOL, audit_behavior_attributes, audit_disclosure, review_question_behavior,
+)
 from scripts.interviews.sop_mechanism_v2_report import write_report
 from src.perception.segmentation.interview_simulation_state import session_write_lock
 
@@ -121,8 +125,13 @@ def _setup(args: argparse.Namespace) -> dict:
     endpoint = args.llm_base_url or os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL
     if args.timeout <= 0:
         raise ValueError("模型超时须为正整数。")
+    mechanism = getattr(args, "mechanism_revision", None)
+    budget = getattr(args, "max_questions", None)
+    if budget is not None and (type(budget) is not int or budget < 1):
+        raise ValueError("提问预算须为正整数。")
     setup = {
-        "max_questions": 25, "seed": 20261216, "repeats": 1, "max_corrections": 3,
+        "max_questions": budget if budget is not None else
+        (DEFAULT_QUESTION_BUDGET if mechanism == MECHANISM_REVISION else 25), "seed": 20261216, "repeats": 1, "max_corrections": 3,
         "model_revision": revision, "sampling": {"temperature": 0.1, "paired_provider_seed": True},
         "timeout_seconds": args.timeout, "models": {key: getattr(args, f"{key}_model") for key in ("doctor", "patient", "judge")},
         "endpoints": dict.fromkeys(("doctor", "patient", "judge"), endpoint),
@@ -130,12 +139,16 @@ def _setup(args: argparse.Namespace) -> dict:
     }
     if getattr(args, "repeat_recovery", None) is not None:
         setup["repeat_recovery"] = args.repeat_recovery
-    if getattr(args, "mechanism_revision", None) is not None:
-        setup["mechanism_revision"] = args.mechanism_revision
-        if args.mechanism_revision == MECHANISM_REVISION and getattr(args, "command", None) == "run":
-            if setup.get("repeat_recovery", EARLY_RECOVERY) != EARLY_RECOVERY:
-                raise ValueError("controlled-v2.3 已预登记首次重复后恢复策略。")
-            setup["repeat_recovery"] = EARLY_RECOVERY
+    if mechanism is not None:
+        setup["mechanism_revision"] = mechanism
+    if mechanism == MECHANISM_REVISION:
+        if "repeat_recovery" in setup:
+            raise ValueError("controlled-v2.4 使用独立评价阶段的重复审查。")
+        setup["repeat_review"] = "after_interview"
+    if mechanism == REVIEW_GATED_REVISION and getattr(args, "command", None) == "run":
+        if setup.get("repeat_recovery", EARLY_RECOVERY) != EARLY_RECOVERY:
+            raise ValueError("controlled-v2.3 已预登记首次重复后恢复策略。")
+        setup["repeat_recovery"] = EARLY_RECOVERY
     return setup
 
 
@@ -145,9 +158,10 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
     setup = calls.setup
     chart = public_initial_chart(case)
     patient = prepare_patient(case, calls.chat("patient"))
-    controlled = setup.get("mechanism_revision") == MECHANISM_REVISION
+    mechanism = setup.get("mechanism_revision")
+    controlled = mechanism in CONTROLLED_REVISIONS
     live_calls = Calls(setup, calls.seed)
-    live = LiveAssessment(targets, atomic_catalog, chart, live_calls) if controlled else None
+    live = LiveAssessment(targets, atomic_catalog, chart, live_calls) if mechanism == REVIEW_GATED_REVISION else None
     patient_errors = []
     extraction_errors = []
     if live is not None:
@@ -164,7 +178,7 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
                 raise
             patient_errors.append({"turn_id": key, "doctor_turn_id": turns[-1]["turn_id"],
                                    "reason": type(exc).__name__})
-            response = {"text": UNAVAILABLE_REPLY, "disclosures": []}
+            response = {"text": UNAVAILABLE_REPLY, "disclosures": [], "response_unavailable": True}
         else:
             if live is not None:
                 live.add({"turn_id": key, "role": "patient", "action": "reply", **response})
@@ -202,10 +216,16 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
                                   opening=opening, max_questions=setup["max_questions"])
     else:
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
-                              reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
+                              reply, None if mechanism == MECHANISM_REVISION else calls.chat("repeat_guard"),
+                              max_questions=setup["max_questions"],
                               corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
                               mechanism_revision=setup.get("mechanism_revision"),
                               progress_judge=calls.chat("progress_review"), recovery_scope=calls.recovery_scope)
+    if mechanism == MECHANISM_REVISION:
+        sent = sum(turn.get("action") == "ask" for turn in dialogue["turns"] if turn["role"] == "doctor")
+        if sent != dialogue["doctor_questions"] or sent > setup["max_questions"]:
+            raise ValueError("实际问句数量和统一预算不一致。")
+        dialogue["question_budget"] = setup["max_questions"]
     dialogue["initial_chart"] = chart
     dialogue["actor_flags"] = patient.flags
     if controlled:
@@ -247,19 +267,27 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
                     reused: tuple[dict, str] | None = None) -> dict:
     dialogue = evidence_dialogue(record["dialogue"])
     targets = case_targets["targets"]
-    controlled = calls.setup.get("mechanism_revision") == MECHANISM_REVISION
-    live = record.get("live_evaluation")
+    started = monotonic()
+    mechanism = calls.setup.get("mechanism_revision")
+    controlled = mechanism in CONTROLLED_REVISIONS
+    live = record.get("live_evaluation") if mechanism != MECHANISM_REVISION else None
+    behavior_judge = calls.chat("behavior_judge")
+    question_review = None
+    repeats = None
+    if mechanism == MECHANISM_REVISION:
+        question_review = review_question_behavior(dialogue, behavior_judge)
+        repeats = {key for key, item in question_review[0].items() if item["grade"] == "semantic_repeat"}
     coverage = live["coverage"] if live else score_questions(
-        dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled)
+        dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled, repeat_turn_ids=repeats)
     if reused is not None:
         prior, revision = reused
         return {**prior, "coverage": coverage,
                 "behavior": recalculate_behavior(prior["behavior"], dialogue, coverage, targets),
                 "calls": calls.rows, "reused_diagnostics_sha256": revision,
                 "prior_cqcr": prior["coverage"]["cqcr"]}
-    behavior_review = audit_behavior_attributes if controlled else audit_behavior
     patient_review = audit_disclosure if controlled else audit_patient
-    behavior = behavior_review(dialogue, coverage, targets, calls.chat("behavior_judge"))
+    behavior = (audit_behavior_attributes(dialogue, coverage, targets, behavior_judge, question_review=question_review)
+                if controlled else audit_behavior(dialogue, coverage, targets, behavior_judge))
     patient = patient_review(dialogue, record["reference_facts"], calls.chat("patient_judge"))
     observed_error = None
     if live:
@@ -276,7 +304,8 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
         patient["planned_turns"] += len(unavailable)
         patient["status"] = "partial_candidate"
     return {"coverage": coverage, "behavior": behavior, "patient": patient, "observed": observed,
-            "observed_error": observed_error, "calls": [*(live["calls"] if live else []), *calls.rows]}
+            "observed_error": observed_error, "elapsed_seconds": round(monotonic() - started, 3),
+            "calls": [*(live["calls"] if live else []), *calls.rows]}
 
 
 def _phase_cost(calls: list[dict] | None) -> dict:
@@ -367,7 +396,19 @@ def _execution_summary(record: dict, mapping: dict, evaluation: dict | None = No
             "conditional_observability_risks": condition_risks}
 
 
-def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict, evaluation: dict) -> dict:
+def _termination_category(dialogue: dict, arm: str) -> str:
+    reason = dialogue["stop_reason"]
+    if reason == "loop_guard":
+        return "historical_repeat_guard"
+    if dialogue["status"] == "failed":
+        return "technical_failure"
+    if reason == "budget_exhaustion":
+        return "budget_exhaustion"
+    return "doctor_finished" if arm in PROMPT_ARMS or arm == "M2" else "deterministic_schedule_finished"
+
+
+def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict, evaluation: dict,
+               key_dimensions: dict | None = None) -> dict:
     dialogue, runtime = record["dialogue"], record.get("runtime_metrics", {})
     coverage = evaluation["coverage"]
     capture = record.get("capture") or {}
@@ -375,9 +416,10 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
     calls = runtime.get("model_calls_detail")
     by_role = Counter(item["role"] for item in calls or [])
     tokens = [item["usage"].get("total_tokens") if item.get("usage") else None for item in calls or []]
-    live_protocol = record.get("live_evaluation") is not None
-    primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed"
-                                          or not live_protocol and dialogue["stop_reason"] == "loop_guard")
+    historical_loop_eligible = (record.get("live_evaluation") is None and "question_budget" not in dialogue
+                                and dialogue["stop_reason"] == "loop_guard")
+    primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed" or historical_loop_eligible)
+    key_score = score_key_questions(coverage, case_targets["targets"], key_dimensions or {})
     question_count = len(coverage["questions"])
     scored_questions = question_count - len(coverage["scoring_failed_turns"])
     progress = dialogue.get("sop_progress_events")
@@ -408,9 +450,12 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "prefix_cqcr": coverage["cqcr"] if dialogue["turns"] else None, "cqcr": coverage["cqcr"] if primary else None,
         "prefix_cqcr_bounds": coverage.get("coverage_bounds") if dialogue["turns"] else None,
         "scored_questions": scored_questions, "planned_question_reviews": question_count,
-        "completion_class": ("technical_or_recovery_interruption" if dialogue["status"] == "failed"
-                             or dialogue["stop_reason"] == "loop_guard" else
-                             "budget" if dialogue["stop_reason"] == "budget_exhaustion" else "normal_procedure"),
+        "completion_class": _termination_category(dialogue, arm),
+        "question_budget": dialogue.get("question_budget"),
+        "key_question_coverage": key_score["rate"] if primary else None,
+        "prefix_key_question_coverage_bounds": key_score["bounds"] if dialogue["turns"] else None,
+        "key_question_target_count": key_score["target_count"],
+        "progress_update_issues": sum(len(event.get("update_diagnostics", [])) for event in progress or []),
         "prefix_gain_per_question": coverage["coverage_points"] / question_count
         if coverage["coverage_points"] is not None and question_count else None,
         "complete_coverage": coverage["complete_coverage"] if primary else None,
@@ -421,7 +466,10 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "old_capture_rate": record.get("historic_capture_rate"), "correct_record": final.get("correct_record"),
         "record_rate": final.get("record_rate"), "evidence_retention": final.get("evidence_retention"),
         "eligible_facts": sum(fact["scorable"] is True for fact in record["reference_facts"]),
-        "elapsed_seconds": runtime.get("elapsed_seconds"), "model_calls": len(calls) if calls is not None else None,
+        "elapsed_seconds": runtime.get("elapsed_seconds"),
+        "elapsed_question_phase": runtime.get("elapsed_question_phase"),
+        "elapsed_evaluation_seconds": evaluation.get("elapsed_seconds"),
+        "model_calls": len(calls) if calls is not None else None,
         "doctor_calls": by_role["doctor"] if calls is not None else None,
         "patient_calls": by_role["patient"] if calls is not None else None,
         "cost_by_phase": {**{name: _phase_cost(None if calls is None else [item for item in calls if item["role"] in roles])
@@ -549,7 +597,8 @@ def _load_or_start(out: Path, plan: dict, frozen: dict, *, resume: bool) -> str:
     if plan["phase"] != "historical-rescore":
         for arm in PROMPT_ARMS:
             prompt = out / f"doctor_prompt_{arm}.txt"
-            system = prompt_for(arm, plan["setup"].get("mechanism_revision") == MECHANISM_REVISION) + "\n"
+            mechanism = plan["setup"].get("mechanism_revision")
+            system = prompt_for(arm, mechanism in CONTROLLED_REVISIONS, advisory=mechanism == MECHANISM_REVISION) + "\n"
             if prompt.is_file():
                 if prompt.read_text(encoding="utf-8") != system:
                     raise ValueError("保存的医生提示词与运行计划实现不符。")
@@ -622,7 +671,8 @@ def _reuse_openings(directory: Path, setup: dict, targets_sha: str, scenes: list
 
 def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -> dict:
     setup = _setup(args)
-    controlled = setup.get("mechanism_revision") == MECHANISM_REVISION
+    mechanism = setup.get("mechanism_revision")
+    controlled = mechanism in CONTROLLED_REVISIONS
     if getattr(args, "reuse_evaluation", None) is not None and controlled:
         raise ValueError("新版按属性行为评审须重新评分，不能复用旧合并评审。")
     targets, targets_sha = read_frozen(args.targets)
@@ -632,6 +682,10 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
     for frozen in targets["cases"].values():
         if frozen["target_sha256"] != _digest(frozen["targets"]):
             raise ValueError("病例目标被改动。")
+    key_cases, key_spec_sha = {}, None
+    if getattr(args, "key_questions", None) is not None:
+        spec, key_spec_sha = read_frozen(args.key_questions)
+        key_cases = validate_key_questions(spec, targets, targets_sha)
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
     checkpoints, by_id = {}, {}
@@ -671,12 +725,16 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
             case_source["source_opening_sha256_by_case"] = {
                 f"{case}:{repeat}": record["source_opening_sha256"] for (case, repeat), record in reused_openings.items()}
     plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
-            "coverage_protocol": CONTEXT_COVERAGE_PROTOCOL if controlled else COVERAGE_PROTOCOL,
+            "coverage_protocol": (REPEAT_AUDITED_PROTOCOL if mechanism == MECHANISM_REVISION else
+                                  CONTEXT_COVERAGE_PROTOCOL if controlled else COVERAGE_PROTOCOL),
             "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
             "scenes": scenes, "arms": arms}
+    if key_spec_sha is not None:
+        plan["key_questions"] = {"sha256": key_spec_sha, "cases": key_cases}
     if controlled:
         plan.update(behavior_protocol=BEHAVIOR_PROTOCOL, patient_protocol=PATIENT_PROTOCOL,
-                    metric_formula_version="weighted-components-and-observed-prefix/v3")
+                    metric_formula_version=("weighted-components-and-independent-repeat/v4" if mechanism == MECHANISM_REVISION
+                                            else "weighted-components-and-observed-prefix/v3"))
     if phase == "full":
         if args.accepted_pilot is None:
             raise ValueError("完整实验需要 --accepted-pilot。")
@@ -736,7 +794,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                     {"source_sha256": source_sha, "plan_sha256": plan_sha, "target_sha256": frozen["target_sha256"]},
                     lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
                 )
-                row = _shape_row(record, scene, arm, key, frozen, evaluation)
+                row = _shape_row(record, scene, arm, key, frozen, evaluation, key_cases.get(case_id))
                 row["execution_summary"] = _execution_summary(record, mapping, evaluation)
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
                 rows.append(row)
@@ -767,16 +825,19 @@ def main() -> None:
     replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
+    run.add_argument("--max-questions", type=int, help="六组共用每场实际提问预算，controlled-v2.4 默认 32。")
     run.add_argument("--reuse-openings", type=Path, help="复用前一轮六组试跑的同病例开场。")
     run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY, EARLY_RECOVERY),
                      help="登记共用多候选恢复的触发点。")
     for command in (replay, run):
         command.add_argument("--targets", type=Path, required=True)
+        command.add_argument("--key-questions", type=Path, help="预登记的独立关键问题清单。")
         command.add_argument("--model-revision", required=True)
         command.add_argument("--llm-base-url")
         command.add_argument("--timeout", type=int, default=240)
         command.add_argument("--resume", action="store_true")
-        command.add_argument("--mechanism-revision", choices=(MECHANISM_REVISION,))
+        command.add_argument("--mechanism-revision", choices=CONTROLLED_REVISIONS,
+                             default=MECHANISM_REVISION if command is run else None)
         for role in ("doctor", "patient", "judge"):
             command.add_argument(f"--{role}-model", default="qwen-vl-wound")
     args = parser.parse_args()

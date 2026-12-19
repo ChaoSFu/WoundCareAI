@@ -14,7 +14,12 @@ BEHAVIOR_PROTOCOL = "behavior-attribute-review/v3"
 PATIENT_PROTOCOL = "case-disclosure-review/v2"
 PATIENT_CODES = LEGACY_PATIENT_CODES | {"incorrect_disclosure", "self_contradiction", "unknown_answer", "declined_answer"}
 REVIEW = {
-    "questions": '按可见对话逐条复核实际提问。输出 {"rows":[{"id":"医生话轮","grade":"useful|reasonable_clarification|semantic_repeat|off_target|uncertain"}]}。',
+    "questions": '按实际发出的问句逐条复核。只有此前已发过同对象、时段及属性的问句，本问又没有新属性或有价值的澄清时，'
+                 '才判 semantic_repeat。有具体新缺口的澄清判 reasonable_clarification。'
+                 '患者曾主动说过某事实，或当前患者答错或拒答，均不能单独作为重复依据。'
+                 '判 semantic_repeat 时，prior_turn_id 必须是此前同意图的医生问句话轮。'
+                 '输出 {"rows":[{"id":"医生话轮","grade":"useful|reasonable_clarification|semantic_repeat|off_target|uncertain",'
+                 '"prior_turn_id":null}]}。',
     "handling": '逐属性复核是否明确复用或合理交接，医生需有可见行动。患者自述和适用病历单列。'
                 '输出 {"rows":[{"id":"属性编号","grade":"reused|reasonable_handoff|unhandled|uncertain",'
                 '"doctor_turn_id":null,"source_id":null,"spontaneous_turn_ids":[],"chart_ids":[]}]}。',
@@ -25,7 +30,8 @@ REVIEW = {
     "fulfillment": '机会已独立成立。根据该属性、触发话轮及其后的实际问句，判断是否进行了针对该缺口的澄清。'
                    '不需要患者回答正确。fulfilled 必须指定后续相关医生问句。unfulfilled 表示未找到，uncertain 表示无法核实。'
                    '输出 {"rows":[{"id":"属性编号","grade":"fulfilled|unfulfilled|uncertain","doctor_turn_id":null}]}。',
-    "termination": '根据实际可见对话单独判断问诊结束是否合理；内部交接计划未向患者发出时不能视为患者已收到结束说明。'
+    "termination": '根据实际可见对话单独判断问诊结束是否合理。预算耗尽或固定调度完成本身无法证明临床合理。'
+                   '内部交接计划未向患者发出时不能视为患者已收到结束说明。'
                    '输出 {"rows":[{"id":"end","grade":"appropriate|inappropriate|uncertain"}]}。',
     "sufficiency": '按照给定适用目标及此前可见问答，单独判断信息采集是否充分。存在需进一步核对的问题判 insufficient，'
                    '无法判断时用 uncertain；不要仅根据程序完成或问诊覆盖率判断。'
@@ -83,7 +89,25 @@ def _visible(dialogue: dict) -> list[dict]:
     return [{key: turn[key] for key in ("turn_id", "role", "action", "text")} for turn in dialogue["turns"]]
 
 
-def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict], judge) -> dict:
+def review_question_behavior(dialogue: dict, judge) -> tuple[dict, dict, list]:
+    visible = _visible(dialogue)
+    order = {row["turn_id"]: index for index, row in enumerate(visible)
+             if row["role"] == "doctor" and row["action"] == "ask"}
+    asks = {key: {} for key in order}
+
+    def validate_question(key, row):
+        grade, prior = row["grade"], row.get("prior_turn_id")
+        if grade not in BEHAVIOR_CODES:
+            raise ValueError("invalid_question_grade")
+        if grade == "semantic_repeat" and (not isinstance(prior, str) or prior not in order or order[prior] >= order[key]):
+            raise ValueError("repeat_reference_not_prior_doctor_question")
+        return {"turn_id": key, "grade": grade, "prior_turn_id": prior if grade == "semantic_repeat" else None}
+
+    return _review_rows("questions", asks, {"dialogue": visible}, judge, validate_question)
+
+
+def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict], judge, *,
+                              question_review: tuple[dict, dict, list] | None = None) -> dict:
     if not dialogue["turns"]:
         planned = sum(len(target["components"]) for target in targets)
         return {"status": "dialogue_unavailable", "measures": {},
@@ -111,11 +135,6 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
     refs = {**chart, **patients}
     payload = {"dialogue": visible, "initial_chart": chart}
     unknown = {tuple(item) for item in coverage.get("unknown_components", [])}
-
-    def validate_question(key, row):
-        if row["grade"] not in BEHAVIOR_CODES:
-            raise ValueError("invalid_question_grade")
-        return {"turn_id": key, "grade": row["grade"]}
 
     def validate_handling(key, row):
         grade, actor, source = (row[name] for name in ("grade", "doctor_turn_id", "source_id"))
@@ -149,13 +168,16 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
             raise ValueError("invalid_sufficiency_grade")
         return row["grade"]
 
-    tasks = (("questions", asks, validate_question), ("handling", attributes, validate_handling),
+    tasks = (("handling", attributes, validate_handling),
              ("followups", attributes, validate_followup),
              ("termination", {"end": {"stop_reason": dialogue["stop_reason"],
                                        "patient_visible_finish": any(turn["role"] == "doctor" and turn["action"] == "finish"
                                                                      for turn in visible)}}, validate_termination),
              ("sufficiency", {"end": {"applicable_attributes": attributes}}, validate_sufficiency))
-    output, diagnostics = {}, {}
+    checked, errors, discarded = question_review if question_review is not None else review_question_behavior(dialogue, judge)
+    output = {"questions": checked}
+    diagnostics = {"questions": {"planned": len(asks), "validated": len(checked),
+                                 "errors": errors, "discarded": discarded}}
     for task, items, validator in tasks:
         checked, errors, discarded = _review_rows(task, items, payload, judge, validator)
         output[task] = checked

@@ -1,4 +1,4 @@
-"""Repeat-constrained doctor policies for the independent six-arm study."""
+"""Autonomous interview policies and historical repeat-gated replay."""
 
 from __future__ import annotations
 
@@ -48,7 +48,22 @@ CORRECTIONS = (
 )
 ALTERNATE_RECOVERY = "ordered_alternatives_v1"
 EARLY_RECOVERY = "ordered_alternatives_first_repeat_v2"
-MECHANISM_REVISION = "controlled-v2.3"
+REVIEW_GATED_REVISION = "controlled-v2.3"
+MECHANISM_REVISION = "controlled-v2.4"
+CONTROLLED_REVISIONS = (REVIEW_GATED_REVISION, MECHANISM_REVISION)
+DEFAULT_QUESTION_BUDGET = 32
+
+ADVISORY_ACTION_RESPONSE = """
+sop_progress 供流程参考。根据冻结 SOP 和已发生问答自主选择并组织下一问，也可以结束。
+每次只提交一个聚焦问题。询问用 {"action":"ask","text":"问句","action_id":null,"finish_reason":null,"dispositions":[]}。
+能对应原 SOP 动作时，可用其 action_id。状态不明确时保留 null，照常提出合适的问题。
+结束用 finish、action_id=null 和不向患者提问的陈述。可附 finish_reason，选 interview_complete、
+remaining_items_deferred 或 no_useful_action。由医生自主判断是否结束。
+dispositions 是可选的状态更新，每项包含 action_id、state、reason、turn_ids。
+handled 用 answered 或 reused_visible_information，deferred 用 uncertain、declined、conflict 或 clarification_exhausted，
+skipped 用 condition_not_met 或 not_applicable。只有可见证据支持时才填写，answered 引用对应问题之后的患者话轮。
+流程记录只登记可验证的更新；问句和结束由本轮 action、text 决定。
+""".strip()
 ACTION_RESPONSE = """
 使用 sop_progress.selectable_action_ids 选择动作。根据给出的历史和冻结 SOP 自拟患者可见问句。
 每个动作绑定 source_step_id、field、intent。已询问需要明确不同的细节才可再问，已经澄清、待核或结束的动作不可再选。
@@ -83,16 +98,19 @@ RECOVERY_PROGRESS = """
 """.strip()
 
 
-def prompt_for(arm: str, action_progress: bool = False) -> str:
+def prompt_for(arm: str, action_progress: bool = False, *, advisory: bool = False) -> str:
     if arm == "M2-P" and action_progress:
         common = doctor_system_prompt("M0")
         first = common.index("每轮只返回一个 JSON 对象。")
         last = common.index("遵守 remaining_questions")
         common = common[:first] + "每轮只返回一个 JSON 对象，使用下方流程动作协议。请求核对或补充也算提问。\n" + common[last:]
-        return "\n\n".join((common, GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, REPEAT_POLICY, ACTION_RESPONSE))
+        protocol = ADVISORY_ACTION_RESPONSE if advisory else ACTION_RESPONSE
+        return "\n\n".join((common, GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, REPEAT_POLICY, protocol))
     parts = [doctor_system_prompt(PROMPT_ARMS[arm]), REPEAT_POLICY]
     if arm == "M2-P":
         parts.append(PROGRESS_POLICY)
+    if advisory:
+        parts.append("每次只提交一个聚焦问题。达到预算前可自行判断是否结束。")
     return "\n\n".join(parts)
 
 
@@ -370,13 +388,19 @@ def recover_ordered_alternatives(shared: dict, turns: list[dict], rejected: list
 
 
 def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
-               doctor, patient, repeat_judge, *, max_questions: int = 25, corrections: int = 3,
+               doctor, patient, repeat_judge, *, max_questions: int | None = None, corrections: int = 3,
                recovery_policy: str | None = None, mechanism_revision: str | None = None, progress_judge=None,
                recovery_scope=nullcontext) -> dict:
-    if (arm not in PROMPT_ARMS or max_questions < 1 or not 0 <= corrections <= len(CORRECTIONS)
+    if max_questions is None:
+        max_questions = DEFAULT_QUESTION_BUDGET if mechanism_revision == MECHANISM_REVISION else 25
+    if (arm not in PROMPT_ARMS or type(max_questions) is not int or max_questions < 1
+            or not 0 <= corrections <= len(CORRECTIONS)
             or recovery_policy not in (None, ALTERNATE_RECOVERY, EARLY_RECOVERY)):
         raise ValueError("六组提示问诊配置无效。")
-    controlled = mechanism_revision == MECHANISM_REVISION
+    if mechanism_revision == MECHANISM_REVISION:
+        return run_autonomous(arm, fields, knowledge, chart, opening, doctor, patient, max_questions=max_questions,
+                              corrections=corrections, progress_judge=progress_judge)
+    controlled = mechanism_revision == REVIEW_GATED_REVISION
     progress = (ActionProgress(knowledge) if controlled else StepProgress(knowledge)) if arm == "M2-P" else None
     guard = RepeatGuard(repeat_judge)
     turns = [{"turn_id": "T001", "role": "patient", "action": "opening", **opening}]
@@ -499,3 +523,142 @@ def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], openi
     if recovery_policy is not None:
         result.update(recovery_policy=recovery_policy, recovery_events=recovery_events)
     return result
+
+
+
+def _advisory_progress(progress: ActionProgress, raw: dict, turn: dict, history: list[dict],
+                       chart: list[dict], judge) -> dict:
+    """Verify prospective metadata against the evidence available when the doctor chose the action."""
+    action, key = turn["action"], raw.get("action_id")
+    finish = raw.get("finish_reason")
+    issues = []
+    selected, parent = None, None
+    if key is not None:
+        try:
+            selected, metadata = progress.validate({"action_id": key, "finish_reason": None, "dispositions": []},
+                                                   action, history)
+            parent = metadata["clarification_parent_id"]
+        except InvalidModelOutput as exc:
+            issues.append({"part": "action", "reason": str(exc)})
+
+    candidates = raw.get("dispositions", [])
+    if not isinstance(candidates, list):
+        issues.append({"part": "dispositions", "reason": "invalid_progress_disposition"})
+        candidates = []
+    ids = Counter(item["action_id"] for item in candidates
+                  if isinstance(item, dict) and isinstance(item.get("action_id"), str))
+    valid = []
+    for index, item in enumerate(candidates):
+        identity = item.get("action_id") if isinstance(item, dict) else None
+        try:
+            if isinstance(identity, str) and (ids[identity] > 1 or identity in (selected, parent)):
+                raise InvalidModelOutput("conflicting_progress_disposition")
+            progress.validate({"action_id": None, "finish_reason": "no_useful_action", "dispositions": [item]},
+                              "finish", history)
+        except InvalidModelOutput as exc:
+            issues.append({"part": "disposition", "index": index, "reason": str(exc)})
+        else:
+            valid.append((index, item))
+
+    supported = []
+    if selected is not None or valid:
+        metadata = {"dispositions": [item for _, item in valid], "finish_reason": None}
+        request = {**progress.review_input(selected, metadata), "actual_action": action, "actual_text": turn["text"],
+                   "dialogue": _dialogue(history), "initial_chart": chart}
+        refs = {f"D{number:02d}": info for number, info in enumerate(valid, 1)}
+        for reference, row in zip(refs, request["dispositions"]):
+            row["review_id"] = reference
+        request["disposition_refs"] = {reference: item["action_id"] for reference, (_, item) in refs.items()}
+        system = ("核对已发送的 actual_text。此前 dialogue 只提供当时可见证据。回答 action_match 为布尔值；"
+                  "无 selected_action 时填 null。已问动作只有针对新缺口的有效补问才可标为澄清。"
+                  "逐项独立核对处置，不根据当前问句推断尚未给出的答案。" + PROGRESS_REVIEW)
+        try:
+            reply = judge(_messages(system, request))
+        except (PipelineError, OSError, ValueError, TypeError, KeyError) as exc:
+            issues.append({"part": "review", "reason": type(exc).__name__})
+            reply = {}
+        if not isinstance(reply, dict) or set(reply) != {"action_match", "dispositions"}:
+            issues.append({"part": "review", "reason": "invalid_progress_review_shape"})
+        if not isinstance(reply, dict):
+            reply = {}
+        if selected is not None and reply.get("action_match") is not True:
+            issues.append({"part": "action", "reason": "mismatch_or_unverified"})
+            selected, parent = None, None
+        ratings = reply.get("dispositions")
+        for reference, (index, item) in refs.items():
+            verdict = ratings.get(reference) if isinstance(ratings, dict) else None
+            if verdict is True:
+                supported.append(item)
+            else:
+                issues.append({"part": "disposition", "index": index,
+                               "reason": "unsupported" if verdict is False else "unverified"})
+    progress.apply(selected, {"dispositions": supported, "clarification_parent_id": parent}, turn["turn_id"])
+    verified_finish = None
+    if finish is not None:
+        try:
+            if action != "finish":
+                raise InvalidModelOutput("unexpected_progress_finish_reason")
+            progress.validate({"action_id": None, "finish_reason": finish, "dispositions": []}, action, history)
+        except InvalidModelOutput as exc:
+            issues.append({"part": "finish_reason", "reason": str(exc)})
+        else:
+            verified_finish = finish
+    return {"turn_id": turn["turn_id"], "chosen_action_id": selected, "dispositions": supported,
+            "clarification_parent_id": parent, "finish_reason": verified_finish, "update_diagnostics": issues,
+            **progress.snapshot()}
+
+
+def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
+                   doctor, patient, *, max_questions: int, corrections: int, progress_judge=None) -> dict:
+    """Send each legal doctor action once. Optional M2-P metadata never controls the dialogue."""
+    progress = ActionProgress(knowledge) if arm == "M2-P" else None
+    system = prompt_for(arm, bool(progress), advisory=True)
+    turns = [{"turn_id": "T001", "role": "patient", "action": "opening", **opening}]
+    diagnostics, progress_events = [], []
+    status, stop, failed = "completed", "budget_exhaustion", None
+    questions = 0
+    while questions < max_questions:
+        payload = doctor_decision_payload(PROMPT_ARMS[arm], fields, knowledge, chart, turns, max_questions - questions)
+        if progress is not None:
+            payload["sop_progress"] = progress.snapshot()
+        for attempt in range(corrections + 1):
+            raw = None
+            try:
+                raw = doctor(_messages(system, payload))
+                candidate = raw
+                if progress is not None and isinstance(raw, dict):
+                    candidate = {name: raw.get(name) for name in ("action", "text")}
+                action, text = _doctor_action(candidate, [])
+            except (PipelineError, OSError, ValueError, TypeError, KeyError) as exc:
+                reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+                diagnostics.append({"questions_sent": questions, "attempt": attempt, "status": "invalid_doctor_output",
+                                    "reason": reason, "model_output": raw})
+                payload["response_correction"] = {"reason": reason, "instruction": "按本组协议提供有效的 ask 或 finish。"}
+            else:
+                diagnostics.append({"questions_sent": questions, "attempt": attempt, "status": "accepted",
+                                    "reason": None, "model_output": raw})
+                break
+        else:
+            status, stop, failed = "failed", "doctor_output_unavailable", "doctor"
+            break
+        turn = {"turn_id": f"T{len(turns) + 1:03d}", "role": "doctor", "action": action, "text": text}
+        history = [item for item in turns if not item.get("response_unavailable")] if progress is not None else []
+        turns.append(turn)
+        if action == "ask":
+            questions += 1
+            try:
+                reply = patient(turns)
+                turns.append({"turn_id": f"T{len(turns) + 1:03d}", "role": "patient", "action": "reply", **reply})
+            except (PipelineError, OSError, ValueError, TypeError, KeyError):
+                status, stop, failed = "failed", "patient_reply_unavailable", "patient_reply"
+                break
+        if progress is not None:
+            # Only apply verified updates after sending the question, using its original evidence prefix.
+            progress_events.append(_advisory_progress(progress, raw, turn, history, payload.get("initial_chart", []),
+                                                      progress_judge))
+        if action == "finish":
+            stop = "natural_finish"
+            break
+    return {"status": status, "stop_reason": stop, "failure_stage": failed, "turns": turns,
+            "initial_chart": chart, "doctor_questions": questions, "doctor_diagnostics": diagnostics,
+            "sop_progress_events": progress_events}

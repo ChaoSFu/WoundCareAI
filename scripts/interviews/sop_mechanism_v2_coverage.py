@@ -16,6 +16,7 @@ SCOPES = {"current", "other_wound"}
 PERIODS = {"past", "current", "planned", "unspecified"}
 COVERAGE_PROTOCOL = "doctor-question-coverage/numbered-evidence-v2"
 CONTEXT_COVERAGE_PROTOCOL = "doctor-question-coverage/prior-reference-context-v4"
+REPEAT_AUDITED_PROTOCOL = "doctor-question-coverage/independent-repeat-review-v5"
 QUESTION_JUDGE = """
 独立评价当前医生问句明确询问了哪些临床属性。先前医生问句仅用于解析当前指代，不给先前问题打分。
 没有提供患者答案。对象或时段不符用 wrong_scope；仅凭医生问句无法判断用 scope_unclear。
@@ -216,7 +217,7 @@ def _score_question(question: dict, previous: list[dict], options: dict, judge,
 
 
 def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False,
-                    cache: dict | None = None) -> dict:
+                    cache: dict | None = None, repeat_turn_ids: set[str] | None = None) -> dict:
     # Only prior visible context can disambiguate an observed question.
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
@@ -273,17 +274,21 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
         matches = matched.get(turn, []) if turn not in errors else None
         incremental = Fraction(0)
         repeated_components = []
-        uncertain.update(map(tuple, failure_details.get(turn, {}).get("affected", [])))
+        audited_repeat = turn in (repeat_turn_ids or ())
+        if not audited_repeat:
+            uncertain.update(map(tuple, failure_details.get(turn, {}).get("affected", [])))
         if matches is not None or partial_matches.get(turn):
             for match in matches if matches is not None else partial_matches[turn]:
                 if match["scope"] != "matched":
                     continue
                 target, component = match["target_id"], match["component_id"]
                 previous = seen[target][component]
+                if previous:
+                    repeated_components.append([target, component])
+                if audited_repeat:
+                    continue
                 if not previous:
                     incremental += Fraction(weights[target][component], sum(weights[target].values()))
-                else:
-                    repeated_components.append([target, component])
                 previous.append(turn)
                 uncertain.discard((target, component))
         cumulative += incremental
@@ -291,7 +296,8 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
                                  "previously_asked_components": repeated_components,
                                  "validated_partial_matches": partial_matches.get(turn, []),
                                  "context_turn_ids": context_ids.get(turn, []),
-                                 "new_coverage_points": float(incremental) if matches is not None else None,
+                                 "audited_semantic_repeat": audited_repeat,
+                                 "new_coverage_points": float(incremental) if matches is not None or audited_repeat else None,
                                  "verified_new_coverage_points": float(incremental)})
         unknown_here = [list(item) for item in sorted(uncertain) if not seen[item[0]][item[1]]]
         snapshots.append({
@@ -306,7 +312,9 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
     incomplete = bool(unknown) if use_prior_context else bool(errors)
     complete = sum(all(components.values()) for components in seen.values()) if not incomplete else None
     upper = cumulative + sum(Fraction(weights[target][component], sum(weights[target].values())) for target, component in unknown)
-    return {"protocol": CONTEXT_COVERAGE_PROTOCOL if use_prior_context else COVERAGE_PROTOCOL,
+    protocol = REPEAT_AUDITED_PROTOCOL if repeat_turn_ids is not None else (
+        CONTEXT_COVERAGE_PROTOCOL if use_prior_context else COVERAGE_PROTOCOL)
+    return {"protocol": protocol,
             "attempt_errors_by_turn": issues, "failure_details_by_turn": failure_details,
             "unknown_components": unknown,
             "coverage_bounds": [float(cumulative / len(targets)), float(upper / len(targets))] if targets else None,
@@ -315,3 +323,41 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
             "target_count": len(targets), "complete_target_count": complete,
             "coverage_points": float(cumulative) if not incomplete else None, "scoring_failed_turns": errors,
             "questions": questions_scored, "components": seen, "snapshots": snapshots}
+
+
+
+KEY_QUESTION_SCHEMA = "sop-mechanism-key-questions/v1"
+
+
+def validate_key_questions(spec: dict, frozen: dict, targets_sha: str) -> dict:
+    """Register a prespecified subset of existing targets without changing CQCR weights."""
+    if (not isinstance(spec, dict) or spec.get("schema") != KEY_QUESTION_SCHEMA
+            or spec.get("targets_sha256") != targets_sha or not isinstance(spec.get("cases"), dict)
+            or not spec["cases"] or not set(spec["cases"]) <= frozen["cases"].keys()):
+        raise ValueError("关键问题清单须引用当前冻结的独立评价目录与病例。")
+    for case_id, group in spec["cases"].items():
+        options = {target["target_id"]: {dim["id"] for dim in target["components"]}
+                   for target in frozen["cases"][case_id]["targets"]}
+        if not isinstance(group, dict) or not group or not set(group) <= options.keys():
+            raise ValueError(f"关键问题目标无效 · {case_id}")
+        for target, dimensions in group.items():
+            if (not isinstance(dimensions, list) or not dimensions or any(not isinstance(dim, str) for dim in dimensions)
+                    or len(dimensions) != len(set(dimensions)) or not set(dimensions) <= options[target]):
+                raise ValueError(f"关键问题维度无效 · {case_id} / {target}")
+    return spec["cases"]
+
+
+def score_key_questions(coverage: dict, targets: list[dict], key_dimensions: dict) -> dict:
+    unknown = set(map(tuple, coverage["unknown_components"]))
+    scores = []
+    for target in targets:
+        key = target["target_id"]
+        if key not in key_dimensions:
+            continue
+        weights = {dim["id"]: dim["weight"] for dim in target["components"] if dim["id"] in key_dimensions[key]}
+        scored = sum(weight for dim, weight in weights.items() if coverage["components"][key][dim])
+        pending = sum(weight for dim, weight in weights.items() if (key, dim) in unknown)
+        scores.append((Fraction(scored, sum(weights.values())), Fraction(scored + pending, sum(weights.values()))))
+    bounds = [float(sum(side) / len(scores)) for side in zip(*scores)] if scores else None
+    return {"rate": bounds[0] if bounds and bounds[0] == bounds[1] else None,
+            "bounds": bounds, "target_count": len(scores)}

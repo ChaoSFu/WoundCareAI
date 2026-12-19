@@ -3,6 +3,52 @@
 [controlled-v2.1 的变量控制、评价口径和服务器命令](sop_mechanism_controlled_v2_1.md) 单独登记了新版方案。本文保留早期试验口径和结果。
 
 
+
+## controlled-v2.4 自主问诊试跑
+
+六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。
+
+- M0、M1、M2-R、M2-P 使用共同的避免重复提示。合法问句直接发给患者。模型调用或输出格式失败才会触发有限次数的协议纠错。
+- M2-P 的流程进度供下一轮自主决策参考。实际问句发出后，程序依据出问时可见的历史独立核验问句归属和每个处置。未验证的更新记录原因并保留原状态。有效更新仍可写入。收尾声明未达到流程条件时会记录，医生的合法收尾仍然生效。
+- 问诊结束后独立复核实际问句是否无效重复。判定需引用此前同意图的医生问句。已确认的重复消耗一个预算并贡献零新增覆盖。CQCR 继续依据已冻结的目标与维度权重，每个维度最多计一次。任一组均无法看到评分器的覆盖结果。
+- 保留逐问证据、事实和状态账本。技术失败只提供已发生对话的前缀评分。报告中的单问新增分是累计目标覆盖分除以实际提问次数。例如两个等权目标累计得到 1.5 分，提问 6 次，CQCR 为 75%，单问新增为 0.25 个目标分。曲线分别提供已观察对话的均值和已正常终止场次延用终点后的均值，数据在 `coverage_curve.csv`。
+- 关键问题清单须在试跑前登记，可以用 `--key-questions` 提供独立评价清单。格式示例为 `{"schema":"sop-mechanism-key-questions/v1","targets_sha256":"冻结病例评价文件 SHA-256","cases":{"demo_002_e001":{"E001":["presence"]}}}`。病例内目标和维度 ID 从冻结病例评价文件查找。每个目标按选中维度的原权重归一，之后对这些目标平均。留空时关键问题指标报告为缺失。
+
+### 服务器运行
+
+从研究分支取本轮交付的提交。原目录为 12 月 19 日已保存的四病例试跑，可复用已核对的开场记录。以下仅运行 4×6，使用新目录，也可以给相同命令加 `--resume` 续跑同一输出。
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+cd "$repo"
+git fetch origin codex/wound-sop-research-v2
+code="$(mktemp -d /tmp/woundcare-v24.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD
+
+py=/data/conda_envs/envs/wound-asr/bin/python
+base="$repo/data/processed/interviews/sop_evaluation"
+study="$base/core-interview-mechanism-v2/20261219-141556"
+pilot="$study/pilot-4x6-cqcr-v2"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+out="$study/controlled-v2.4-$(date +%Y%m%d-%H%M%S)"
+revision="$("$py" -c 'import json, sys; print(json.load(open(sys.argv[1]))["setup"]["model_revision"])' \
+  "$pilot/experiment_plan.json")"
+
+"$py" "$code/scripts/interviews/sop_mechanism_v2.py" run --phase pilot \
+  --project-root "$repo" --comparison-dir "$comparison" \
+  --original-run-dir "$base/20261210-20261216-pair-v1" \
+  --targets "$study/frozen-case-targets.json" --reuse-openings "$pilot" \
+  --mechanism-revision controlled-v2.4 --max-questions 32 --model-revision "$revision" \
+  --llm-base-url http://127.0.0.1:8001/v1 --out "$out"
+
+cat "$out/report.md"
+)
+```
+
+以下各节为历史试跑口径及命令。
+
 ## controlled-v2.3 开发试跑
 
 主要指标为医生提问覆盖率 CQCR。正确事实采集、患者模拟忠实度和终稿留存分别评分。评价目标和权重沿用已冻结的病例评价目录，实验干预沿用同一份 Qwen SOP。当前目录没有独立预登记的临床关键问题，单独的关键问题覆盖率留空。

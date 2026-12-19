@@ -20,6 +20,7 @@ RATES = (
     "cqcr", "complete_coverage", "appropriate_handling_rate", "necessary_followup_recall", "useful_question_rate",
     "semantic_repeat_rate", "capture_rate", "record_rate", "evidence_retention", "appropriate_termination",
     "program_success_rate", "abnormal_termination_rate", "candidate_repeat_rate", "repeat_recovery_rate", "prefix_cqcr",
+    "key_question_coverage",
 )
 COUNTS = (
     "questions", "coverage_gain_per_question", "model_calls", "doctor_calls", "patient_calls",
@@ -27,6 +28,7 @@ COUNTS = (
     "evaluation_model_calls", "evaluation_tokens", "repeat_recovery_attempts", "repeat_recovery_accepts",
     "repeat_recovery_new_asks", "repeat_recovery_finishes", "progress_review_calls",
     "candidate_review_errors", "recovery_exhaustions", "review_retry_recoveries",
+    "elapsed_question_phase", "elapsed_evaluation_seconds", "progress_update_issues",
 )
 METRIC_NAMES = (*RATES, *COUNTS)
 
@@ -169,6 +171,7 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
             codes = coverage["attempt_errors_by_turn"].get(question["turn_id"], [])
             item = {"turn_id": question["turn_id"], "new_coverage_points": question["new_coverage_points"],
                     "question_number": question["question_number"], "behavior": behavior.get(question["turn_id"]),
+                    "audited_semantic_repeat": question.get("audited_semantic_repeat"),
                     "score_attempt_errors": "|".join(codes),
                     "matched_candidates": (sum(match["scope"] == "matched" for match in question["matches"])
                                            if question["matches"] is not None else None)}
@@ -258,7 +261,8 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
             snapshots.append({**labels, "turn_id": turn["turn_id"], "role": turn["role"],
                               "coverage": current, "observed": observed.get(turn["turn_id"])})
     _csv(out / "question_level_scores.csv", questions, (*identity, "turn_id", "question_number", "new_coverage_points",
-                                                       "matched_candidates", "behavior", "score_attempt_errors"))
+                                                       "matched_candidates", "behavior", "audited_semantic_repeat",
+                                                       "score_attempt_errors"))
     _csv(out / "component_level_scores.csv", components, (*identity, "concept_id", "target_id", "component_id",
                                                            "scope", "period", "weight", "covered", "first_turn",
                                                            "score_status", "attribute_handling", "clarification_review",
@@ -375,19 +379,29 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             for left, right in pairs if "M3" in (left, right) and left in arms and right in arms
         },
     }
+    key_spec = plan.get("key_questions")
     report = {"plan": plan, "arms": summaries, "contrasts": comparisons, "runs": rows,
               "matched_question_budgets": matched_budget, "m3_static_route_comparison": state_effects,
               "conditional_observability_sensitivity": sensitivity,
-              "key_question_coverage": {"status": "unavailable_no_predeclared_independent_key_targets"},
+              "key_question_coverage": {"status": ("prespecified" if key_spec else
+                                                   "unavailable_no_predeclared_independent_key_targets"),
+                                        "sha256": key_spec["sha256"] if key_spec else None,
+                                        "scored_runs": sum(row.get("key_question_coverage") is not None for row in rows)},
               "review_status": "pending_clinical_review"}
     _write_tables(out, rows, checkpoints, comparisons)
+    _csv(out / "coverage_curve.csv",
+         [{"arm": arm, **point} for arm, summary in summaries.items() for point in summary["coverage_curve"]],
+         ("arm", "question_budget", "observed_scenes", "carried_forward_scenes", "planned_scenes",
+          "observed_only_macro", "fixed_budget_macro_with_terminal_carry"))
     write_json(out / "report.json", report)
+    autonomous = plan["setup"].get("repeat_review") == "after_interview"
     lines = ["# 伤口问诊机制 V2 开发对照", "",
              f"覆盖协议 `{plan.get('coverage_protocol', 'unavailable')}`。"
              f"机制版本 `{plan['setup'].get('mechanism_revision', 'original-v2')}`。",
              "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
              ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
-              if plan["setup"].get("mechanism_revision") in {"controlled-v2.1", "controlled-v2.2", "controlled-v2.3"}
+              if plan["setup"].get("mechanism_revision") in {
+                  "controlled-v2.1", "controlled-v2.2", "controlled-v2.3", "controlled-v2.4"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              "| 组别 | 已记录 / 计划 | CQCR 及有分场次 | 完全覆盖 | 有效提问 | 必要追问 | 重复率 | 提问 | 合理终止 | 调用 | Tokens |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -397,8 +411,8 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             return "—" if value is None else f"{value:.1%}" if metric in RATES else f"{value:.1f}"
         lines.append(f"| {arm} | {summary['reported']} / {summary['planned']} | {fmt('cqcr')} "
                      f"({summary['macro']['cqcr']['scored_runs']}) | " + " | ".join(fmt(metric) for metric in
-                     ("complete_coverage", "useful_question_rate", "necessary_followup_recall", "semantic_repeat_rate",
-                      "questions", "appropriate_termination", "model_calls", "total_tokens")) + " |")
+                     ("key_question_coverage", "necessary_followup_recall", "semantic_repeat_rate",
+                      "questions", "coverage_gain_per_question", "appropriate_termination")) + " |")
     lines.extend(["", "## CQCR 病例配对差", ""])
     for name, metrics in comparisons.items():
         result = metrics["cqcr"]
@@ -406,15 +420,14 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         effect = "缺失" if diff is None else f"{diff:+.2f} 个百分点"
         lines.append(f"- {name} · {effect} · {result['paired_runs']}/{result['planned_pairs']} 对。")
     lines.extend(["", "## 问诊终止", "",
-                  "| 组别 | 问诊完成 | 循环中断 | 其他失败 | 循环后新方案尝试 / 验证通过 |",
-                  "| --- | ---: | ---: | ---: | ---: |"])
-    for arm in arms:
-        group = [row for row in rows if row["arm"] == arm]
-        loops = sum(row["stop_reason"] == "loop_guard" for row in group)
-        finished = sum(row["status"] == "completed" and row["stop_reason"] != "loop_guard" for row in group)
-        attempts = sum(row["repeat_recovery_attempts"] for row in group)
-        accepts = sum(row["repeat_recovery_accepts"] for row in group)
-        lines.append(f"| {arm} | {finished} | {loops} | {len(group) - finished - loops} | {attempts} / {accepts} |")
+                  "| 组别 | 主动结束 | 预算耗尽 | 确定性调度结束 | 技术失败 | 历史重复拦截 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |"])
+    for arm, summary in summaries.items():
+        counts = summary["completion_classes"]
+        lines.append(f"| {arm} | " + " | ".join(str(counts.get(category, 0)) for category in
+                     ("doctor_finished", "budget_exhaustion", "deterministic_schedule_finished",
+                      "technical_failure", "historical_repeat_guard")) + " |")
+    lines.append("主动结束、预算耗尽和确定性调度结束均可纳入整场覆盖评价。临床合理结束另行评审。")
     for arm, summary in summaries.items():
         reasons = "，".join(f"{code} {count} 场" for code, count in sorted(summary["stop_reasons"].items()))
         checks = summary["question_review_completeness"]
@@ -422,7 +435,8 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
     lines.extend(["", "## 条件可观察性和关键问题", "",
                   f"M3 有 {len(risk_cases)} 个病例轮次的条件字段在前序对应答话中被标记为可能受模拟异常影响。"
                   "成对排除的敏感性结果见 report.json。主分析仍保留所有计划场次。",
-                  "冻结独立评价目录尚未预登记关键问题，关键问题覆盖率保留为缺失。"])
+                  ("关键问题覆盖率只使用预登记的独立维度清单，病例和有效分母见 report.json。" if key_spec
+                   else "冻结独立评价目录尚未预登记关键问题，关键问题覆盖率保留为缺失。")])
     lines.extend(["", "## CQCR 缺分诊断", ""])
     failed = Counter(reason for row in rows for turn in row["scoring_failed_turns"]
                      for reason in row["coverage_attempt_errors"][turn][-1:])
@@ -431,17 +445,16 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
     for reason, count in sorted(failed.items()):
         lines.append(f"- {reason} · {count} 问")
     lines.extend(["", "## 阶段成本与重复判定", "",
-                  "| 组别 | 问诊调用 / token | 终稿生成调用 / token | 终点评审调用 / token | 独立评价调用 / token | 重复候选 / 已判 / 已生成 |",
+                  "| 组别 | 问诊调用 / token / 秒 | 终稿生成调用 / token / 秒 | 终点评审调用 / token / 秒 | 独立评价调用 / token / 秒 | 问诊墙钟秒 / 独立评价墙钟秒 |",
                   "| --- | --- | --- | --- | --- | --- |"])
     for arm, summary in summaries.items():
         def cost_text(phase):
             cost = summary["phase_cost"][phase]
-            return " / ".join("—" if cost[key] is None else f"{cost[key]:.1f}" for key in ("calls", "tokens"))
-        group = [row for row in rows if row["arm"] == arm]
-        repeat = " / ".join(str(sum(row[key] for row in group)) for key in
-                            ("candidate_repeat_count", "candidate_repeat_denominator", "ask_candidates_generated"))
+            return " / ".join("—" if cost[key] is None else f"{cost[key]:.1f}" for key in ("calls", "tokens", "call_seconds"))
+        wall = [summary["macro"][key]["mean"] for key in ("elapsed_question_phase", "elapsed_evaluation_seconds")]
+        wall_times = " / ".join("—" if value is None else f"{value:.1f}" for value in wall)
         lines.append(f"| {arm} | " + " | ".join(cost_text(key) for key in
-                     ("interview", "record_generation", "outcome_judging", "independent_evaluation")) + f" | {repeat} |")
+                     ("interview", "record_generation", "outcome_judging", "independent_evaluation")) + f" | {wall_times} |")
     lines.extend(["", "## 有效评价分母与终止原因", ""])
     for arm, summary in summaries.items():
         denom = summary["evaluation_denominators"]
@@ -464,16 +477,20 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
     lines.extend(["", "追问机会判定与评分异常（含已纠正的重试）"])
     for arm, summary in summaries.items():
         lines.append(f"- {arm} · {summary['followup_opportunity_grades']} · {summary['followup_error_codes']}")
-    lines.extend(["", "## 恢复额外成本", "",
-                  "| 组别 | 额外调用均值 | token 均值 | 恢复失败次数 | 候选审查失败次数 |",
-                  "| --- | ---: | ---: | ---: | ---: |"])
-    for arm, summary in summaries.items():
-        cost = summary["recovery_cost_mean"]
-        calls = "—" if cost["calls"] is None else f"{cost['calls']:.1f}"
-        tokens = "—" if cost["tokens"] is None else f"{cost['tokens']:.1f}"
-        group = [row for row in rows if row["arm"] == arm]
-        lines.append(f"| {arm} | {calls} | {tokens} | {sum(row['recovery_exhaustions'] for row in group)} | "
-                     f"{sum(row['candidate_review_errors'] for row in group)} |")
+    if autonomous:
+        issues = sum(row["progress_update_issues"] for row in rows)
+        lines.append(f"\n问诊阶段未执行重复拦截。记录了 {issues} 项 M2-P 进度更新诊断，详见执行轨迹。")
+    else:
+        lines.extend(["", "## 恢复额外成本", "",
+                      "| 组别 | 额外调用均值 | token 均值 | 恢复失败次数 | 候选审查失败次数 |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for arm, summary in summaries.items():
+            cost = summary["recovery_cost_mean"]
+            calls = "—" if cost["calls"] is None else f"{cost['calls']:.1f}"
+            tokens = "—" if cost["tokens"] is None else f"{cost['tokens']:.1f}"
+            group = [row for row in rows if row["arm"] == arm]
+            lines.append(f"| {arm} | {calls} | {tokens} | {sum(row['recovery_exhaustions'] for row in group)} | "
+                         f"{sum(row['candidate_review_errors'] for row in group)} |")
     if state_effects:
         lines.append(f"\nM3 与 M3-static 有 {sum(row['asked_route_changed'] for row in state_effects)}/{len(state_effects)} "
                      "对的实际提问规则序列不同。触发、复用和交接细目见 JSON。")
