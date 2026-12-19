@@ -15,6 +15,7 @@ REFERENCE_SCHEMA = "sop-interview-reference-ledger/v2"
 SCOPES = {"current", "other_wound"}
 PERIODS = {"past", "current", "planned", "unspecified"}
 COVERAGE_PROTOCOL = "doctor-question-coverage/numbered-evidence-v2"
+CONTEXT_COVERAGE_PROTOCOL = "doctor-question-coverage/prior-reference-context-v3"
 QUESTION_JUDGE = """
 独立评价当前医生问句明确询问了哪些临床属性。先前医生问句仅用于解析当前指代，不给先前问题打分。
 没有提供患者答案。对象或时段不符用 wrong_scope；仅凭医生问句无法判断用 scope_unclear。
@@ -23,20 +24,31 @@ QUESTION_JUDGE = """
 只返回 {"matches":[{"component":"A001","clause":"Q1","scope":"matched"}]}。
 scope 仅允许 matched、wrong_scope 或 scope_unclear。完全没有相应属性时返回 {"matches":[]}。
 """.strip()
-MATCH_SCOPES = {"matched", "wrong_scope", "scope_unclear"}
+CONTEXT_INSTRUCTION = """
+若提供 earlier_patient_context，仅用于消歧医生问句省略的对象、时段或属性。只以当前医生问句为评分证据。
+上下文里的否认、拒答、未知以及陈述是否正确均不影响提问得分，不能把患者提到的字段当作医生问到的字段。
+范围错误可细分 wrong_subject 或 wrong_time；无法确认仍用 scope_unclear。
+""".strip()
+REFERENCE_CUE = re.compile(r"刚才|您说|这个|那个|这处|那处|这边|那边|多久|多严重|多疼|后来|之前呢|现在呢|哪一侧|什么程度|哪一边|哪天开始")
+MATCH_SCOPES = {"matched", "wrong_scope", "wrong_subject", "wrong_time", "scope_unclear"}
 CLAUSE_BOUNDARY = re.compile(r"(?<=[。！？?；;])\s*|[\r\n]+")
 RECOVERY = {
     "response_shape": "只返回一个含 matches 数组的 JSON 对象。",
     "match_shape": "每项只填写 component、clause 和 scope。",
     "unknown_component": "component 必须从 options 中复制属性编号。",
     "unknown_clause": "clause 必须从当前问句的 clauses 中复制编号。",
-    "unknown_scope": "scope 只使用 matched、wrong_scope 或 scope_unclear。",
+    "unknown_scope": "scope 只使用协议规定的范围枚举。",
     "conflicting_scope": "同一属性保留一项范围判断，勿列互相矛盾的结论。",
 }
 
 
 class CoverageOutputError(ValueError):
     """A validated, non-identifying response error code."""
+
+    def __init__(self, code: str, partial: list[dict] | None = None, affected: set[str] | None = None):
+        super().__init__(code)
+        self.partial = partial or []
+        self.affected = affected
 
 
 
@@ -136,46 +148,70 @@ def _parse_matches(raw: object, clauses: dict[str, str], options: dict[str, dict
     if not isinstance(raw, dict) or set(raw) != {"matches"} or not isinstance(raw["matches"], list):
         raise CoverageOutputError("response_shape")
     matches = {}
+    failures = []
+    affected = set()
+    conflicts = set()
     for match in raw["matches"]:
         if not isinstance(match, dict) or set(match) != {"component", "clause", "scope"}:
-            raise CoverageOutputError("match_shape")
+            failures.append("match_shape")
+            affected.update(options)
+            continue
         key, clause, scope = match["component"], match["clause"], match["scope"]
         if not isinstance(key, str) or key not in options:
-            raise CoverageOutputError("unknown_component")
+            failures.append("unknown_component")
+            affected.update(options)
+            continue
         if not isinstance(clause, str) or clause not in clauses:
-            raise CoverageOutputError("unknown_clause")
+            failures.append("unknown_clause")
+            affected.add(key)
+            continue
         if not isinstance(scope, str) or scope not in MATCH_SCOPES:
-            raise CoverageOutputError("unknown_scope")
+            failures.append("unknown_scope")
+            affected.add(key)
+            continue
         if key in matches:
             if matches[key]["scope"] != scope:
-                raise CoverageOutputError("conflicting_scope")
+                failures.append("conflicting_scope")
+                affected.add(key)
+                conflicts.add(key)
             continue
         matches[key] = {**{field: options[key][field] for field in ("target_id", "component_id")},
                         "clause_id": clause, "scope": scope, "evidence": clauses[clause]}
+    if failures:
+        raise CoverageOutputError(failures[0], [value for key, value in matches.items() if key not in conflicts], affected)
     return list(matches.values())
 
 
-def _score_question(question: dict, previous: list[dict], options: dict, judge) -> tuple[list[dict] | None, list[str]]:
+def _score_question(question: dict, previous: list[dict], options: dict, judge,
+                    context: list[dict] | None) -> tuple[list[dict] | None, list[str], list[dict], set[str], dict]:
     pieces = [piece.strip() for piece in CLAUSE_BOUNDARY.split(question["text"]) if piece.strip()]
     clauses = {f"Q{i}": piece for i, piece in enumerate(pieces, 1)}
     payload = {"prior_doctor_questions": previous, "question": {**question, "clauses": clauses}, "options": options}
+    system = QUESTION_JUDGE
+    if context is not None:
+        system += "\n\n" + CONTEXT_INSTRUCTION
+        if context:
+            payload["earlier_patient_context"] = context
     issues = []
     for _ in range(2):
         try:
-            return _parse_matches(judge(_messages(QUESTION_JUDGE, payload)), clauses, options), issues
+            return _parse_matches(judge(_messages(system, payload)), clauses, options), issues, [], set(), clauses
         except CoverageOutputError as exc:
             code = str(exc)
+            partial, affected = exc.partial, set(options) if exc.affected is None else exc.affected
         except LLMOutputError:
             code = "model_output_error"
+            partial, affected = [], set(options)
         except (PipelineError, OSError):
             code = "judge_service_error"
+            partial, affected = [], set(options)
         issues.append(code)
         payload["response_correction"] = RECOVERY.get(code, "请按指定 JSON 结构返回，仅引用列出的编号。")
-    return None, issues
+    return None, issues, partial, affected, clauses
 
 
-def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
-    # The scoring request cannot see any patient reply, disclosure, arm or state.
+def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False) -> dict:
+    # Only prior visible context can disambiguate an observed question.
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
     weights = {target["target_id"]: {item["id"]: item["weight"] for item in target["components"]} for target in targets}
@@ -183,20 +219,38 @@ def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
     matched = {}
     errors = []
     issues = {}
+    partial_matches, failure_details, context_ids = {}, {}, {}
+    prior_patients = []
+    contexts = {}
+    if use_prior_context:
+        for turn in turns:
+            if turn["role"] == "patient":
+                prior_patients.append({"turn_id": turn["turn_id"], "text": turn["text"]})
+            elif turn.get("action") == "ask":
+                text = turn["text"].strip()
+                contexts[turn["turn_id"]] = prior_patients[-2:] if REFERENCE_CUE.search(text) else []
     for index, question in enumerate(questions):
         if options:
             turn = question["turn_id"]
-            matches, codes = _score_question(question, questions[:index], options, judge)
+            context = contexts.get(turn) if use_prior_context else None
+            matches, codes, partial, affected, clauses = _score_question(question, questions[:index], options, judge, context)
+            context_ids[turn] = [item["turn_id"] for item in context or []]
             if codes:
                 issues[turn] = codes
             if matches is None:
                 errors.append(turn)
+                failure_details[turn] = {"affected": [[options[key]["target_id"], options[key]["component_id"]]
+                                                      for key in sorted(affected)], "evidence_clauses": clauses,
+                                         "error_codes": codes}
+                if use_prior_context:
+                    partial_matches[turn] = partial
             else:
                 matched[turn] = matches
     seen = {}
     for target, values in weights.items():
         seen[target] = {component: [] for component in values}
     cumulative = Fraction(0)
+    uncertain = set()
     snapshots = [{"question_number": 0, "covered_components": [],
                   "uncovered_components": [[target, component] for target, components in seen.items()
                                            for component in components], "coverage_points": 0.0}]
@@ -206,8 +260,9 @@ def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
         matches = matched.get(turn, []) if turn not in errors else None
         incremental = Fraction(0)
         repeated_components = []
-        if matches is not None:
-            for match in matches:
+        uncertain.update(map(tuple, failure_details.get(turn, {}).get("affected", [])))
+        if matches is not None or partial_matches.get(turn):
+            for match in matches if matches is not None else partial_matches[turn]:
                 if match["scope"] != "matched":
                     continue
                 target, component = match["target_id"], match["component_id"]
@@ -217,20 +272,32 @@ def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
                 else:
                     repeated_components.append([target, component])
                 previous.append(turn)
+                uncertain.discard((target, component))
         cumulative += incremental
         questions_scored.append({"turn_id": turn, "question_number": index, "matches": matches,
                                  "previously_asked_components": repeated_components,
+                                 "validated_partial_matches": partial_matches.get(turn, []),
+                                 "context_turn_ids": context_ids.get(turn, []),
                                  "new_coverage_points": float(incremental) if matches is not None else None})
+        unknown_here = [list(item) for item in sorted(uncertain) if not seen[item[0]][item[1]]]
         snapshots.append({
             "turn_id": turn, "question_number": index,
             "covered_components": [[target, component] for target in seen for component, refs in seen[target].items() if refs],
             "uncovered_components": [[target, component] for target in seen for component, refs in seen[target].items() if not refs],
-            "coverage_points": float(cumulative), "incomplete_to_here": any(item["turn_id"] in errors for item in questions[:index]),
+            "coverage_points": float(cumulative), "incomplete_to_here": bool(unknown_here) if use_prior_context
+            else any(item["turn_id"] in errors for item in questions[:index]),
+            "unknown_components": unknown_here,
         })
-    complete = sum(all(components.values()) for components in seen.values()) if not errors else None
-    return {"protocol": COVERAGE_PROTOCOL, "attempt_errors_by_turn": issues,
-            "cqcr": float(cumulative / len(targets)) if targets and not errors else None,
+    unknown = [[target, component] for target, component in sorted(uncertain) if not seen[target][component]]
+    incomplete = bool(unknown) if use_prior_context else bool(errors)
+    complete = sum(all(components.values()) for components in seen.values()) if not incomplete else None
+    upper = cumulative + sum(Fraction(weights[target][component], sum(weights[target].values())) for target, component in unknown)
+    return {"protocol": CONTEXT_COVERAGE_PROTOCOL if use_prior_context else COVERAGE_PROTOCOL,
+            "attempt_errors_by_turn": issues, "failure_details_by_turn": failure_details,
+            "unknown_components": unknown,
+            "coverage_bounds": [float(cumulative / len(targets)), float(upper / len(targets))] if targets else None,
+            "cqcr": float(cumulative / len(targets)) if targets and not incomplete else None,
             "complete_coverage": complete / len(targets) if targets and complete is not None else None,
             "target_count": len(targets), "complete_target_count": complete,
-            "coverage_points": float(cumulative) if not errors else None, "scoring_failed_turns": errors,
+            "coverage_points": float(cumulative) if not incomplete else None, "scoring_failed_turns": errors,
             "questions": questions_scored, "components": seen, "snapshots": snapshots}

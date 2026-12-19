@@ -15,7 +15,11 @@ from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_
 from scripts.interviews.sop_dialogue_runtime import PATIENT_SYSTEM
 from scripts.interviews.sop_mechanism_v2_audit import BEHAVIOR_JUDGE, PATIENT_JUDGE, replay_observed
 from scripts.interviews.sop_mechanism_v2_coverage import CATALOG_SCHEMA, QUESTION_JUDGE, freeze_reference, score_questions
-from scripts.interviews.sop_mechanism_v2_policy import ALTERNATE_RECOVERY, ARMS, SEMANTIC_GATE, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_policy import (
+    ALTERNATE_RECOVERY, ARMS, EARLY_RECOVERY, MECHANISM_REVISION, SEMANTIC_GATE, prompt_for, run_policy,
+)
+from scripts.interviews.sop_mechanism_v2_progress import ActionProgress
+from scripts.interviews.sop_mechanism_v2_review import REVIEW, audit_behavior_attributes, audit_disclosure
 
 
 FIELD = "wound.pain"
@@ -118,6 +122,106 @@ class MechanismV2Test(unittest.TestCase):
         self.assertEqual(result["questions"][0]["matches"][0]["evidence"], "大概有多疼？")
         self.assertIn("clauses", payload(reply.call_args.args[0])["response_correction"])
 
+    def test_prior_context_only_for_resolution_and_partial_score_is_bounded(self):
+        prefix = [patient("T001", "脚上的伤口。"), doctor("T002", "这处伤口疼吗？"),
+                  patient("T003", "走路时疼。"), doctor("T004", "多严重？")]
+
+        def assess(messages):
+            request = payload(messages)
+            if request["question"]["turn_id"] == "T002":
+                return {"matches": [{"component": "A001", "clause": "Q1", "scope": "matched"}]}
+            self.assertEqual(request["earlier_patient_context"][-1], {"turn_id": "T003", "text": "走路时疼。"})
+            self.assertNotIn("被测当前答案", messages[1]["content"])
+            return {"matches": [{"component": "A002", "clause": "Q1", "scope": "wrong_time"},
+                                {"component": "A003", "clause": "Q9", "scope": "matched"}]}
+
+        for answer in ("被测当前答案是错的", "被测当前答案拒绝提供"):
+            score = score_questions([*prefix, patient("T005", answer)], self.targets, assess, use_prior_context=True)
+            self.assertEqual(score["unknown_components"], [["E001", "intensity"]])
+            self.assertEqual(score["coverage_bounds"], [1 / 3, 2 / 3])
+            self.assertIsNone(score["cqcr"])
+            self.assertEqual(score["questions"][-1]["validated_partial_matches"][0]["scope"], "wrong_time")
+            self.assertEqual(score["failure_details_by_turn"]["T004"]["affected"], [["E001", "intensity"]])
+
+    def test_action_progress_slots_require_reasons_and_stop_after_clarification(self):
+        knowledge = {"steps": [
+            {"id": "s1", "kind": "collect", "prompts": {"wound.pain": "x", "wound.location": "y"}},
+            {"id": "s2", "kind": "clarify", "prompts": {"wound.pain": "z"}},
+        ]}
+        graph = ActionProgress(knowledge)
+        self.assertEqual(graph.snapshot()["selectable_action_ids"], ["A001", "A002", "A004"])
+        action = {"action_id": "A001", "finish_reason": None, "dispositions": []}
+        key, metadata = graph.validate(action, "ask", [])
+        graph.apply(key, metadata, "T002")
+        self.assertEqual(graph.snapshot()["actions"]["A001"]["state"], "asked")
+        self.assertIn("A003", graph.snapshot()["selectable_action_ids"])
+        key, metadata = graph.validate(action, "ask", [])
+        graph.apply(key, metadata, "T004")
+        self.assertEqual(graph.snapshot()["actions"]["A001"]["state"], "clarified")
+        with self.assertRaisesRegex(ValueError, "invalid_progress_action"):
+            graph.validate(action, "ask", [])
+        end = {"action_id": None, "finish_reason": "remaining_items_deferred", "dispositions": [
+            {"action_id": "A001", "state": "deferred", "reason": "uncertain", "turn_ids": ["T005"]},
+            {"action_id": "A002", "state": "handled", "reason": "reused_visible_information", "turn_ids": ["T005"]},
+            {"action_id": "A003", "state": "skipped", "reason": "condition_not_met", "turn_ids": ["T005"]},
+        ]}
+        with self.assertRaisesRegex(ValueError, "invalid_progress_disposition_evidence"):
+            graph.validate(end, "finish", [])
+        key, metadata = graph.validate(end, "finish", [patient("T005", "脚上的说不准。")])
+        graph.apply(key, metadata, "T006")
+        self.assertEqual(graph.snapshot()["selectable_action_ids"], ["A004"])
+
+        explicit = ActionProgress(knowledge)
+        key, metadata = explicit.validate(action, "ask", [])
+        explicit.apply(key, metadata, "T002")
+        followup = {**action, "action_id": "A003"}
+        key, metadata = explicit.validate(followup, "ask", [])
+        explicit.apply(key, metadata, "T004")
+        self.assertEqual(explicit.snapshot()["actions"]["A001"]["state"], "clarified")
+        self.assertEqual(explicit.snapshot()["actions"]["A001"]["clarification_turn_id"], "T004")
+        self.assertNotIn("A001", explicit.snapshot()["selectable_action_ids"])
+        self.assertNotIn("A003", explicit.snapshot()["selectable_action_ids"])
+
+    def test_guard_error_is_retried_by_guard_without_further_doctor_calls(self):
+        judge = Mock(return_value={"malformed": True})
+        doctor_chat = Mock(side_effect=[{"action": "ask", "text": "疼吗？"}, {"action": "ask", "text": "什么时候疼？"}])
+        outcome = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, doctor_chat,
+                             Mock(return_value=OPENING), judge, mechanism_revision=MECHANISM_REVISION,
+                             recovery_policy=EARLY_RECOVERY)
+        self.assertEqual((outcome["stop_reason"], outcome["failure_stage"]), ("semantic_repeat_guard_invalid", "repeat_guard"))
+        self.assertEqual(outcome["doctor_diagnostics"][-1]["status"], "review_failed")
+        self.assertEqual(doctor_chat.call_count, 2)
+        self.assertEqual(judge.call_count, 2)
+        self.assertIn("review_correction", payload(judge.call_args.args[0]))
+
+    def test_behavior_and_patient_review_keep_valid_items_after_local_failures(self):
+        dialogue = {"status": "completed", "stop_reason": "natural_finish", "turns": [
+            {**patient("T001", PRIVATE_VALUE), "action": "opening",
+             "disclosures": [{"fact_id": "private_fact", "quote": PRIVATE_VALUE}]},
+            doctor("T002", "这里疼吗？"), patient("T003", "不确定。"),
+        ]}
+        coverage = score_questions(dialogue["turns"], self.targets,
+                                   Mock(return_value={"matches": [{"component": "A001", "clause": "Q1", "scope": "matched"}]}))
+
+        def assess(messages):
+            system, data = messages[0]["content"], payload(messages)
+            if system == REVIEW["questions"]:
+                return {"rows": [{"id": "T002", "grade": "useful"}]}
+            if system == REVIEW["termination"]:
+                return {"rows": [{"id": "end", "grade": "appropriate"}]}
+            if system == REVIEW["patient"]:
+                return {"rows": [{"id": "T003", "codes": ["uncertain"], "quote": None}]}
+            return {"rows": [{"id": key, "grade": "nonsense"} for key in data["items_to_review"]]}
+
+        behavior = audit_behavior_attributes(dialogue, coverage, self.targets, assess)
+        self.assertEqual(behavior["status"], "partial_candidate")
+        self.assertEqual(behavior["measures"]["useful_question_rate"], 1)
+        self.assertEqual(behavior["measures"]["appropriate_termination"], 1)
+        self.assertEqual(behavior["effective_denominators"]["attributes"], 1)
+        patient_review = audit_disclosure(dialogue, self.case["facts"], assess)
+        self.assertEqual(patient_review["validated_turns"], 1)
+        self.assertEqual(patient_review["disclosure_rule_violations"], {"T001": ["premature"]})
+
     def test_reference_does_not_collapse_other_wounds_or_pass_answers_into_targets(self):
         overrides = {self.case["case_id"]: [
             {"evaluation_id": FIELD, "scope": scope, "period": period, "subject_label": label,
@@ -203,6 +307,20 @@ class MechanismV2Test(unittest.TestCase):
         self.assertEqual(recorded["candidates"][0]["reason"], "previously_blocked_candidate")
         self.assertEqual(recorded["candidates"][1]["status"], "accepted")
 
+    def test_early_recovery_ranks_alternatives_before_further_doctor_correction(self):
+        same = {"action": "ask", "text": "疼吗？"}
+        different = {"action": "ask", "text": "什么时候第一次发现的？"}
+        finish = {"action": "finish", "text": "谢谢。"}
+        repeated = {"relation": "repeat", "related_turn_ids": ["T002"], "reason": "same_intent"}
+        fresh = {"relation": "new", "related_turn_ids": [], "reason": "distinct"}
+        chat = Mock(side_effect=[same, same, {"actions": [different]}, finish])
+        run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, chat,
+                         Mock(return_value=OPENING), Mock(side_effect=[repeated, fresh]), corrections=3,
+                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY)
+        self.assertEqual(chat.call_count, 4)
+        self.assertEqual(run["recovery_events"][0]["trigger_attempt"], 0)
+        self.assertEqual(run["stop_reason"], "natural_finish")
+
     def test_frozen_progress_probe_reuses_original_history_and_rejects_bad_nodes(self):
         same = {"action": "ask", "text": "疼吗？", "node_id": "pain", "defer_node_ids": []}
         reason = {"relation": "repeat", "related_turn_ids": ["T002"], "reason": "same_intent"}
@@ -223,7 +341,11 @@ class MechanismV2Test(unittest.TestCase):
             return {"actions": [{**same, "node_id": "unmapped"}, {**same, "text": "还有什么要补充吗？", "node_id": "closing"}]}
 
         with patch.object(study, "local_chat", side_effect=model) as model_calls:
-            [result] = repeat_probe.run_probe(plan, [(row, checkpoint, "fixture")], self.mapping, LABELS, [], [])
+            early, result = repeat_probe.run_probe(plan, [(row, checkpoint, "fixture")], self.mapping, LABELS, [], [],
+                                                   timing="paired")
+        self.assertEqual(early["saved_prior_doctor_attempts"], 1)
+        self.assertEqual(result["saved_prior_doctor_attempts"], 2)
+        self.assertEqual(model_calls.call_count, 4)
         self.assertEqual([item["role"] for item in result["calls"]], ["doctor", "repeat_guard"])
         self.assertEqual(payload(model_calls.call_args_list[0].args[2])["sop_progress"]["visited_node_ids"], ["pain"])
         self.assertEqual(run["doctor_questions"], 1)
@@ -259,16 +381,37 @@ class MechanismV2Test(unittest.TestCase):
         if system == PATIENT_SYSTEM:
             self.assertFalse({"arm", "sop", "sop_progress", "targets", "field_definitions"} & data.keys())
             return OPENING if data["phase"] == "opening" else {"text": "说不准。", "disclosures": []}
-        if system in {prompt_for(arm) for arm in study.PROMPT_ARMS}:
+        if system in {prompt_for(arm, controlled) for arm in study.PROMPT_ARMS for controlled in (True, False)}:
             self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
             already_asked = any(item["role"] == "doctor" for item in data["dialogue"])
             response = {"action": "finish", "text": "谢谢。"} if already_asked else {"action": "ask", "text": "疼吗？"}
             if "sop_progress" in data:
-                response |= {"node_id": None if already_asked else "pain", "defer_node_ids": []}
+                if "actions" in data["sop_progress"]:
+                    response |= {"action_id": None if already_asked else "A001",
+                                 "finish_reason": "interview_complete" if already_asked else None, "dispositions": []}
+                else:
+                    response |= {"node_id": None if already_asked else "pain", "defer_node_ids": []}
             return response
-        if system == QUESTION_JUDGE:
-            self.assertNotIn("说不准", messages[1]["content"])
+        if system.startswith(QUESTION_JUDGE):
+            self.assertNotIn("reference_facts", data)
+            self.assertTrue(all(row["turn_id"] < data["question"]["turn_id"]
+                                for row in data.get("earlier_patient_context", [])))
             return judge_answer(data, {"T002": [("E001", "presence", "matched")]})
+        if system in REVIEW.values():
+            rows = []
+            for key in data["items_to_review"]:
+                if system == REVIEW["questions"]:
+                    rows.append({"id": key, "grade": "useful"})
+                elif system == REVIEW["termination"]:
+                    rows.append({"id": key, "grade": "appropriate"})
+                elif system == REVIEW["patient"]:
+                    rows.append({"id": key, "codes": ["ok"], "quote": None})
+                elif system == REVIEW["handling"]:
+                    rows.append({"id": key, "grade": "unhandled", "doctor_turn_id": None, "source_id": None,
+                                 "spontaneous_turn_ids": [], "chart_ids": []})
+                else:
+                    rows.append({"id": key, "grade": "none", "patient_turn_id": None, "doctor_turn_id": None})
+            return {"rows": rows}
         if system == BEHAVIOR_JUDGE:
             return {"questions": [{"turn_id": row["turn_id"], "grade": "useful"} for row in data["dialogue"]
                                   if row["action"] == "ask"], "followups": [], "termination": "appropriate",
@@ -317,6 +460,22 @@ class MechanismV2Test(unittest.TestCase):
                 args.model_revision = "changed"
                 with self.assertRaisesRegex(ValueError, "续跑须使用相同"):
                     study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                args.model_revision = "test"
+                args.reuse_openings = args.out
+                args.out = base / "controlled"
+                args.resume = False
+                args.mechanism_revision = MECHANISM_REVISION
+                args.repeat_recovery = EARLY_RECOVERY
+                controlled = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertEqual(len(controlled["runs"]), 24)
+                self.assertTrue(all(row["behavior_status"] == "automatic_candidate" for row in controlled["runs"]))
+                openings = json.loads((args.out / "evaluation_manifest.json").read_text())["shared_openings"]
+                self.assertTrue(all(row["source_opening_sha256"] and not row["calls"] for row in openings))
+                old_dir = args.reuse_openings
+                args.command, args.source, args.out = "replay", old_dir, base / "frozen-review"
+                result = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertEqual(len(result["runs"]), 24)
+                self.assertTrue(all(row["behavior_status"] == "automatic_candidate" for row in result["runs"]))
 
     def test_replays_historical_checkpoints_without_changing_source_or_resimulating(self):
         with tempfile.TemporaryDirectory() as directory:

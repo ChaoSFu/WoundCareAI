@@ -112,7 +112,8 @@ def _restore_decision(record: dict, knowledge: dict, labels: dict, max_questions
     return shared, progress, guard
 
 
-def run_probe(plan: dict, checkpoints: list, mapping: dict, labels: dict, case_ids: list[str], arms: list[str]) -> list[dict]:
+def run_probe(plan: dict, checkpoints: list, mapping: dict, labels: dict, case_ids: list[str], arms: list[str],
+              timing: str = "late") -> list[dict]:
     setup = plan["setup"]
     if setup.get("repeat_recovery"):
         raise ValueError("此探针用于尚未启用排序候选恢复的原试跑。")
@@ -124,17 +125,24 @@ def run_probe(plan: dict, checkpoints: list, mapping: dict, labels: dict, case_i
         raise ValueError("未选择到可重放的循环中断。")
     results = []
     for row, record, revision in selected:
-        calls = Calls(setup, seeds[row["case_id"], row["repeat"]])
         dialogue = record["dialogue"]
-        shared, progress, guard = _restore_decision(record, mapping["knowledge"], labels, setup["max_questions"],
-                                                     calls.chat("repeat_guard"))
-        action, trace = recover_ordered_alternatives(shared, dialogue["turns"], _terminal_rejections(dialogue),
-                                                      progress, guard, calls.chat("doctor"))
-        outcome = {"case_id": row["case_id"], "arm": row["arm"], "source_sha256": revision,
-                   "question_budget_left": shared["remaining_questions"],
-                   "candidate_action": action[0] if action else None, "trace": trace, "calls": calls.rows}
-        results.append(outcome)
-        print(f"{row['case_id']} · {row['arm']} · {outcome['candidate_action'] or trace['status']}", flush=True)
+        terminal = _terminal_rejections(dialogue)
+        first_repeat = next(index for index, entry in enumerate(terminal) if entry["reason"] == "doctor_repeated_question")
+        conditions = ("early", "late") if timing == "paired" else (timing,)
+        for condition in conditions:
+            calls = Calls(setup, seeds[row["case_id"], row["repeat"]])
+            shared, progress, guard = _restore_decision(record, mapping["knowledge"], labels, setup["max_questions"],
+                                                         calls.chat("repeat_guard"))
+            trace_prefix = terminal[:first_repeat + 1] if condition == "early" else terminal
+            action, trace = recover_ordered_alternatives(shared, dialogue["turns"], trace_prefix, progress, guard,
+                                                          calls.chat("doctor"), independent_review=True)
+            outcome = {"case_id": row["case_id"], "arm": row["arm"], "source_sha256": revision, "timing": condition,
+                       "question_budget_left": shared["remaining_questions"],
+                       "saved_prior_doctor_attempts": len(trace_prefix),
+                       "preceding_exchange_turn_ids": [turn["turn_id"] for turn in dialogue["turns"][-2:]],
+                       "candidate_action": action[0] if action else None, "trace": trace, "calls": calls.rows}
+            results.append(outcome)
+            print(f"{row['case_id']} · {row['arm']} · {condition} · {outcome['candidate_action'] or trace['status']}", flush=True)
     return results
 
 
@@ -147,6 +155,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--case-id", action="append", default=[])
     parser.add_argument("--arm", action="append", choices=ARMS, default=[])
+    parser.add_argument("--timing", choices=("early", "late", "paired"), default="late")
     args = parser.parse_args()
     try:
         plan, source_sha, checkpoints = load_pilot(args.source)
@@ -162,11 +171,20 @@ def main() -> None:
         if any(plan["provenance"].get(key) != value for key, value in provenance.items()):
             raise ValueError("冻结 SOP 与原试跑不一致。")
         labels = {item["id"]: item["label"] for item in source["fields"]}
-        results = run_probe(plan, checkpoints, mapping, labels, args.case_id, args.arm)
-        counts = dict(Counter(item["candidate_action"] or "no_accepted_action" for item in results))
+        results = run_probe(plan, checkpoints, mapping, labels, args.case_id, args.arm, args.timing)
+        counts = {condition: dict(Counter(item["candidate_action"] or "no_accepted_action" for item in results
+                                         if item["timing"] == condition))
+                  for condition in sorted({item["timing"] for item in results})}
+        paired = {}
+        for item in results:
+            paired.setdefault((item["case_id"], item["arm"]), {})[item["timing"]] = item["candidate_action"] or "no_accepted_action"
+        paired_outcomes = dict(Counter(f"{item['early']} -> {item['late']}" for item in paired.values()
+                                       if "early" in item and "late" in item))
         write_json_once(out, {"strategy": ALTERNATE_RECOVERY, "pilot_report_sha256": source_sha,
-                              "counts": counts, "results": results, "clinical_review_status": "pending"})
-        print(json.dumps({"candidate_decisions": counts, "out": str(out)}, ensure_ascii=False))
+                              "counts": counts, "paired_early_to_late": paired_outcomes,
+                              "results": results, "clinical_review_status": "pending"})
+        print(json.dumps({"candidate_decisions": counts, "paired_early_to_late": paired_outcomes,
+                          "out": str(out)}, ensure_ascii=False))
     except (OSError, PipelineError, ValueError, TypeError, KeyError) as exc:
         parser.exit(1, f"六组循环诊断失败 · {exc}\n")
 

@@ -18,12 +18,13 @@ HISTORICAL_CONTRASTS = (("M2", "M1"), ("M3", "M2"), ("M3_static", "M2"))
 RATES = (
     "cqcr", "complete_coverage", "appropriate_handling_rate", "necessary_followup_recall", "useful_question_rate",
     "semantic_repeat_rate", "capture_rate", "record_rate", "evidence_retention", "appropriate_termination",
-    "program_success_rate", "abnormal_termination_rate",
+    "program_success_rate", "abnormal_termination_rate", "candidate_repeat_rate", "repeat_recovery_rate", "prefix_cqcr",
 )
 COUNTS = (
     "questions", "coverage_gain_per_question", "model_calls", "doctor_calls", "patient_calls",
     "state_extraction_calls", "repeat_guard_calls", "total_tokens", "elapsed_seconds",
     "evaluation_model_calls", "evaluation_tokens", "repeat_recovery_attempts", "repeat_recovery_accepts",
+    "repeat_recovery_new_asks", "repeat_recovery_finishes",
 )
 METRIC_NAMES = (*RATES, *COUNTS)
 
@@ -53,26 +54,55 @@ def _micro(rows: list[dict], numerator: str, denominator: str, condition: str) -
 def _curve(rows: list[dict], checkpoints: dict, budget: int) -> list[dict]:
     curves = []
     for row in rows:
-        if row["cqcr"] is None:
-            continue
         score = checkpoints[row["scene_key"]]["evaluation"]["coverage"]
-        curves.append(([point["coverage_points"] / score["target_count"] for point in score["snapshots"]],
-                       checkpoints[row["scene_key"]]["case_id"]))
+        if not score["target_count"] or row["questions"] is None:
+            continue
+        curves.append(([None if point.get("incomplete_to_here") else point["coverage_points"] / score["target_count"]
+                        for point in score["snapshots"]], row["case_id"], row["cqcr"] is not None))
     results = []
     for index in range(budget + 1):
         observed = defaultdict(list)
         carried = defaultdict(list)
-        for curve, case in curves:
-            if index < len(curve):
+        extended = 0
+        for curve, case, carry in curves:
+            if index < len(curve) and curve[index] is not None:
                 observed[case].append(curve[index])
-            carried[case].append(curve[min(index, len(curve) - 1)])
+                carried[case].append(curve[index])
+            elif index >= len(curve) and carry and curve[-1] is not None:
+                carried[case].append(curve[-1])
+                extended += 1
         results.append({
             "question_budget": index, "observed_scenes": sum(map(len, observed.values())),
-            "carried_forward_scenes": len(curves) - sum(map(len, observed.values())),
+            "carried_forward_scenes": extended, "planned_scenes": len(rows),
             "observed_only_macro": _avg(mean(values) for values in observed.values()),
             "fixed_budget_macro_with_terminal_carry": _avg(mean(values) for values in carried.values()),
         })
     return results
+
+
+def _matched_budget(rows: list[dict], checkpoints: dict, pairs: tuple) -> list[dict]:
+    scenes = defaultdict(dict)
+    for row in rows:
+        scenes[(row["case_id"], row["repeat"])][row["arm"]] = row
+    comparisons = []
+    for left, right in pairs:
+        for (case, repeat), by_arm in scenes.items():
+            if left not in by_arm or right not in by_arm:
+                continue
+            lhs, rhs = by_arm[left], by_arm[right]
+            if lhs["target_sha256"] != rhs["target_sha256"]:
+                raise ValueError("等预算对照的指标目标不一致。")
+            cut = min(lhs["questions"], rhs["questions"]) if None not in (lhs["questions"], rhs["questions"]) else None
+            value = []
+            for row in (lhs, rhs):
+                score = checkpoints[row["scene_key"]]["evaluation"]["coverage"]
+                point = score["snapshots"][cut] if cut is not None else {}
+                denom = score["target_count"]
+                value.append(point["coverage_points"] / denom if point and denom and not point.get("incomplete_to_here") else None)
+            comparisons.append({"case_id": case, "repeat": repeat, "left": left, "right": right,
+                                "common_observed_questions": cut, "left_coverage": value[0], "right_coverage": value[1],
+                                "difference_pp": (value[0] - value[1]) * 100 if None not in value else None})
+    return comparisons
 
 
 def _pair(rows: list[dict], left: str, right: str, metric: str, seed: int) -> dict:
@@ -126,6 +156,7 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
     identity = ("case_id", "repeat", "arm")
     questions, components, facts, patients, snapshots, candidates = [], [], [], [], [], []
     fields = defaultdict(Counter)
+    question_ledger, observed_ledger, repeat_ledger = [], [], []
     for row in rows:
         record = checkpoints[row["scene_key"]]
         labels = {key: row[key] for key in identity}
@@ -140,16 +171,29 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
                     "matched_candidates": (sum(match["scope"] == "matched" for match in question["matches"])
                                            if question["matches"] is not None else None)}
             questions.append({**labels, **item})
+            question_ledger.append({**labels, **question,
+                                    "scoring_failure": coverage.get("failure_details_by_turn", {}).get(question["turn_id"])})
             if (question["matches"] is None or behavior.get(question["turn_id"]) in {"semantic_repeat", "uncertain"}
                     or any(match["scope"] != "matched" for match in question["matches"] or [])):
                 candidates.append({**labels, "turn_id": question["turn_id"],
                                    "reason": codes[-1] if question["matches"] is None and codes else "question_or_scope_review"})
         for turn in evaluation["patient"]["turns"]:
-            patients.append({**labels, "turn_id": turn["turn_id"], "codes": "|".join(turn["codes"])})
+            patients.append({**labels, "turn_id": turn["turn_id"], "codes": "|".join(turn["codes"]),
+                             "doctor_turn_id": turn.get("doctor_turn_id"),
+                             "disclosure_rule_flags": "|".join(turn.get("disclosure_rule_flags", []))})
             if turn["codes"] != ["ok"]:
                 candidates.append({**labels, "turn_id": turn["turn_id"], "reason": "patient_disclosure_review"})
+        reviewed_patients = {turn["turn_id"] for turn in evaluation["patient"]["turns"]}
+        for key, flags in evaluation["patient"].get("disclosure_rule_violations", {}).items():
+            if key not in reviewed_patients:
+                patients.append({**labels, "turn_id": key, "disclosure_rule_flags": "|".join(flags)})
         if row["cqcr"] is None or row["stop_reason"] == "loop_guard":
             candidates.append({**labels, "turn_id": None, "reason": "missing_primary_score_or_loop"})
+        for kind, review in evaluation["behavior"].get("tasks", {}).items():
+            for key, errors in review["errors"].items():
+                candidates.append({**labels, "turn_id": key, "reason": f"{kind}/{errors[-1]}"})
+        for key, errors in evaluation["patient"].get("errors", {}).items():
+            candidates.append({**labels, "turn_id": key, "reason": f"patient/{errors[-1]}"})
         if row["cqcr"] is not None and row["capture_rate"] is not None and abs(row["cqcr"] - row["capture_rate"]) >= .25:
             candidates.append({**labels, "turn_id": None, "reason": "question_and_capture_disagree_by_25pp"})
         for target in record["targets"]:
@@ -158,22 +202,45 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
             for component in target["components"]:
                 key = component["id"]
                 refs = seen.get(key, [])
-                verified = not coverage["scoring_failed_turns"] and bool(record["dialogue"]["turns"])
+                unknown = [target_id, key] in coverage.get("unknown_components", [])
+                verified = bool(record["dialogue"]["turns"]) and (bool(refs) or not unknown)
+                handled = evaluation["behavior"].get("attributes", {}).get(f"{target_id}/{key}", {})
                 components.append({**labels, "concept_id": target["concept_id"], "target_id": target_id, "component_id": key,
                                    "scope": target["scope"], "period": target["period"], "weight": component["weight"],
-                                   "covered": int(bool(refs)) if verified else None, "first_turn": refs[0] if refs else None})
+                                   "covered": int(bool(refs)) if verified else None, "first_turn": refs[0] if refs else None,
+                                   "score_status": "covered" if refs else "unverified" if not verified else "not_asked",
+                                   "attribute_handling": handled.get("effective_handling"),
+                                   "clarification_review": (handled.get("followup") or {}).get("grade")})
                 counts = fields[(row["arm"], target["concept_id"], key)]
                 counts["planned"] += 1
                 counts["scored"] += int(verified)
                 counts["covered"] += int(verified and bool(refs))
-        for fact in (record.get("capture") or {}).get("fact_ratings", []):
-            final = next((entry for entry in (record.get("record_score") or {}).get("fact_ratings", [])
-                          if entry["fact_id"] == fact["fact_id"]), {})
-            facts.append({**labels, "fact_id": fact["fact_id"], "capture": (fact.get("dialogue") or {}).get("status"),
-                          "record": final.get("supported_record_status"), "score_status": fact.get("rating_status")})
+        capture_ratings = {item["fact_id"]: item for item in (record.get("capture") or {}).get("fact_ratings", [])}
+        record_ratings = {item["fact_id"]: item for item in (record.get("record_score") or {}).get("fact_ratings", [])}
+        for reference in record["reference_facts"]:
+            if not reference["scorable"]:
+                continue
+            rating = capture_ratings.get(reference["id"], {})
+            final = record_ratings.get(reference["id"], {})
+            facts.append({**labels, "fact_id": reference["id"], "field": reference.get("field"),
+                          "scope": reference.get("scope"), "temporal_status": reference.get("temporal_status"),
+                          "capture": (rating.get("dialogue") or {}).get("status"),
+                          "record": final.get("supported_record_status"), "score_status": rating.get("rating_status")})
         by_turn = {item["turn_id"]: item for item in coverage["snapshots"] if item.get("turn_id")}
         current = coverage["snapshots"][0]
         observed = {item["turn_id"]: item for item in evaluation["observed"]}
+        observed_ledger.extend({**labels, **item} for item in observed.values())
+        dialogue = record["dialogue"]
+        by_patient = {item["turn_id"]: item["codes"] for item in evaluation["patient"]["turns"]}
+        last_exchange = dialogue["turns"][-2:] if dialogue["stop_reason"] in {
+            "loop_guard", "semantic_repeat_guard_invalid", "semantic_repeat_guard_unavailable"} else []
+        repeat_ledger.append({**labels, "stop_reason": row["stop_reason"], "failure_stage": row["failure_stage"],
+                              "decision_attempts": dialogue.get("doctor_diagnostics", []),
+                              "recovery": dialogue.get("recovery_events", []),
+                              "preceding_exchange": [{**turn, "patient_audit_codes": by_patient.get(turn["turn_id"])}
+                                                     for turn in last_exchange],
+                              "progress": dialogue.get("sop_progress_events", []),
+                              "execution_trace": dialogue.get("trace", [])})
         for turn in record["dialogue"]["turns"]:
             current = by_turn.get(turn["turn_id"], current)
             snapshots.append({**labels, "turn_id": turn["turn_id"], "role": turn["role"],
@@ -181,9 +248,11 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
     _csv(out / "question_level_scores.csv", questions, (*identity, "turn_id", "question_number", "new_coverage_points",
                                                        "matched_candidates", "behavior", "score_attempt_errors"))
     _csv(out / "component_level_scores.csv", components, (*identity, "concept_id", "target_id", "component_id",
-                                                           "scope", "period", "weight", "covered", "first_turn"))
-    _csv(out / "fact_coverage_scores.csv", facts, (*identity, "fact_id", "capture", "record", "score_status"))
-    _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "codes"))
+                                                           "scope", "period", "weight", "covered", "first_turn",
+                                                           "score_status", "attribute_handling", "clarification_review"))
+    _csv(out / "fact_coverage_scores.csv", facts, (*identity, "fact_id", "field", "scope", "temporal_status",
+                                                   "capture", "record", "score_status"))
+    _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "doctor_turn_id", "codes", "disclosure_rule_flags"))
     _csv(out / "old_vs_new_scores.csv", rows, (*identity, "old_capture_rate", "capture_rate", "record_rate",
                                                "prior_cqcr", "cqcr", "complete_coverage", "prefix_cqcr", "stop_reason"))
     _csv(out / "case_comparison.csv", [
@@ -196,6 +265,9 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
          ("arm", "concept_id", "component_id", "planned", "scored", "covered"))
     _csv(out / "scoring_review_candidates.csv", candidates, (*identity, "turn_id", "reason"))
     write_jsonl(out / "turn_state_snapshots.jsonl", snapshots)
+    write_jsonl(out / "question_coverage_ledger.jsonl", question_ledger)
+    write_jsonl(out / "observed_clinical_fact_ledger.jsonl", observed_ledger)
+    write_jsonl(out / "repeat_and_execution_diagnostics.jsonl", repeat_ledger)
 
 
 def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
@@ -217,17 +289,43 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             "micro_capture": _micro(group, "correct_capture", "eligible_facts", "capture_rate"),
             "micro_record": _micro(group, "correct_record", "eligible_facts", "record_rate"),
             "stop_reasons": dict(Counter(row["stop_reason"] for row in group)),
+            "failure_stages": dict(Counter(row["failure_stage"] for row in group if row["failure_stage"])),
+            "evaluation_denominators": {key: sum(row["evaluation_denominators"].get(key, 0) for row in group)
+                                        for key in ("doctor_questions", "planned_questions", "attributes",
+                                                    "planned_attributes", "validated_followup_opportunities")},
             "failed_question_reasons": dict(Counter(row["coverage_attempt_errors"][key][-1]
                 for row in group for key in row["scoring_failed_turns"])),
             "coverage_curve": _curve(group, checkpoints, plan["setup"]["max_questions"]),
+            "patient_diagnostics": {"codes": dict(sum((Counter(row["patient_diagnostic_counts"]) for row in group), Counter())),
+                                    "validated_turns": sum(row["patient_judged_turns"] or 0 for row in group),
+                                    "planned_turns": sum(row["patient_planned_turns"] or 0 for row in group)},
+            "phase_cost": {phase: {metric: _avg(row["cost_by_phase"][phase][metric] for row in group)
+                                  for metric in ("calls", "tokens", "call_seconds")}
+                           for phase in ("interview", "record_generation", "outcome_judging", "independent_evaluation")},
         }
+    matched_budget = _matched_budget(rows, checkpoints, pairs)
+    _csv(out / "matched_question_budget.csv", matched_budget, ("case_id", "repeat", "left", "right", "common_observed_questions",
+                                                               "left_coverage", "right_coverage", "difference_pp"))
+    dynamic = {(row["case_id"], row["repeat"], row["arm"]): row["execution_summary"] for row in rows}
+    state_effects = []
+    for row in rows:
+        left = row["execution_summary"]
+        right = dynamic.get((row["case_id"], row["repeat"], "M3_static"))
+        if row["arm"] == "M3" and left and right:
+            state_effects.append({"case_id": row["case_id"], "repeat": row["repeat"], "dynamic": left, "static": right,
+                                  "asked_route_changed": left["asked_rule_ids"] != right["asked_rule_ids"]})
     report = {"plan": plan, "arms": summaries, "contrasts": comparisons, "runs": rows,
+              "matched_question_budgets": matched_budget, "m3_static_route_comparison": state_effects,
               "review_status": "pending_clinical_review"}
     _write_tables(out, rows, checkpoints, comparisons)
     write_json(out / "report.json", report)
     lines = ["# 伤口问诊机制 V2 开发对照", "",
-             "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。"
-             "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。", "",
+             f"覆盖协议 `{plan.get('coverage_protocol', 'unavailable')}`。"
+             f"机制版本 `{plan['setup'].get('mechanism_revision', 'original-v2')}`。",
+             "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
+             ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
+              if plan["setup"].get("mechanism_revision") == "controlled-v2.1"
+              else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              "| 组别 | 已记录 / 计划 | CQCR 及有分场次 | 完全覆盖 | 有效提问 | 必要追问 | 重复率 | 提问 | 合理终止 | 调用 | Tokens |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for arm, summary in summaries.items():
@@ -261,6 +359,29 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
                  "未通过校验的问题在逐问表中附诊断码。")
     for reason, count in sorted(failed.items()):
         lines.append(f"- {reason} · {count} 问")
+    lines.extend(["", "## 阶段成本与重复判定", "",
+                  "| 组别 | 问诊调用 / token | 终稿生成调用 / token | 终点评审调用 / token | 独立评价调用 / token | 重复候选 / 已判 / 已生成 |",
+                  "| --- | --- | --- | --- | --- | --- |"])
+    for arm, summary in summaries.items():
+        def cost_text(phase):
+            cost = summary["phase_cost"][phase]
+            return " / ".join("—" if cost[key] is None else f"{cost[key]:.1f}" for key in ("calls", "tokens"))
+        group = [row for row in rows if row["arm"] == arm]
+        repeat = " / ".join(str(sum(row[key] for row in group)) for key in
+                            ("candidate_repeat_count", "candidate_repeat_denominator", "ask_candidates_generated"))
+        lines.append(f"| {arm} | " + " | ".join(cost_text(key) for key in
+                     ("interview", "record_generation", "outcome_judging", "independent_evaluation")) + f" | {repeat} |")
+    lines.extend(["", "## 有效评价分母与终止原因", ""])
+    for arm, summary in summaries.items():
+        denom = summary["evaluation_denominators"]
+        patient = summary["patient_diagnostics"]
+        stops = "、".join(f"{key} {count}" for key, count in sorted(summary["stop_reasons"].items()))
+        lines.append(f"- {arm} · 终止 {stops} · 独立评审有效提问 {denom['doctor_questions']}/{denom['planned_questions']}，"
+                     f"属性 {denom['attributes']}/{denom['planned_attributes']}，"
+                     f"患者话轮 {patient['validated_turns']}/{patient['planned_turns']}。")
+    if state_effects:
+        lines.append(f"\nM3 与 M3-static 有 {sum(row['asked_route_changed'] for row in state_effects)}/{len(state_effects)} "
+                     "对的实际提问规则序列不同。触发、复用和交接细目见 JSON。")
     lines.extend(["", "置信区间、配对分母、等预算曲线、逐病例数据和调试码见 JSON 及表格。"
                   "历史复评分别报告，不与新六组并作独立临床样本。", ""])
     secure_write(out / "report.md", "\n".join(lines))

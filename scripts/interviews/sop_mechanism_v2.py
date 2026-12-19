@@ -29,8 +29,13 @@ from scripts.interviews.sop_dialogue_evaluation import DEFAULT_URL
 from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_independent_scoring import score_capture, score_record
 from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, recalculate_behavior, replay_observed
-from scripts.interviews.sop_mechanism_v2_coverage import COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions
-from scripts.interviews.sop_mechanism_v2_policy import ALTERNATE_RECOVERY, ARMS, PROMPT_ARMS, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_coverage import (
+    CONTEXT_COVERAGE_PROTOCOL, COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions,
+)
+from scripts.interviews.sop_mechanism_v2_policy import (
+    ALTERNATE_RECOVERY, EARLY_RECOVERY, MECHANISM_REVISION, ARMS, PROMPT_ARMS, prompt_for, run_policy,
+)
+from scripts.interviews.sop_mechanism_v2_review import BEHAVIOR_PROTOCOL, PATIENT_PROTOCOL, audit_behavior_attributes, audit_disclosure
 from scripts.interviews.sop_mechanism_v2_report import write_report
 from src.perception.segmentation.interview_simulation_state import session_write_lock
 
@@ -112,6 +117,8 @@ def _setup(args: argparse.Namespace) -> dict:
     }
     if getattr(args, "repeat_recovery", None) is not None:
         setup["repeat_recovery"] = args.repeat_recovery
+    if getattr(args, "mechanism_revision", None) is not None:
+        setup["mechanism_revision"] = args.mechanism_revision
     return setup
 
 
@@ -129,7 +136,8 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
     else:
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
                               patient.reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
-                              corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"))
+                              corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
+                              mechanism_revision=setup.get("mechanism_revision"))
     dialogue["initial_chart"] = chart
     dialogue["actor_flags"] = patient.flags
     question_seconds = round(monotonic() - started, 3)
@@ -160,15 +168,18 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
                     reused: tuple[dict, str] | None = None) -> dict:
     dialogue = record["dialogue"]
     targets = case_targets["targets"]
-    coverage = score_questions(dialogue["turns"], targets, calls.chat("coverage_judge"))
+    controlled = calls.setup.get("mechanism_revision") == MECHANISM_REVISION
+    coverage = score_questions(dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled)
     if reused is not None:
         prior, revision = reused
         return {**prior, "coverage": coverage,
                 "behavior": recalculate_behavior(prior["behavior"], dialogue, coverage, targets),
                 "calls": calls.rows, "reused_diagnostics_sha256": revision,
                 "prior_cqcr": prior["coverage"]["cqcr"]}
-    behavior = audit_behavior(dialogue, coverage, targets, calls.chat("behavior_judge"))
-    patient = audit_patient(dialogue, record["reference_facts"], calls.chat("patient_judge"))
+    behavior_review = audit_behavior_attributes if controlled else audit_behavior
+    patient_review = audit_disclosure if controlled else audit_patient
+    behavior = behavior_review(dialogue, coverage, targets, calls.chat("behavior_judge"))
+    patient = patient_review(dialogue, record["reference_facts"], calls.chat("patient_judge"))
     observed_error = None
     try:
         observed = replay_observed(dialogue, atomic_catalog, calls.chat("observed_extractor"))
@@ -176,6 +187,63 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
         observed, observed_error = [], type(exc).__name__
     return {"coverage": coverage, "behavior": behavior, "patient": patient, "observed": observed,
             "observed_error": observed_error, "calls": calls.rows}
+
+
+def _phase_cost(calls: list[dict] | None) -> dict:
+    if calls is None:
+        return {"calls": None, "tokens": None, "call_seconds": None}
+    tokens = [(item.get("usage") or {}).get("total_tokens") for item in calls]
+    return {"calls": len(calls), "tokens": sum(tokens) if all(type(value) is int for value in tokens) else None,
+            "call_seconds": round(sum(item.get("elapsed_seconds", 0) for item in calls), 3)}
+
+
+def _repeat_metrics(dialogue: dict) -> dict:
+    decisions = dialogue.get("doctor_diagnostics", [])
+    recovery = dialogue.get("recovery_events", [])
+    options = [item for event in recovery for item in event.get("candidates", [])]
+    proposed = sum(isinstance(item.get("model_output"), dict) and item["model_output"].get("action") == "ask"
+                   for item in decisions)
+    generated = sum(sum(isinstance(item, dict) and item.get("action") == "ask"
+                        for item in event["model_output"]["actions"])
+                    for event in recovery if isinstance(event.get("model_output"), dict)
+                    and isinstance(event["model_output"].get("actions"), list))
+    checked = [item for item in [*decisions, *options] if item.get("semantic_check") is not None
+               or item.get("reason") == "previously_blocked_candidate"]
+    repeats = sum((item.get("semantic_check") or {}).get("relation") == "repeat"
+                  or item.get("reason") == "previously_blocked_candidate" for item in checked)
+    rescued = [item for item in options if item["status"] == "accepted"]
+    return {"ask_candidates_generated": proposed + generated,
+            "candidate_repeat_count": repeats, "candidate_repeat_denominator": len(checked),
+            "candidate_repeat_rate": repeats / len(checked) if checked else None,
+            "repeat_recovery_new_asks": sum(item.get("action") == "ask" for item in rescued),
+            "repeat_recovery_finishes": sum(item.get("action") == "finish" for item in rescued),
+            "repeat_recovery_rate": len(rescued) / len(recovery) if recovery else None}
+
+
+def _execution_summary(record: dict, mapping: dict) -> dict:
+    dialogue = record["dialogue"]
+    rules = {rule["executable_rule_id"]: rule for rule in mapping["rules"]}
+    if not dialogue.get("trace"):
+        return {}
+    events = Counter()
+    route = []
+    for entry in dialogue["trace"]:
+        action = entry.get("action")
+        rule_id = entry.get("executable_rule_id")
+        rule = rules.get(rule_id, {})
+        condition = bool((rule.get("executable_condition") or {}).get("all"))
+        if action == "ask":
+            route.append(rule_id)
+            events["clarification_asks"] += int(rule.get("kind") == "clarify")
+            events["conditional_asks"] += int(condition)
+        if action == "skip":
+            events["skipped_rules"] += 1
+            events["conditions_not_met"] += int(entry.get("reason") == "conditions_not_met")
+        events["reuse"] += int(action == "reuse")
+        events["state_corrections"] += sum(item.get("corrects_turn_id") is not None
+                                            for item in entry.get("state_update", {}).get("accepted", []))
+    events["handoff_fields"] = len(dialogue.get("handoff") or [])
+    return {"counts": dict(events), "asked_rule_ids": route}
 
 
 def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict, evaluation: dict) -> dict:
@@ -189,6 +257,8 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
     primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed" or dialogue["stop_reason"] == "loop_guard")
     question_count = len(coverage["questions"])
     progress = dialogue.get("sop_progress_events")
+    phase = {"interview": {"doctor", "patient", "extractor", "repeat_guard"}, "record_generation": {"record"},
+             "outcome_judging": {"capture_judge", "record_judge"}}
     return {
         "scene_key": key, "case_id": scene["case_id"], "group": scene["group"], "repeat": scene["repeat"], "arm": arm,
         "reference_sha256": case_targets["reference_sha256"], "target_sha256": case_targets["target_sha256"],
@@ -203,6 +273,7 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "target_count": coverage["target_count"], "coverage_points": coverage["coverage_points"] if primary else None,
         "complete_target_count": coverage["complete_target_count"] if primary else None,
         "prefix_cqcr": coverage["cqcr"] if dialogue["turns"] else None, "cqcr": coverage["cqcr"] if primary else None,
+        "prefix_cqcr_bounds": coverage.get("coverage_bounds") if dialogue["turns"] else None,
         "complete_coverage": coverage["complete_coverage"] if primary else None,
         "coverage_gain_per_question": coverage["coverage_points"] / question_count if
         primary and coverage["coverage_points"] is not None and question_count else None,
@@ -214,6 +285,9 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "elapsed_seconds": runtime.get("elapsed_seconds"), "model_calls": len(calls) if calls is not None else None,
         "doctor_calls": by_role["doctor"] if calls is not None else None,
         "patient_calls": by_role["patient"] if calls is not None else None,
+        "cost_by_phase": {**{name: _phase_cost(None if calls is None else [item for item in calls if item["role"] in roles])
+                             for name, roles in phase.items()},
+                          "independent_evaluation": _phase_cost(evaluation["calls"])},
         "state_extraction_calls": by_role["extractor"] if calls is not None else None,
         "repeat_guard_calls": by_role["repeat_guard"] if calls is not None else None,
         "total_tokens": sum(tokens) if calls is not None and all(type(item) is int for item in tokens) else None,
@@ -227,13 +301,32 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "prior_cqcr": evaluation.get("prior_cqcr"),
         "observed_extraction_issues": sum(item["status"] in {"partial_candidate", "extraction_failed"}
                                           for item in evaluation["observed"]),
+        "evaluation_denominators": evaluation["behavior"].get("effective_denominators", {}),
+        "patient_diagnostic_counts": evaluation["patient"].get("code_counts", {}),
+        "patient_judged_turns": evaluation["patient"].get("validated_turns"),
+        "patient_planned_turns": evaluation["patient"].get("planned_turns"),
+        **_repeat_metrics(dialogue),
         **evaluation["behavior"]["measures"],
     }
 
 
-def _historical(source_dir: Path, target_cases: dict, provenance: dict) -> tuple[list[dict], dict, str]:
+def _historical(source_dir: Path, target_cases: dict, provenance: dict) -> tuple[list[dict], dict, dict]:
     saved, report_sha = read_frozen(source_dir / "report.json")
     plan = saved["plan"]
+    if plan.get("schema") == SCHEMA and plan.get("phase") == "pilot":
+        from scripts.interviews.sop_mechanism_v2_repeat_probe import load_pilot
+
+        pilot, _, archived = load_pilot(source_dir)
+        if any(pilot["provenance"].get(key) != value for key, value in provenance.items()):
+            raise ValueError("历史试跑与冻结 SOP 不一致。")
+        checkpoints = {}
+        for row, record, sha in archived:
+            if _digest(record["reference_facts"]) != target_cases[row["case_id"]]["reference_sha256"]:
+                raise ValueError("历史试跑病例与当前参照不一致。")
+            checkpoints[row["scene_key"]] = ({**record, "historic_capture_rate": row.get("capture_rate")}, sha)
+        return pilot["scenes"], checkpoints, {"historical_report_sha256": report_sha,
+                                               "historical_interview_setup": pilot["setup"],
+                                               "historical_provenance": pilot["provenance"]}
     if (saved["schema"] != LEGACY_SCHEMA or plan["provenance"]["source_sop_sha256"] != provenance["source_sop_sha256"]
             or plan["provenance"]["sop_input_sha256"] != provenance["sop_input_sha256"]):
         raise ValueError("历史运行不匹配冻结实验。")
@@ -312,7 +405,7 @@ def _load_or_start(out: Path, plan: dict, frozen: dict, *, resume: bool) -> str:
     if plan["phase"] != "historical-rescore":
         for arm in PROMPT_ARMS:
             prompt = out / f"doctor_prompt_{arm}.txt"
-            system = prompt_for(arm) + "\n"
+            system = prompt_for(arm, plan["setup"].get("mechanism_revision") == MECHANISM_REVISION) + "\n"
             if prompt.is_file():
                 if prompt.read_text(encoding="utf-8") != system:
                     raise ValueError("保存的医生提示词与运行计划实现不符。")
@@ -360,8 +453,34 @@ def _reuse_diagnostics(directory: Path, out: Path, setup: dict, targets_sha: str
                    "prior_evaluation_checkpoints_sha256": {key: item[1] for key, item in items.items()}}
 
 
+def _reuse_openings(directory: Path, setup: dict, targets_sha: str, scenes: list[dict]) -> dict:
+    prior, prior_sha = read_frozen(directory / "experiment_plan.json")
+    old = prior["setup"]
+    if (prior["schema"] != SCHEMA or prior["targets_sha256"] != targets_sha
+            or old["models"]["patient"] != setup["models"]["patient"]
+            or old["endpoints"]["patient"] != setup["endpoints"]["patient"]
+            or any(old[key] != setup[key] for key in ("model_revision", "sampling", "seed"))):
+        raise ValueError("冻结开场的病例、模拟患者或采样配置不一致。")
+    indexed = {(scene["case_id"], scene["repeat"]): scene for scene in prior["scenes"]}
+    result = {}
+    for scene in scenes:
+        key = scene["case_id"], scene["repeat"]
+        origin = indexed.get(key)
+        if origin is None or origin["seed"] != scene["seed"]:
+            raise ValueError("冻结开场缺少同病例、同轮次和同种子来源。")
+        saved, sha = read_frozen(directory / "openings" / f"{origin['case']:04d}-{origin['repeat']:02d}.json")
+        if (saved["identity"] != {"plan_sha256": prior_sha, "case_id": key[0], "seed": scene["seed"]}
+                or saved["value_sha256"] != _digest(saved["value"]) or "opening" not in saved["value"]):
+            raise ValueError("原开场未成功或检查点校验失败。")
+        result[key] = {"opening": saved["value"]["opening"], "calls": [], "source_opening_sha256": sha}
+    return result
+
+
 def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -> dict:
     setup = _setup(args)
+    controlled = setup.get("mechanism_revision") == MECHANISM_REVISION
+    if getattr(args, "reuse_evaluation", None) is not None and controlled:
+        raise ValueError("新版按属性行为评审须重新评分，不能复用旧合并评审。")
     targets, targets_sha = read_frozen(args.targets)
     if (targets["schema"] != REFERENCE_SCHEMA or any(targets.get(key) != provenance[key] for key in
             ("sop_input_sha256", "source_sop_sha256", "m2_m3_shared_knowledge_sha256"))):
@@ -373,6 +492,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
     historical = args.command == "replay"
     checkpoints, by_id = {}, {}
     reused = {}
+    reused_openings = {}
     case_source = {}
     if historical:
         phase = "historical-rescore"
@@ -402,10 +522,17 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                            "order": _order(setup["seed"], index, 1, ARMS),
                            "seed": random.Random(f"{setup['seed']}:{case_id}:1").randrange(2**31)})
         arms = list(ARMS)
+        if getattr(args, "reuse_openings", None) is not None:
+            reused_openings = _reuse_openings(args.reuse_openings, setup, targets_sha, scenes)
+            case_source["source_opening_sha256_by_case"] = {
+                f"{case}:{repeat}": record["source_opening_sha256"] for (case, repeat), record in reused_openings.items()}
     plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
-            "coverage_protocol": COVERAGE_PROTOCOL,
+            "coverage_protocol": CONTEXT_COVERAGE_PROTOCOL if controlled else COVERAGE_PROTOCOL,
             "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
             "scenes": scenes, "arms": arms}
+    if controlled:
+        plan.update(behavior_protocol=BEHAVIOR_PROTOCOL, patient_protocol=PATIENT_PROTOCOL,
+                    metric_formula_version="weighted-components-and-observed-prefix/v3")
     if phase == "full":
         if args.accepted_pilot is None:
             raise ValueError("完整实验需要 --accepted-pilot。")
@@ -430,6 +557,9 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
             shared, opening_sha = {}, None
             if not historical:
                 def generate_opening():
+                    prior_opening = reused_openings.get((case_id, scene["repeat"]))
+                    if prior_opening is not None:
+                        return prior_opening
                     calls = Calls(setup, seed)
                     patient = prepare_patient(by_id[case_id], calls.chat("opening"))
                     try:
@@ -439,7 +569,8 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
 
                 shared, opening_sha = _checkpoint(out / "openings" / f"{prefix}.json",
                                                     {"plan_sha256": plan_sha, "case_id": case_id, "seed": seed}, generate_opening)
-                shared_openings.append({"case_id": case_id, "opening_sha256": opening_sha, "calls": shared["calls"]})
+                shared_openings.append({"case_id": case_id, "opening_sha256": opening_sha, "calls": shared["calls"],
+                                        "source_opening_sha256": shared.get("source_opening_sha256")})
             for arm in scene["order"]:
                 key = f"{prefix}-{arm}"
                 if historical:
@@ -461,6 +592,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                     lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
                 )
                 row = _shape_row(record, scene, arm, key, frozen, evaluation)
+                row["execution_summary"] = _execution_summary(record, mapping)
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
                 rows.append(row)
                 print(f"{case_id} · {arm} · {row['status']} · CQCR {row['cqcr']}", flush=True)
@@ -490,14 +622,16 @@ def main() -> None:
     replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
-    run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY,),
-                     help="在共同重复纠错耗尽后允许模型提交多个候选动作。单独版本化的开发对照。")
+    run.add_argument("--reuse-openings", type=Path, help="复用前一轮六组试跑的同病例开场。")
+    run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY, EARLY_RECOVERY),
+                     help="登记共用多候选恢复的触发点。")
     for command in (replay, run):
         command.add_argument("--targets", type=Path, required=True)
         command.add_argument("--model-revision", required=True)
         command.add_argument("--llm-base-url")
         command.add_argument("--timeout", type=int, default=240)
         command.add_argument("--resume", action="store_true")
+        command.add_argument("--mechanism-revision", choices=(MECHANISM_REVISION,))
         for role in ("doctor", "patient", "judge"):
             command.add_argument(f"--{role}-model", default="qwen-vl-wound")
     args = parser.parse_args()
