@@ -38,7 +38,7 @@ CATALOG = {
     "targets": [{
         "evaluation_id": FIELD, "concept_id": FIELD, "definition": "疼痛", "subject_scope": "wound",
         "temporal_scope": ["current", "past"], "review_status": "pending_clinical_review",
-        "components": [{"id": component} for component in ("presence", "trigger", "intensity")],
+        "components": [{"id": component, "definition": component} for component in ("presence", "trigger", "intensity")],
         "component_weights": dict.fromkeys(("presence", "trigger", "intensity"), 1),
         "reuse_criteria": "证据", "clarification_criteria": "缺口",
     }],
@@ -65,12 +65,12 @@ def patient(turn, text):
 
 
 def judge_answer(received, components):
-    return {"questions": [{
-        "turn_id": row["turn_id"], "matches": [
-            {"target_id": target, "component_id": component, "evidence": row["text"], "scope": scope}
-            for target, component, scope in components.get(row["turn_id"], [])
-        ],
-    } for row in received["questions"]]}
+    row = received["question"]
+    options = {(item["target_id"], item["component_id"]): key for key, item in received["options"].items()}
+    return {"matches": [
+        {"component": options[target, component], "clause": "Q1", "scope": scope}
+        for target, component, scope in components.get(row["turn_id"], [])
+    ]}
 
 
 class MechanismV2Test(unittest.TestCase):
@@ -103,7 +103,19 @@ class MechanismV2Test(unittest.TestCase):
         failed = score_questions(first, self.targets, Mock(return_value={"questions": []}))
         self.assertIsNone(failed["cqcr"])
         self.assertEqual(len(failed["scoring_failed_turns"]), 5)
+        self.assertEqual(failed["attempt_errors_by_turn"]["T002"], ["response_shape", "response_shape"])
         self.assertEqual(score_questions([], self.targets, Mock())["cqcr"], 0)
+
+    def test_retries_an_invalid_pointer_and_recovers_verbatim_evidence(self):
+        reply = Mock(side_effect=[
+            {"matches": [{"component": "A003", "clause": "Q9", "scope": "matched"}]},
+            {"matches": [{"component": "A003", "clause": "Q2", "scope": "matched"}]},
+        ])
+        result = score_questions([doctor("T002", "还有不舒服吗？大概有多疼？")], self.targets, reply)
+        self.assertEqual(result["attempt_errors_by_turn"], {"T002": ["unknown_clause"]})
+        self.assertAlmostEqual(result["cqcr"], 1 / 3)
+        self.assertEqual(result["questions"][0]["matches"][0]["evidence"], "大概有多疼？")
+        self.assertIn("clauses", payload(reply.call_args.args[0])["response_correction"])
 
     def test_reference_does_not_collapse_other_wounds_or_pass_answers_into_targets(self):
         overrides = {self.case["case_id"]: [
@@ -284,6 +296,15 @@ class MechanismV2Test(unittest.TestCase):
             self.assertEqual(report["runs"][0]["cqcr"], 1 / 3)
             self.assertEqual(report["runs"][0]["appropriate_termination"], 0)
             self.assertTrue(all(call.args[2][0]["content"] != PATIENT_SYSTEM for call in model.call_args_list))
+            self.assertEqual(previous, {item: item.read_bytes() for item in previous})
+            args.reuse_evaluation = args.out
+            args.out = base / "replay-cqcr"
+            with patch.object(study, "local_chat", side_effect=self._synthetic_model) as model:
+                new = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+            self.assertEqual(new["runs"][0]["cqcr"], 1 / 3)
+            self.assertEqual(new["runs"][0]["prior_cqcr"], 1 / 3)
+            model.assert_called_once()
+            self.assertEqual(model.call_args.args[2][0]["content"], QUESTION_JUDGE)
             self.assertEqual(previous, {item: item.read_bytes() for item in previous})
 
 

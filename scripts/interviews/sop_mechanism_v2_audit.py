@@ -131,6 +131,16 @@ def audit_behavior(dialogue: dict, coverage: dict, targets: list[dict], judge) -
                                        lambda raw: _behavior_result(raw, coverage, dialogue, targets))
     except DIAGNOSTIC_ERRORS as exc:
         return {"status": "judge_or_validation_failed", "error_type": type(exc).__name__, "measures": {}}
+    return _apply_termination_status(result, dialogue)
+
+
+def recalculate_behavior(saved: dict, dialogue: dict, coverage: dict, targets: list[dict]) -> dict:
+    if saved["status"] != "automatic_candidate":
+        return saved
+    return _apply_termination_status(_behavior_result(saved, coverage, dialogue, targets), dialogue)
+
+
+def _apply_termination_status(result: dict, dialogue: dict) -> dict:
     if dialogue["status"] == "failed" and dialogue["stop_reason"] != "loop_guard":
         result["measures"]["appropriate_termination"] = None
     if dialogue["stop_reason"] == "loop_guard":

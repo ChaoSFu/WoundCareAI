@@ -14,6 +14,7 @@ from scripts.interviews.sop_core_analysis import _percentile_ci
 
 CONTRASTS = (("M1", "M0"), ("M2-R", "M1"), ("M2-P", "M2-R"), ("M3_static", "M2-P"),
              ("M3", "M3_static"), ("M3", "M0"))
+HISTORICAL_CONTRASTS = (("M2", "M1"), ("M3", "M2"), ("M3_static", "M2"))
 RATES = (
     "cqcr", "complete_coverage", "appropriate_handling_rate", "necessary_followup_recall", "useful_question_rate",
     "semantic_repeat_rate", "capture_rate", "record_rate", "evidence_retention", "appropriate_termination",
@@ -132,14 +133,17 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
         coverage = evaluation["coverage"]
         behavior = {item["turn_id"]: item["grade"] for item in evaluation["behavior"].get("questions", [])}
         for question in coverage["questions"]:
+            codes = coverage["attempt_errors_by_turn"].get(question["turn_id"], [])
             item = {"turn_id": question["turn_id"], "new_coverage_points": question["new_coverage_points"],
                     "question_number": question["question_number"], "behavior": behavior.get(question["turn_id"]),
+                    "score_attempt_errors": "|".join(codes),
                     "matched_candidates": (sum(match["scope"] == "matched" for match in question["matches"])
                                            if question["matches"] is not None else None)}
             questions.append({**labels, **item})
             if (question["matches"] is None or behavior.get(question["turn_id"]) in {"semantic_repeat", "uncertain"}
                     or any(match["scope"] != "matched" for match in question["matches"] or [])):
-                candidates.append({**labels, "turn_id": question["turn_id"], "reason": "question_or_scope_review"})
+                candidates.append({**labels, "turn_id": question["turn_id"],
+                                   "reason": codes[-1] if question["matches"] is None and codes else "question_or_scope_review"})
         for turn in evaluation["patient"]["turns"]:
             patients.append({**labels, "turn_id": turn["turn_id"], "codes": "|".join(turn["codes"])})
             if turn["codes"] != ["ok"]:
@@ -175,13 +179,13 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
             snapshots.append({**labels, "turn_id": turn["turn_id"], "role": turn["role"],
                               "coverage": current, "observed": observed.get(turn["turn_id"])})
     _csv(out / "question_level_scores.csv", questions, (*identity, "turn_id", "question_number", "new_coverage_points",
-                                                       "matched_candidates", "behavior"))
+                                                       "matched_candidates", "behavior", "score_attempt_errors"))
     _csv(out / "component_level_scores.csv", components, (*identity, "concept_id", "target_id", "component_id",
                                                            "scope", "period", "weight", "covered", "first_turn"))
     _csv(out / "fact_coverage_scores.csv", facts, (*identity, "fact_id", "capture", "record", "score_status"))
     _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "codes"))
     _csv(out / "old_vs_new_scores.csv", rows, (*identity, "old_capture_rate", "capture_rate", "record_rate",
-                                               "cqcr", "complete_coverage", "prefix_cqcr", "stop_reason"))
+                                               "prior_cqcr", "cqcr", "complete_coverage", "prefix_cqcr", "stop_reason"))
     _csv(out / "case_comparison.csv", [
         {"contrast": pair, "metric": metric, "case_id": case, "difference": delta}
         for pair, measures in comparisons.items() for metric, result in measures.items()
@@ -196,9 +200,10 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
 
 def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
     arms = plan["arms"]
+    pairs = CONTRASTS + HISTORICAL_CONTRASTS if plan["phase"] == "historical-rescore" else CONTRASTS
     comparisons = {f"{left}_minus_{right}": {metric: _pair(rows, left, right, metric, plan["setup"]["seed"])
                                               for metric in (*RATES, *COUNTS)}
-                   for left, right in CONTRASTS if left in arms and right in arms}
+                   for left, right in pairs if left in arms and right in arms}
     summaries = {}
     for arm in arms:
         group = [row for row in rows if row["arm"] == arm]
@@ -212,6 +217,8 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             "micro_capture": _micro(group, "correct_capture", "eligible_facts", "capture_rate"),
             "micro_record": _micro(group, "correct_record", "eligible_facts", "record_rate"),
             "stop_reasons": dict(Counter(row["stop_reason"] for row in group)),
+            "failed_question_reasons": dict(Counter(row["coverage_attempt_errors"][key][-1]
+                for row in group for key in row["scoring_failed_turns"])),
             "coverage_curve": _curve(group, checkpoints, plan["setup"]["max_questions"]),
         }
     report = {"plan": plan, "arms": summaries, "contrasts": comparisons, "runs": rows,
@@ -237,6 +244,13 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         diff = result["difference"]
         effect = "缺失" if diff is None else f"{diff:+.2f} 个百分点"
         lines.append(f"- {name} · {effect} · {result['paired_runs']}/{result['planned_pairs']} 对。")
+    lines.extend(["", "## CQCR 缺分诊断", ""])
+    failed = Counter(reason for row in rows for turn in row["scoring_failed_turns"]
+                     for reason in row["coverage_attempt_errors"][turn][-1:])
+    lines.append(f"CQCR 有分 {sum(row['cqcr'] is not None for row in rows)}/{len(rows)} 场。"
+                 "未通过校验的问题在逐问表中附诊断码。")
+    for reason, count in sorted(failed.items()):
+        lines.append(f"- {reason} · {count} 问")
     lines.extend(["", "置信区间、配对分母、等预算曲线、逐病例数据和调试码见 JSON 及表格。"
                   "历史复评分别报告，不与新六组并作独立临床样本。", ""])
     secure_write(out / "report.md", "\n".join(lines))

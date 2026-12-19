@@ -28,8 +28,8 @@ from scripts.interviews.sop_core_study import (
 from scripts.interviews.sop_dialogue_evaluation import DEFAULT_URL
 from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_independent_scoring import score_capture, score_record
-from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, replay_observed
-from scripts.interviews.sop_mechanism_v2_coverage import REFERENCE_SCHEMA, freeze_reference, score_questions
+from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, recalculate_behavior, replay_observed
+from scripts.interviews.sop_mechanism_v2_coverage import COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions
 from scripts.interviews.sop_mechanism_v2_policy import ARMS, PROMPT_ARMS, prompt_for, run_policy
 from scripts.interviews.sop_mechanism_v2_report import write_report
 from src.perception.segmentation.interview_simulation_state import session_write_lock
@@ -153,10 +153,17 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
                                 "elapsed_seconds": round(monotonic() - started, 3)}}
 
 
-def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, calls: Calls) -> dict:
+def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, calls: Calls,
+                    reused: tuple[dict, str] | None = None) -> dict:
     dialogue = record["dialogue"]
     targets = case_targets["targets"]
     coverage = score_questions(dialogue["turns"], targets, calls.chat("coverage_judge"))
+    if reused is not None:
+        prior, revision = reused
+        return {**prior, "coverage": coverage,
+                "behavior": recalculate_behavior(prior["behavior"], dialogue, coverage, targets),
+                "calls": calls.rows, "reused_diagnostics_sha256": revision,
+                "prior_cqcr": prior["coverage"]["cqcr"]}
     behavior = audit_behavior(dialogue, coverage, targets, calls.chat("behavior_judge"))
     patient = audit_patient(dialogue, record["reference_facts"], calls.chat("patient_judge"))
     observed_error = None
@@ -211,6 +218,8 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         else None,
         "behavior_status": evaluation["behavior"]["status"], "patient_diagnostics_status": evaluation["patient"]["status"],
         "observed_replay_error": evaluation["observed_error"],
+        "coverage_protocol": coverage["protocol"], "coverage_attempt_errors": coverage["attempt_errors_by_turn"],
+        "prior_cqcr": evaluation.get("prior_cqcr"),
         "observed_extraction_issues": sum(item["status"] in {"partial_candidate", "extraction_failed"}
                                           for item in evaluation["observed"]),
         **evaluation["behavior"]["measures"],
@@ -322,6 +331,30 @@ def _check_pilot(path: Path, plan: dict) -> str:
     return revision
 
 
+def _reuse_diagnostics(directory: Path, out: Path, setup: dict, targets_sha: str,
+                       case_source: dict, checkpoints: dict, target_cases: dict) -> tuple[dict, dict]:
+    directory = directory.resolve()
+    if directory in (out, *out.parents):
+        raise ValueError("CQCR 复评需要独立输出目录。")
+    prior, prior_plan_sha = read_frozen(directory / "experiment_plan.json")
+    prior_source = prior["cases_source"]
+    if (prior["schema"] != SCHEMA or prior["phase"] != "historical-rescore" or prior["targets_sha256"] != targets_sha
+            or prior["setup"] != setup or prior_source["historical_report_sha256"] != case_source["historical_report_sha256"]
+            or prior_source["historical_checkpoints_sha256"] != case_source["historical_checkpoints_sha256"]):
+        raise ValueError("已有诊断与历史问诊、目标版本或评审模型配置不一致。")
+    items = {}
+    for key, (record, source_sha) in checkpoints.items():
+        saved, sha = read_frozen(directory / "evaluation" / f"{key}.json")
+        identity = saved["identity"]
+        if (identity["source_sha256"] != source_sha or identity["plan_sha256"] != prior_plan_sha
+                or identity["target_sha256"] != target_cases[record["case_id"]]["target_sha256"]
+                or saved["value_sha256"] != _digest(saved["value"])):
+            raise ValueError(f"既有诊断检查点校验失败 · {key}")
+        items[key] = (saved["value"], sha)
+    return items, {"prior_evaluation_plan_sha256": prior_plan_sha,
+                   "prior_evaluation_checkpoints_sha256": {key: item[1] for key, item in items.items()}}
+
+
 def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -> dict:
     setup = _setup(args)
     targets, targets_sha = read_frozen(args.targets)
@@ -334,12 +367,17 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
     checkpoints, by_id = {}, {}
+    reused = {}
     case_source = {}
     if historical:
         phase = "historical-rescore"
         scenes, checkpoints, case_source = _historical(args.source, targets["cases"], provenance)
         arms = list(dict.fromkeys(arm for scene in scenes for arm in scene["order"]))
         case_source["historical_checkpoints_sha256"] = {key: entry[1] for key, entry in checkpoints.items()}
+        if getattr(args, "reuse_evaluation", None) is not None:
+            reused, lineage = _reuse_diagnostics(args.reuse_evaluation, out, setup, targets_sha, case_source, checkpoints,
+                                                targets["cases"])
+            case_source.update(lineage)
     else:
         phase = args.phase
         cases, case_source = select_cases(args.case_packet, args.original_run_dir, provenance["sop_input_sha256"],
@@ -360,6 +398,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                            "seed": random.Random(f"{setup['seed']}:{case_id}:1").randrange(2**31)})
         arms = list(ARMS)
     plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
+            "coverage_protocol": COVERAGE_PROTOCOL,
             "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
             "scenes": scenes, "arms": arms}
     if phase == "full":
@@ -414,7 +453,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                 evaluation, _ = _checkpoint(
                     out / "evaluation" / f"{key}.json",
                     {"source_sha256": source_sha, "plan_sha256": plan_sha, "target_sha256": frozen["target_sha256"]},
-                    lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed)),
+                    lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
                 )
                 row = _shape_row(record, scene, arm, key, frozen, evaluation)
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
@@ -443,6 +482,7 @@ def main() -> None:
     freeze.add_argument("--catalog", type=Path, default=CATALOG)
     freeze.add_argument("--targets-override", type=Path)
     replay.add_argument("--source", type=Path, required=True)
+    replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
     for command in (replay, run):

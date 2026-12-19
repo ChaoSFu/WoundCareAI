@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from fractions import Fraction
 
-from scripts.interviews.offline_sop_pipeline import PipelineError
+from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
 from scripts.interviews.sop_core_study import _digest
 from scripts.interviews.sop_dialogue_runtime import _messages
 
@@ -13,15 +14,30 @@ CATALOG_SCHEMA = "interview-evaluation-catalog/v2-candidate"
 REFERENCE_SCHEMA = "sop-interview-reference-ledger/v2"
 SCOPES = {"current", "other_wound"}
 PERIODS = {"past", "current", "planned", "unspecified"}
+COVERAGE_PROTOCOL = "doctor-question-coverage/numbered-evidence-v2"
 QUESTION_JUDGE = """
-独立评价医护实际对患者提出的问题。输入只提供已发医护问句、目标与此前医生问句；不会提供患者答案。
-逐句列出明确询问的目标及属性。对象或时段不符，不计入该目标。指代只能依据此前医生问句解析。
-对象或时段凭医生问句无法判断时输出 scope_unclear。只以提问要求计算，确认、澄清同样有效。
-必须逐字引用当前医生问句。泛泛询问不能猜为具体属性。允许一个问题覆盖多个明确的属性。
-覆核每一个 question，按原顺序返回每个 turn_id。没有匹配时仍须返回空 matches 数组。
-只返回 {"questions":[{"turn_id":"T002","matches":[{"target_id":"目标编号","component_id":"属性编号",
-"evidence":"医生问句逐字子串","scope":"matched|wrong_scope|scope_unclear"}]}]}。
+独立评价当前医生问句明确询问了哪些临床属性。先前医生问句仅用于解析当前指代，不给先前问题打分。
+没有提供患者答案。对象或时段不符用 wrong_scope；仅凭医生问句无法判断用 scope_unclear。
+确认、澄清可计入；泛泛询问不能猜为具体属性。只选 options 中登记的属性编号。
+每个属性最多评价一次，并用当前 question.clauses 中一个片段的编号定位证据。不要抄写问句，也不要回显话轮编号。
+只返回 {"matches":[{"component":"A001","clause":"Q1","scope":"matched"}]}。
+scope 仅允许 matched、wrong_scope 或 scope_unclear。完全没有相应属性时返回 {"matches":[]}。
 """.strip()
+MATCH_SCOPES = {"matched", "wrong_scope", "scope_unclear"}
+CLAUSE_BOUNDARY = re.compile(r"(?<=[。！？?；;])\s*|[\r\n]+")
+RECOVERY = {
+    "response_shape": "只返回一个含 matches 数组的 JSON 对象。",
+    "match_shape": "每项只填写 component、clause 和 scope。",
+    "unknown_component": "component 必须从 options 中复制属性编号。",
+    "unknown_clause": "clause 必须从当前问句的 clauses 中复制编号。",
+    "unknown_scope": "scope 只使用 matched、wrong_scope 或 scope_unclear。",
+    "conflicting_scope": "同一属性保留一项范围判断，勿列互相矛盾的结论。",
+}
+
+
+class CoverageOutputError(ValueError):
+    """A validated, non-identifying response error code."""
+
 
 
 def validate_catalog(catalog: dict, fields: set[str]) -> dict:
@@ -103,33 +119,59 @@ def freeze_reference(cases: list[dict], catalog: dict, fields: set[str], *, over
             "catalog_sha256": _digest(catalog), "cases": frozen}
 
 
-def _parse_matches(raw: dict, questions: list[dict], targets: dict) -> list[dict]:
-    if not isinstance(raw, dict) or not isinstance(raw.get("questions"), list):
-        raise ValueError("question_judge_shape")
-    by_id = {item["turn_id"]: item["text"] for item in questions}
-    seen = set()
-    validated = []
-    for item in raw["questions"]:
-        turn = item["turn_id"]
-        if turn not in by_id or turn in seen or not isinstance(item["matches"], list):
-            raise ValueError("question_judge_turn")
-        seen.add(turn)
-        matches = []
-        keys = set()
-        for match in item["matches"]:
-            pair = match["target_id"], match["component_id"]
-            evidence = match["evidence"]
-            if (pair in keys or pair[0] not in targets or pair[1] not in targets[pair[0]]
-                    or not isinstance(evidence, str) or not evidence.strip() or evidence not in by_id[turn]
-                    or match["scope"] not in {"matched", "wrong_scope", "scope_unclear"}):
-                raise ValueError("question_judge_evidence_or_target")
-            keys.add(pair)
-            matches.append(dict(zip(("target_id", "component_id"), pair)) |
-                           {"scope": match["scope"], "evidence": evidence})
-        validated.append({"turn_id": turn, "matches": matches})
-    if seen != by_id.keys():
-        raise ValueError("question_judge_missing_turn")
-    return validated
+def _options(targets: list[dict]) -> dict[str, dict]:
+    options = {}
+    for target in targets:
+        for component in target["components"]:
+            key = f"A{len(options) + 1:03d}"
+            options[key] = {
+                "target_id": target["target_id"], "component_id": component["id"],
+                "target": target["definition"], "attribute": component["definition"],
+                "subject": target["subject_label"], "scope": target["scope"], "period": target["period"],
+            }
+    return options
+
+
+def _parse_matches(raw: object, clauses: dict[str, str], options: dict[str, dict]) -> list[dict]:
+    if not isinstance(raw, dict) or set(raw) != {"matches"} or not isinstance(raw["matches"], list):
+        raise CoverageOutputError("response_shape")
+    matches = {}
+    for match in raw["matches"]:
+        if not isinstance(match, dict) or set(match) != {"component", "clause", "scope"}:
+            raise CoverageOutputError("match_shape")
+        key, clause, scope = match["component"], match["clause"], match["scope"]
+        if not isinstance(key, str) or key not in options:
+            raise CoverageOutputError("unknown_component")
+        if not isinstance(clause, str) or clause not in clauses:
+            raise CoverageOutputError("unknown_clause")
+        if not isinstance(scope, str) or scope not in MATCH_SCOPES:
+            raise CoverageOutputError("unknown_scope")
+        if key in matches:
+            if matches[key]["scope"] != scope:
+                raise CoverageOutputError("conflicting_scope")
+            continue
+        matches[key] = {**{field: options[key][field] for field in ("target_id", "component_id")},
+                        "clause_id": clause, "scope": scope, "evidence": clauses[clause]}
+    return list(matches.values())
+
+
+def _score_question(question: dict, previous: list[dict], options: dict, judge) -> tuple[list[dict] | None, list[str]]:
+    pieces = [piece.strip() for piece in CLAUSE_BOUNDARY.split(question["text"]) if piece.strip()]
+    clauses = {f"Q{i}": piece for i, piece in enumerate(pieces, 1)}
+    payload = {"prior_doctor_questions": previous, "question": {**question, "clauses": clauses}, "options": options}
+    issues = []
+    for _ in range(2):
+        try:
+            return _parse_matches(judge(_messages(QUESTION_JUDGE, payload)), clauses, options), issues
+        except CoverageOutputError as exc:
+            code = str(exc)
+        except LLMOutputError:
+            code = "model_output_error"
+        except (PipelineError, OSError):
+            code = "judge_service_error"
+        issues.append(code)
+        payload["response_correction"] = RECOVERY.get(code, "请按指定 JSON 结构返回，仅引用列出的编号。")
+    return None, issues
 
 
 def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
@@ -137,23 +179,20 @@ def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
     weights = {target["target_id"]: {item["id"]: item["weight"] for item in target["components"]} for target in targets}
+    options = _options(targets)
     matched = {}
     errors = []
+    issues = {}
     for index, question in enumerate(questions):
-        batch = [question]
-        if not targets:
-            continue
-        payload = {"prior_doctor_questions": questions[:index], "questions": batch, "targets": targets}
-        for attempt in range(2):
-            try:
-                ratings = _parse_matches(judge(_messages(QUESTION_JUDGE, payload)), batch, weights)
-                matched.update({item["turn_id"]: item["matches"] for item in ratings})
-                break
-            except (PipelineError, OSError, TypeError, ValueError, KeyError):
-                if attempt == 0:
-                    payload["response_correction"] = "完整返回当前话轮。所有引文须逐字出现在当前问句，编号须来自输入。"
-                else:
-                    errors.extend(item["turn_id"] for item in batch)
+        if options:
+            turn = question["turn_id"]
+            matches, codes = _score_question(question, questions[:index], options, judge)
+            if codes:
+                issues[turn] = codes
+            if matches is None:
+                errors.append(turn)
+            else:
+                matched[turn] = matches
     seen = {}
     for target, values in weights.items():
         seen[target] = {component: [] for component in values}
@@ -189,7 +228,8 @@ def score_questions(turns: list[dict], targets: list[dict], judge) -> dict:
             "coverage_points": float(cumulative), "incomplete_to_here": any(item["turn_id"] in errors for item in questions[:index]),
         })
     complete = sum(all(components.values()) for components in seen.values()) if not errors else None
-    return {"cqcr": float(cumulative / len(targets)) if targets and not errors else None,
+    return {"protocol": COVERAGE_PROTOCOL, "attempt_errors_by_turn": issues,
+            "cqcr": float(cumulative / len(targets)) if targets and not errors else None,
             "complete_coverage": complete / len(targets) if targets and complete is not None else None,
             "target_count": len(targets), "complete_target_count": complete,
             "coverage_points": float(cumulative) if not errors else None, "scoring_failed_turns": errors,
