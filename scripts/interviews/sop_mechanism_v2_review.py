@@ -10,7 +10,7 @@ from scripts.interviews.sop_mechanism_v2_audit import (
 )
 
 
-BEHAVIOR_PROTOCOL = "behavior-attribute-review/v2"
+BEHAVIOR_PROTOCOL = "behavior-attribute-review/v3"
 PATIENT_PROTOCOL = "case-disclosure-review/v2"
 PATIENT_CODES = LEGACY_PATIENT_CODES | {"incorrect_disclosure", "self_contradiction"}
 REVIEW = {
@@ -18,9 +18,18 @@ REVIEW = {
     "handling": '逐属性复核是否明确复用或合理交接，医生需有可见行动。患者自述和适用病历单列。'
                 '输出 {"rows":[{"id":"属性编号","grade":"reused|reasonable_handoff|unhandled|uncertain",'
                 '"doctor_turn_id":null,"source_id":null,"spontaneous_turn_ids":[],"chart_ids":[]}]}。',
-    "followups": '逐属性找必要澄清的触发答话。一项只记首个机会。若后续问句完成澄清，用其话轮引用。'
-                 '输出 {"rows":[{"id":"属性编号","grade":"none|needed|uncertain","patient_turn_id":null,"doctor_turn_id":null}]}。',
-    "termination": '单独复核收尾是否合理。输出 {"rows":[{"id":"end","grade":"appropriate|inappropriate|uncertain"}]}。',
+    "followups": '逐属性依据给定 clarification_criteria，检查此前实际患者答话是否存在需要澄清的具体缺口、歧义或冲突。'
+                 '必要性以触发当时可见信息判断，与医生后来是否提问无关。一项只记首个机会。'
+                 'needed 必须给出患者触发话轮，none 表示没有机会，uncertain 表示无法判断。'
+                 '输出 {"rows":[{"id":"属性编号","grade":"none|needed|uncertain","patient_turn_id":null}]}。',
+    "fulfillment": '机会已独立成立。根据该属性、触发话轮及其后的实际问句，判断是否进行了针对该缺口的澄清。'
+                   '不需要患者回答正确。fulfilled 必须指定后续相关医生问句。unfulfilled 表示未找到，uncertain 表示无法核实。'
+                   '输出 {"rows":[{"id":"属性编号","grade":"fulfilled|unfulfilled|uncertain","doctor_turn_id":null}]}。',
+    "termination": '根据实际可见对话单独判断问诊结束是否合理；内部交接计划未向患者发出时不能视为患者已收到结束说明。'
+                   '输出 {"rows":[{"id":"end","grade":"appropriate|inappropriate|uncertain"}]}。',
+    "sufficiency": '按照给定适用目标及此前可见问答，单独判断信息采集是否充分。存在需进一步核对的问题判 insufficient，'
+                   '无法判断时用 uncertain；不要仅根据程序完成或问诊覆盖率判断。'
+                   '输出 {"rows":[{"id":"end","grade":"sufficient|insufficient|uncertain"}]}。',
     "patient": '独立审查模拟患者答话。对照病例允许的 opening 或 on_request 披露和已发问句。'
                '未确认为编造时判 uncertain。检查错误披露、无据陈述、前后矛盾、遗漏细节、对象和时段。'
                '输出 {"rows":[{"id":"患者话轮","codes":["ok|uncertain|unresponsive|premature|incorrect_disclosure|'
@@ -75,7 +84,13 @@ def _visible(dialogue: dict) -> list[dict]:
 
 def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict], judge) -> dict:
     if not dialogue["turns"]:
-        return {"status": "dialogue_unavailable", "measures": {}}
+        planned = sum(len(target["components"]) for target in targets)
+        return {"status": "dialogue_unavailable", "measures": {},
+                "handling_bounds": [0.0, 1.0] if planned else None,
+                "effective_denominators": {"attributes": 0, "planned_attributes": planned},
+                "followup_counts": {"opportunity_grades": {"none": 0, "needed": 0, "uncertain": 0, "missing": planned},
+                                    "opportunities": 0, "fulfilled": 0, "unfulfilled": 0, "pending": 0,
+                                    "unknown_opportunity_attributes": planned}}
     visible = _visible(dialogue)
     position = {turn["turn_id"]: index for index, turn in enumerate(visible)}
     doctors = {turn["turn_id"] for turn in visible if turn["role"] == "doctor"}
@@ -88,7 +103,9 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
             key = f"{target['target_id']}/{component['id']}"
             attributes[key] = {**{key: target[key] for key in ("definition", "subject_label", "scope", "period")},
                                "attribute": component["definition"], "target_id": target["target_id"],
-                               "component_id": component["id"]}
+                               "component_id": component["id"],
+                               "clarification_criteria": target.get("clarification_criteria", ""),
+                               "reuse_criteria": target.get("reuse_criteria", "")}
     asks = {row["turn_id"]: {} for row in coverage["questions"]}
     refs = {**chart, **patients}
     payload = {"dialogue": visible, "initial_chart": chart}
@@ -114,29 +131,62 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
                 "spontaneous_turn_ids": spontaneous, "chart_ids": chart_ids}
 
     def validate_followup(key, row):
-        grade, trigger, ask = (row[name] for name in ("grade", "patient_turn_id", "doctor_turn_id"))
+        grade, trigger = (row[name] for name in ("grade", "patient_turn_id"))
         if grade not in {"none", "needed", "uncertain"}:
             raise ValueError("invalid_followup_grade")
-        target, component = attributes[key]["target_id"], attributes[key]["component_id"]
-        if grade == "needed":
-            if trigger not in patients or (ask is not None and (ask not in asks or position[ask] <= position[trigger])):
-                raise ValueError("invalid_followup_evidence_order")
-            if ask is not None and ask not in coverage["components"][target][component]:
-                raise ValueError("followup_question_not_linked")
-        return {"id": key, "grade": grade, "patient_turn_id": trigger, "doctor_turn_id": ask}
+        if grade == "needed" and trigger not in patients:
+            raise ValueError("invalid_followup_trigger")
+        return {"id": key, "grade": grade, "patient_turn_id": trigger}
 
     def validate_termination(key, row):
         if row["grade"] not in {"appropriate", "inappropriate", "uncertain"}:
             raise ValueError("invalid_termination_grade")
         return row["grade"]
 
+    def validate_sufficiency(key, row):
+        if row["grade"] not in {"sufficient", "insufficient", "uncertain"}:
+            raise ValueError("invalid_sufficiency_grade")
+        return row["grade"]
+
     tasks = (("questions", asks, validate_question), ("handling", attributes, validate_handling),
-             ("followups", attributes, validate_followup), ("termination", {"end": dialogue["stop_reason"]}, validate_termination))
+             ("followups", attributes, validate_followup),
+             ("termination", {"end": {"stop_reason": dialogue["stop_reason"],
+                                       "patient_visible_finish": any(turn["role"] == "doctor" and turn["action"] == "finish"
+                                                                     for turn in visible)}}, validate_termination),
+             ("sufficiency", {"end": {"applicable_attributes": attributes}}, validate_sufficiency))
     output, diagnostics = {}, {}
     for task, items, validator in tasks:
         checked, errors, discarded = _review_rows(task, items, payload, judge, validator)
         output[task] = checked
         diagnostics[task] = {"planned": len(items), "validated": len(checked), "errors": errors, "discarded": discarded}
+    opportunities = {}
+    for key, item in output["followups"].items():
+        if item["grade"] != "needed":
+            continue
+        trigger = item["patient_turn_id"]
+        opportunities[key] = {**attributes[key], **item,
+                              "subsequent_doctor_turn_ids": [turn for turn in asks if position[turn] > position[trigger]]}
+
+    def validate_fulfillment(key, row):
+        grade, ask = row["grade"], row["doctor_turn_id"]
+        if grade not in {"fulfilled", "unfulfilled", "uncertain"}:
+            raise ValueError("invalid_followup_fulfillment_grade")
+        if grade == "fulfilled":
+            if ask not in opportunities[key]["subsequent_doctor_turn_ids"]:
+                raise ValueError("invalid_followup_evidence_order")
+            attribute = attributes[key]
+            if ask not in coverage["components"][attribute["target_id"]][attribute["component_id"]]:
+                raise ValueError("followup_question_not_linked")
+        return {"grade": grade, "doctor_turn_id": ask}
+
+    # No later question is deterministic non-fulfillment. For every other
+    # opportunity review fulfillment separately; failed linkage cannot erase it.
+    remaining = {key: item for key, item in opportunities.items() if item["subsequent_doctor_turn_ids"]}
+    fulfilled, errors, discarded = _review_rows("fulfillment", remaining, payload, judge, validate_fulfillment)
+    for key in opportunities.keys() - remaining.keys():
+        fulfilled[key] = {"grade": "unfulfilled", "doctor_turn_id": None}
+    diagnostics["fulfillment"] = {"planned": len(opportunities), "validated": len(fulfilled),
+                                  "errors": errors, "discarded": discarded}
     questions = list(output["questions"].values())
     judged = sum(item["grade"] != "uncertain" for item in questions)
     outcomes = {}
@@ -145,6 +195,8 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
         refs_ = coverage["components"][target][component]
         handling = output["handling"].get(key, {})
         followup = output["followups"].get(key, {})
+        if key in opportunities:
+            followup = {**followup, "fulfillment": fulfilled.get(key, {"grade": "uncertain", "doctor_turn_id": None})}
         covered = bool(refs_)
         disposition = handling.get("grade")
         if covered:
@@ -159,20 +211,33 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
                          "doctor_question_turn_ids": refs_, "reviewed_handling": handling, "followup": followup}
     handled = sum(item["effective_handling"] in {"asked", "reused", "reasonable_handoff"} for item in outcomes.values())
     known = sum(item["effective_handling"] != "unknown" for item in outcomes.values())
-    opportunities = [item for item in output["followups"].values() if item["grade"] == "needed"]
+    grades = Counter(output["followups"].get(key, {}).get("grade", "missing") for key in attributes)
+    fulfillment_counts = Counter(fulfilled.get(key, {}).get("grade", "uncertain") for key in opportunities)
+    done = fulfillment_counts["fulfilled"]
+    pending = fulfillment_counts["uncertain"]
+    unfulfilled = fulfillment_counts["unfulfilled"]
+    total = len(opportunities)
+    unknown_opportunities = grades["uncertain"] + grades["missing"]
     termination = output["termination"].get("end", "uncertain")
     all_valid = all(item["validated"] == item["planned"] for item in diagnostics.values())
     result = {
         "protocol": BEHAVIOR_PROTOCOL, "status": "automatic_candidate" if all_valid else "partial_candidate",
         "questions": questions, "attributes": outcomes, "tasks": diagnostics, "termination": termination,
+        "sufficiency": output["sufficiency"].get("end", "uncertain"),
+        "followup_counts": {"opportunity_grades": {key: grades[key] for key in ("none", "needed", "uncertain", "missing")},
+                            "opportunities": total, "fulfilled": done, "unfulfilled": unfulfilled, "pending": pending,
+                            "recall_bounds_established": [done / total, (done + pending) / total] if total else None,
+                            "unknown_opportunity_attributes": unknown_opportunities},
+        "handling_bounds": [handled / len(attributes), (handled + len(attributes) - known) / len(attributes)]
+        if attributes else None,
         "effective_denominators": {"doctor_questions": judged, "planned_questions": len(asks),
                                    "attributes": known, "planned_attributes": len(attributes),
-                                   "validated_followup_opportunities": len(opportunities)},
+                                   "validated_followup_opportunities": total},
         "measures": {
             "useful_question_rate": _ratio(sum(item["grade"] in {"useful", "reasonable_clarification"} for item in questions), judged),
             "semantic_repeat_rate": _ratio(sum(item["grade"] == "semantic_repeat" for item in questions), judged),
             "appropriate_handling_rate": _ratio(handled, known),
-            "necessary_followup_recall": _ratio(sum(item["doctor_turn_id"] is not None for item in opportunities), len(opportunities)),
+            "necessary_followup_recall": _ratio(done, total) if not pending else None,
             "appropriate_termination": int(termination == "appropriate") if termination != "uncertain" else None,
         },
     }

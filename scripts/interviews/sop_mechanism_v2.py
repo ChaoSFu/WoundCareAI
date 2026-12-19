@@ -10,6 +10,7 @@ import random
 import subprocess
 import sys
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 
@@ -47,6 +48,7 @@ ROLES = {
     "opening": ("patient", 900), "patient": ("patient", 900), "doctor": ("doctor", 1800),
     "extractor": ("doctor", 3000), "record": ("doctor", 1800),
     "repeat_guard": ("judge", 900), "coverage_judge": ("judge", 2000), "behavior_judge": ("judge", 8500),
+    "progress_review": ("judge", 2000),
     "patient_judge": ("judge", 6500), "observed_extractor": ("judge", 4000),
     "capture_judge": ("judge", 9000), "record_judge": ("judge", 9000),
 }
@@ -55,12 +57,22 @@ ROLES = {
 class Calls:
     def __init__(self, setup: dict, seed: int):
         self.setup, self.seed, self.rows = setup, seed, []
+        self._in_recovery = False
+
+    @contextmanager
+    def recovery_scope(self):
+        previous = self._in_recovery
+        self._in_recovery = True
+        try:
+            yield
+        finally:
+            self._in_recovery = previous
 
     def chat(self, role: str):
         service, tokens = ROLES[role]
 
         def call(messages):
-            entry = {"role": role, "usage": None, "status": "failed"}
+            entry = {"role": role, "usage": None, "status": "failed", "recovery": self._in_recovery}
             self.rows.append(entry)
             start = monotonic()
             try:
@@ -119,6 +131,10 @@ def _setup(args: argparse.Namespace) -> dict:
         setup["repeat_recovery"] = args.repeat_recovery
     if getattr(args, "mechanism_revision", None) is not None:
         setup["mechanism_revision"] = args.mechanism_revision
+        if args.mechanism_revision == MECHANISM_REVISION and getattr(args, "command", None) == "run":
+            if setup.get("repeat_recovery", EARLY_RECOVERY) != EARLY_RECOVERY:
+                raise ValueError("controlled-v2.2 已预登记首次重复后恢复策略。")
+            setup["repeat_recovery"] = EARLY_RECOVERY
     return setup
 
 
@@ -137,7 +153,8 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
                               patient.reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
                               corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
-                              mechanism_revision=setup.get("mechanism_revision"))
+                              mechanism_revision=setup.get("mechanism_revision"),
+                              progress_judge=calls.chat("progress_review"), recovery_scope=calls.recovery_scope)
     dialogue["initial_chart"] = chart
     dialogue["actor_flags"] = patient.flags
     question_seconds = round(monotonic() - started, 3)
@@ -217,7 +234,11 @@ def _repeat_metrics(dialogue: dict) -> dict:
             "candidate_repeat_rate": repeats / len(checked) if checked else None,
             "repeat_recovery_new_asks": sum(item.get("action") == "ask" for item in rescued),
             "repeat_recovery_finishes": sum(item.get("action") == "finish" for item in rescued),
-            "repeat_recovery_rate": len(rescued) / len(recovery) if recovery else None}
+            "repeat_recovery_rate": len(rescued) / len(recovery) if recovery else None,
+            "candidate_review_errors": sum(item["status"] == "review_failed" for item in [*decisions, *options]),
+            "review_retry_recoveries": sum(len((item.get(key) or {}).get("review_retry_errors", []))
+                                           for item in [*decisions, *options] for key in ("semantic_check", "progress_check")),
+            "recovery_exhaustions": sum(item["status"] != "accepted" for item in recovery)}
 
 
 def _execution_summary(record: dict, mapping: dict) -> dict:
@@ -257,13 +278,22 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
     primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed" or dialogue["stop_reason"] == "loop_guard")
     question_count = len(coverage["questions"])
     progress = dialogue.get("sop_progress_events")
-    phase = {"interview": {"doctor", "patient", "extractor", "repeat_guard"}, "record_generation": {"record"},
+    phase = {"interview": {"doctor", "patient", "extractor", "repeat_guard", "progress_review"}, "record_generation": {"record"},
              "outcome_judging": {"capture_judge", "record_judge"}}
     return {
         "scene_key": key, "case_id": scene["case_id"], "group": scene["group"], "repeat": scene["repeat"], "arm": arm,
         "reference_sha256": case_targets["reference_sha256"], "target_sha256": case_targets["target_sha256"],
         "status": dialogue["status"], "stop_reason": dialogue["stop_reason"], "failure_stage": dialogue.get("failure_stage"),
-        "program_success_rate": int(dialogue["status"] == "completed"),
+        "program_success_rate": int(dialogue["status"] == "completed" and dialogue["stop_reason"] != "loop_guard"),
+        "budget_exhausted": dialogue["stop_reason"] == "budget_exhaustion",
+        "patient_visible_finish": any(turn["role"] == "doctor" and turn["action"] == "finish"
+                                      for turn in dialogue["turns"]),
+        "internal_handoff_fields": len(dialogue["handoff"]) if isinstance(dialogue.get("handoff"), list) else None,
+        "internal_close_prepared": any(entry.get("source_close") for entry in dialogue.get("trace", [])),
+        "information_sufficiency": evaluation["behavior"].get("sufficiency"),
+        "termination_review": evaluation["behavior"].get("termination"),
+        "handling_bounds": evaluation["behavior"].get("handling_bounds"),
+        "followup_counts": evaluation["behavior"].get("followup_counts", {}),
         "abnormal_termination_rate": int(dialogue["status"] == "failed" or dialogue["stop_reason"] == "loop_guard"),
         "loop_interrupted": dialogue["stop_reason"] == "loop_guard",
         "repeat_recovery_attempts": len(dialogue.get("recovery_events", [])),
@@ -289,6 +319,9 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
                              for name, roles in phase.items()},
                           "independent_evaluation": _phase_cost(evaluation["calls"])},
         "state_extraction_calls": by_role["extractor"] if calls is not None else None,
+        "progress_review_calls": by_role["progress_review"] if calls is not None else None,
+        "recovery_cost": _phase_cost([item for item in calls if item.get("recovery")] if calls is not None
+                                     and all("recovery" in item for item in calls) else None),
         "repeat_guard_calls": by_role["repeat_guard"] if calls is not None else None,
         "total_tokens": sum(tokens) if calls is not None and all(type(item) is int for item in tokens) else None,
         "evaluation_model_calls": len(evaluation["calls"]), "scoring_failed_turns": coverage["scoring_failed_turns"],

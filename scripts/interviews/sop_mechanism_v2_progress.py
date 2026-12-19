@@ -7,7 +7,7 @@ from copy import deepcopy
 from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput
 
 
-PROGRESS_REVISION = "step_field_intent_v2"
+PROGRESS_REVISION = "step_field_intent_v3"
 TERMINAL = {"handled", "deferred", "skipped"}
 DISPOSITIONS = {
     "handled": {"answered", "reused_visible_information"},
@@ -30,6 +30,15 @@ class ActionProgress:
                              "state": "unvisited", "question_turn_ids": [], "disposition": None}
             for index, (step, field, intent) in enumerate(slots, 1)
         }
+        steps = {step["id"]: step for step in knowledge["steps"]}
+        self.rules = {key: {"prompt": steps[slot["source_step_id"]]["prompts"][slot["field"]],
+                            "when": steps[slot["source_step_id"]].get("when", []),
+                            "captures": steps[slot["source_step_id"]].get("captures")}
+                      if slot["intent"] != "close" else {"prompt": knowledge.get("closing", {}).get("summary_prompt"),
+                                                         "when": []}
+                      for key, slot in self.actions.items()}
+        self.required = {key for key, slot in self.actions.items() if slot["intent"] == "collect"
+                         and slot["field"] in knowledge.get("required_fields", [])}
 
     def _eligible(self, slot: dict) -> bool:
         state, intent = slot["state"], slot["intent"]
@@ -46,6 +55,7 @@ class ActionProgress:
 
     def snapshot(self) -> dict:
         return {"revision": PROGRESS_REVISION, "actions": deepcopy(self.actions),
+                "required_action_ids": sorted(self.required),
                 "selectable_action_ids": [key for key, slot in self.actions.items() if self._eligible(slot)],
                 "visited_node_ids": sorted({slot["source_step_id"] for slot in self.actions.values()
                                             if slot["question_turn_ids"]}),
@@ -62,6 +72,7 @@ class ActionProgress:
         if not isinstance(dispositions, list):
             raise InvalidModelOutput("invalid_progress_disposition")
         evidence = {turn["turn_id"]: turn for turn in turns}
+        order = {turn["turn_id"]: index for index, turn in enumerate(turns)}
         picked = set()
         for item in dispositions:
             if not isinstance(item, dict) or set(item) != {"action_id", "state", "reason", "turn_ids"}:
@@ -72,9 +83,19 @@ class ActionProgress:
                     or state not in DISPOSITIONS or not isinstance(why, str) or why not in DISPOSITIONS[state]
                     or not isinstance(cites, list) or not cites or any(not isinstance(ref, str) or ref not in evidence for ref in cites)):
                 raise InvalidModelOutput("invalid_progress_disposition_evidence")
-            if why == "answered" and (not self.actions[slot]["question_turn_ids"] or not any(
-                    evidence[ref]["role"] == "patient" for ref in cites)):
-                raise InvalidModelOutput("invalid_progress_answered_evidence")
+            if why == "answered":
+                action_slot = self.actions[slot]
+                asked = action_slot["question_turn_ids"] + ([action_slot["clarification_turn_id"]]
+                                                           if action_slot.get("clarification_turn_id") else [])
+                patient_positions = [order[ref] for ref in cites if evidence[ref]["role"] == "patient"]
+                if (not asked or any(ref not in order for ref in asked) or not patient_positions
+                        or min(patient_positions) <= min(order[question] for question in asked)
+                        or max(patient_positions) <= max(order[question] for question in asked)):
+                    raise InvalidModelOutput("invalid_progress_answered_evidence")
+            if why == "condition_not_met" and not self.rules[slot]["when"]:
+                raise InvalidModelOutput("invalid_progress_skip_without_condition")
+            if why == "clarification_exhausted" and self.actions[slot]["state"] != "clarified":
+                raise InvalidModelOutput("invalid_progress_clarification_disposition")
             picked.add(slot)
         parent_id = None
         if key is not None and self.actions[key]["intent"] == "clarify":
@@ -90,7 +111,19 @@ class ActionProgress:
             or any(slot["state"] == "deferred" for slot in self.actions.values())
         ):
             raise InvalidModelOutput("invalid_progress_finish_disposition")
+        if action == "finish" and finish == "interview_complete":
+            updated = {item["action_id"]: item["state"] for item in dispositions}
+            if any(updated.get(slot, self.actions[slot]["state"]) not in {"handled", "skipped"}
+                   for slot in self.required):
+                raise InvalidModelOutput("invalid_progress_incomplete_required_actions")
         return key, {"finish_reason": finish, "dispositions": dispositions, "clarification_parent_id": parent_id}
+
+    def review_input(self, key: str | None, metadata: dict) -> dict:
+        """Only selected source rules and attributed visible-evidence decisions."""
+        selected = ({**self.actions[key], **self.rules[key]} if key is not None else None)
+        dispositions = [{**item, "source_action": {**self.actions[item["action_id"]], **self.rules[item["action_id"]]}}
+                        for item in metadata["dispositions"]]
+        return {"selected_action": selected, "dispositions": dispositions, "finish_reason": metadata["finish_reason"]}
 
     def apply(self, key: str | None, metadata: dict, turn_id: str) -> None:
         for item in metadata["dispositions"]:

@@ -24,7 +24,8 @@ COUNTS = (
     "questions", "coverage_gain_per_question", "model_calls", "doctor_calls", "patient_calls",
     "state_extraction_calls", "repeat_guard_calls", "total_tokens", "elapsed_seconds",
     "evaluation_model_calls", "evaluation_tokens", "repeat_recovery_attempts", "repeat_recovery_accepts",
-    "repeat_recovery_new_asks", "repeat_recovery_finishes",
+    "repeat_recovery_new_asks", "repeat_recovery_finishes", "progress_review_calls",
+    "candidate_review_errors", "recovery_exhaustions", "review_retry_recoveries",
 )
 METRIC_NAMES = (*RATES, *COUNTS)
 
@@ -210,7 +211,8 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
                                    "covered": int(bool(refs)) if verified else None, "first_turn": refs[0] if refs else None,
                                    "score_status": "covered" if refs else "unverified" if not verified else "not_asked",
                                    "attribute_handling": handled.get("effective_handling"),
-                                   "clarification_review": (handled.get("followup") or {}).get("grade")})
+                                   "clarification_review": (handled.get("followup") or {}).get("grade"),
+                                   "clarification_fulfillment": ((handled.get("followup") or {}).get("fulfillment") or {}).get("grade")})
                 counts = fields[(row["arm"], target["concept_id"], key)]
                 counts["planned"] += 1
                 counts["scored"] += int(verified)
@@ -249,7 +251,8 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
                                                        "matched_candidates", "behavior", "score_attempt_errors"))
     _csv(out / "component_level_scores.csv", components, (*identity, "concept_id", "target_id", "component_id",
                                                            "scope", "period", "weight", "covered", "first_turn",
-                                                           "score_status", "attribute_handling", "clarification_review"))
+                                                           "score_status", "attribute_handling", "clarification_review",
+                                                           "clarification_fulfillment"))
     _csv(out / "fact_coverage_scores.csv", facts, (*identity, "fact_id", "field", "scope", "temporal_status",
                                                    "capture", "record", "score_status"))
     _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "doctor_turn_id", "codes", "disclosure_rule_flags"))
@@ -279,6 +282,15 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
     summaries = {}
     for arm in arms:
         group = [row for row in rows if row["arm"] == arm]
+        bounds = [row for row in group if row["handling_bounds"] is not None]
+        planned_attributes = sum(row["evaluation_denominators"]["planned_attributes"] for row in bounds)
+        macro_bounds = []
+        micro_bounds = []
+        for side in (0, 1):
+            macro_bounds.append(_avg(_case_average([{**row, "bound": row["handling_bounds"][side]} for row in bounds],
+                                                    "bound").values()))
+            micro_bounds.append(sum(row["handling_bounds"][side] * row["evaluation_denominators"]["planned_attributes"]
+                                    for row in bounds) / planned_attributes if planned_attributes else None)
         summaries[arm] = {
             "planned": sum(arm in scene["order"] for scene in plan["scenes"]), "reported": len(group),
             "macro": {metric: {"mean": _avg(_case_average(group, metric).values()),
@@ -290,6 +302,27 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             "micro_record": _micro(group, "correct_record", "eligible_facts", "record_rate"),
             "stop_reasons": dict(Counter(row["stop_reason"] for row in group)),
             "failure_stages": dict(Counter(row["failure_stage"] for row in group if row["failure_stage"])),
+            "completion_detail": {
+                "program_completed": sum(row["program_success_rate"] for row in group),
+                "budget_exhausted": sum(row["budget_exhausted"] for row in group),
+                "patient_visible_finish": sum(row["patient_visible_finish"] for row in group),
+                "internal_close_prepared": sum(row["internal_close_prepared"] for row in group),
+                "internal_handoff_scenes": sum((row["internal_handoff_fields"] or 0) > 0 for row in group),
+                "information_sufficiency": dict(Counter(row["information_sufficiency"] or "unavailable" for row in group)),
+                "termination_review": dict(Counter(row["termination_review"] or "unavailable" for row in group)),
+            },
+            "followup_opportunity_grades": dict(sum((Counter(row["followup_counts"].get("opportunity_grades", {}))
+                                                        for row in group), Counter())),
+            "followup_outcomes": {key: sum(row["followup_counts"].get(key, 0) for row in group)
+                                  for key in ("opportunities", "fulfilled", "unfulfilled", "pending",
+                                              "unknown_opportunity_attributes")},
+            "followup_error_codes": dict(Counter(
+                error for row in group for task in ("followups", "fulfillment")
+                for codes in checkpoints[row["scene_key"]]["evaluation"]["behavior"].get("tasks", {}).get(task, {})
+                .get("errors", {}).values() for error in codes)),
+            "handling_bounds_macro": macro_bounds, "handling_bounds_micro": micro_bounds,
+            "recovery_cost_mean": {key: _avg(row["recovery_cost"][key] for row in group)
+                                   for key in ("calls", "tokens", "call_seconds")},
             "evaluation_denominators": {key: sum(row["evaluation_denominators"].get(key, 0) for row in group)
                                         for key in ("doctor_questions", "planned_questions", "attributes",
                                                     "planned_attributes", "validated_followup_opportunities")},
@@ -324,7 +357,7 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
              f"机制版本 `{plan['setup'].get('mechanism_revision', 'original-v2')}`。",
              "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
              ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
-              if plan["setup"].get("mechanism_revision") == "controlled-v2.1"
+              if plan["setup"].get("mechanism_revision") in {"controlled-v2.1", "controlled-v2.2"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              "| 组别 | 已记录 / 计划 | CQCR 及有分场次 | 完全覆盖 | 有效提问 | 必要追问 | 重复率 | 提问 | 合理终止 | 调用 | Tokens |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -379,6 +412,30 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         lines.append(f"- {arm} · 终止 {stops} · 独立评审有效提问 {denom['doctor_questions']}/{denom['planned_questions']}，"
                      f"属性 {denom['attributes']}/{denom['planned_attributes']}，"
                      f"患者话轮 {patient['validated_turns']}/{patient['planned_turns']}。")
+    lines.extend(["", "## 追问机会、合理处理和实际收尾", "",
+                  "| 组别 | 机会 | 已履行 | 未履行 | 待核 | 机会未明属性 | 合理处理下界–上界 | 可见收尾 | 内部交接 | 信息充分 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |"])
+    for arm, summary in summaries.items():
+        opportunities, close = summary["followup_outcomes"], summary["completion_detail"]
+        bounds = summary["handling_bounds_macro"]
+        display = "–".join(f"{value:.1%}" if value is not None else "—" for value in bounds)
+        lines.append(f"| {arm} | " + " | ".join(str(opportunities[key]) for key in
+                     ("opportunities", "fulfilled", "unfulfilled", "pending", "unknown_opportunity_attributes"))
+                     + f" | {display} | {close['patient_visible_finish']} | {close['internal_handoff_scenes']} | "
+                     f"{close['information_sufficiency'].get('sufficient', 0)} |")
+    lines.extend(["", "追问机会判定与评分异常（含已纠正的重试）"])
+    for arm, summary in summaries.items():
+        lines.append(f"- {arm} · {summary['followup_opportunity_grades']} · {summary['followup_error_codes']}")
+    lines.extend(["", "## 恢复额外成本", "",
+                  "| 组别 | 额外调用均值 | token 均值 | 恢复失败次数 | 候选审查失败次数 |",
+                  "| --- | ---: | ---: | ---: | ---: |"])
+    for arm, summary in summaries.items():
+        cost = summary["recovery_cost_mean"]
+        calls = "—" if cost["calls"] is None else f"{cost['calls']:.1f}"
+        tokens = "—" if cost["tokens"] is None else f"{cost['tokens']:.1f}"
+        group = [row for row in rows if row["arm"] == arm]
+        lines.append(f"| {arm} | {calls} | {tokens} | {sum(row['recovery_exhaustions'] for row in group)} | "
+                     f"{sum(row['candidate_review_errors'] for row in group)} |")
     if state_effects:
         lines.append(f"\nM3 与 M3-static 有 {sum(row['asked_route_changed'] for row in state_effects)}/{len(state_effects)} "
                      "对的实际提问规则序列不同。触发、复用和交接细目见 JSON。")
