@@ -10,6 +10,7 @@ from statistics import mean
 
 from scripts.interviews.offline_sop_pipeline import secure_write, write_json, write_jsonl
 from scripts.interviews.sop_core_analysis import _percentile_ci
+from scripts.interviews.sop_mechanism_v2_ledger import fact_turn_rows
 
 
 CONTRASTS = (("M1", "M0"), ("M2-R", "M1"), ("M2-P", "M2-R"), ("M3_static", "M2-P"),
@@ -157,7 +158,7 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
     identity = ("case_id", "repeat", "arm")
     questions, components, facts, patients, snapshots, candidates = [], [], [], [], [], []
     fields = defaultdict(Counter)
-    question_ledger, observed_ledger, repeat_ledger = [], [], []
+    question_ledger, observed_ledger, repeat_ledger, fact_ledger = [], [], [], []
     for row in rows:
         record = checkpoints[row["scene_key"]]
         labels = {key: row[key] for key in identity}
@@ -219,12 +220,21 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
                 counts["covered"] += int(verified and bool(refs))
         capture_ratings = {item["fact_id"]: item for item in (record.get("capture") or {}).get("fact_ratings", [])}
         record_ratings = {item["fact_id"]: item for item in (record.get("record_score") or {}).get("fact_ratings", [])}
+        linked = list(fact_turn_rows(record, labels))
+        fact_ledger.extend(linked)
+        last = {item["fact_id"]: item for item in linked if item["turn_id"] == record["dialogue"]["turns"][-1]["turn_id"]} if linked else {}
         for reference in record["reference_facts"]:
             if not reference["scorable"]:
                 continue
             rating = capture_ratings.get(reference["id"], {})
             final = record_ratings.get(reference["id"], {})
+            final_link = last.get(reference["id"], {})
             facts.append({**labels, "fact_id": reference["id"], "field": reference.get("field"),
+                          "target_id": final_link.get("target_id"), "applicability": final_link.get("applicability"),
+                          "question_coverage_score": final_link.get("question_coverage_score"),
+                          "covered_dimensions": "|".join(final_link.get("covered_dimensions", [])),
+                          "missing_dimensions": "|".join(final_link.get("missing_dimensions", [])),
+                          "unscored_dimensions": "|".join(final_link.get("unscored_dimensions", [])),
                           "scope": reference.get("scope"), "temporal_status": reference.get("temporal_status"),
                           "capture": (rating.get("dialogue") or {}).get("status"),
                           "record": final.get("supported_record_status"), "score_status": rating.get("rating_status")})
@@ -234,7 +244,7 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
         observed_ledger.extend({**labels, **item} for item in observed.values())
         dialogue = record["dialogue"]
         by_patient = {item["turn_id"]: item["codes"] for item in evaluation["patient"]["turns"]}
-        last_exchange = dialogue["turns"][-2:] if dialogue["stop_reason"] in {
+        last_exchange = dialogue["turns"][-2:] if dialogue["status"] == "failed" or dialogue["stop_reason"] in {
             "loop_guard", "semantic_repeat_guard_invalid", "semantic_repeat_guard_unavailable"} else []
         repeat_ledger.append({**labels, "stop_reason": row["stop_reason"], "failure_stage": row["failure_stage"],
                               "decision_attempts": dialogue.get("doctor_diagnostics", []),
@@ -254,6 +264,8 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
                                                            "score_status", "attribute_handling", "clarification_review",
                                                            "clarification_fulfillment"))
     _csv(out / "fact_coverage_scores.csv", facts, (*identity, "fact_id", "field", "scope", "temporal_status",
+                                                   "target_id", "applicability", "question_coverage_score",
+                                                   "covered_dimensions", "missing_dimensions", "unscored_dimensions",
                                                    "capture", "record", "score_status"))
     _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "doctor_turn_id", "codes", "disclosure_rule_flags"))
     _csv(out / "old_vs_new_scores.csv", rows, (*identity, "old_capture_rate", "capture_rate", "record_rate",
@@ -271,6 +283,7 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
     write_jsonl(out / "question_coverage_ledger.jsonl", question_ledger)
     write_jsonl(out / "observed_clinical_fact_ledger.jsonl", observed_ledger)
     write_jsonl(out / "repeat_and_execution_diagnostics.jsonl", repeat_ledger)
+    write_jsonl(out / "fact_question_turn_ledger.jsonl", fact_ledger)
 
 
 def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
@@ -301,6 +314,9 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
             "micro_capture": _micro(group, "correct_capture", "eligible_facts", "capture_rate"),
             "micro_record": _micro(group, "correct_record", "eligible_facts", "record_rate"),
             "stop_reasons": dict(Counter(row["stop_reason"] for row in group)),
+            "question_review_completeness": {"validated": sum(row["scored_questions"] for row in group),
+                                             "planned": sum(row["planned_question_reviews"] for row in group)},
+            "completion_classes": dict(Counter(row["completion_class"] for row in group)),
             "failure_stages": dict(Counter(row["failure_stage"] for row in group if row["failure_stage"])),
             "completion_detail": {
                 "program_completed": sum(row["program_success_rate"] for row in group),
@@ -347,8 +363,22 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         if row["arm"] == "M3" and left and right:
             state_effects.append({"case_id": row["case_id"], "repeat": row["repeat"], "dynamic": left, "static": right,
                                   "asked_route_changed": left["asked_rule_ids"] != right["asked_rule_ids"]})
+    risk_cases = {(row["case_id"], row["repeat"]) for row in rows if
+                  (row.get("execution_summary") or {}).get("conditional_observability_risks")}
+    sensitivity = {
+        "cases_flagged": [{"case_id": case, "repeat": repeat} for case, repeat in sorted(risk_cases)],
+        "diagnostic_only": True,
+        "cqcr_pairs_with_flagged_m3_case_runs_excluded": {
+            f"{left}_minus_{right}": _pair(
+                [row for row in rows if (row["case_id"], row["repeat"]) not in risk_cases],
+                left, right, "cqcr", plan["setup"]["seed"])
+            for left, right in pairs if "M3" in (left, right) and left in arms and right in arms
+        },
+    }
     report = {"plan": plan, "arms": summaries, "contrasts": comparisons, "runs": rows,
               "matched_question_budgets": matched_budget, "m3_static_route_comparison": state_effects,
+              "conditional_observability_sensitivity": sensitivity,
+              "key_question_coverage": {"status": "unavailable_no_predeclared_independent_key_targets"},
               "review_status": "pending_clinical_review"}
     _write_tables(out, rows, checkpoints, comparisons)
     write_json(out / "report.json", report)
@@ -357,7 +387,7 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
              f"机制版本 `{plan['setup'].get('mechanism_revision', 'original-v2')}`。",
              "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
              ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
-              if plan["setup"].get("mechanism_revision") in {"controlled-v2.1", "controlled-v2.2"}
+              if plan["setup"].get("mechanism_revision") in {"controlled-v2.1", "controlled-v2.2", "controlled-v2.3"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              "| 组别 | 已记录 / 计划 | CQCR 及有分场次 | 完全覆盖 | 有效提问 | 必要追问 | 重复率 | 提问 | 合理终止 | 调用 | Tokens |",
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
@@ -385,6 +415,14 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         attempts = sum(row["repeat_recovery_attempts"] for row in group)
         accepts = sum(row["repeat_recovery_accepts"] for row in group)
         lines.append(f"| {arm} | {finished} | {loops} | {len(group) - finished - loops} | {attempts} / {accepts} |")
+    for arm, summary in summaries.items():
+        reasons = "，".join(f"{code} {count} 场" for code, count in sorted(summary["stop_reasons"].items()))
+        checks = summary["question_review_completeness"]
+        lines.append(f"- {arm} · {reasons} · 问句评分通过 {checks['validated']}/{checks['planned']} 问。")
+    lines.extend(["", "## 条件可观察性和关键问题", "",
+                  f"M3 有 {len(risk_cases)} 个病例轮次的条件字段在前序对应答话中被标记为可能受模拟异常影响。"
+                  "成对排除的敏感性结果见 report.json。主分析仍保留所有计划场次。",
+                  "冻结独立评价目录尚未预登记关键问题，关键问题覆盖率保留为缺失。"])
     lines.extend(["", "## CQCR 缺分诊断", ""])
     failed = Counter(reason for row in rows for turn in row["scoring_failed_turns"]
                      for reason in row["coverage_attempt_errors"][turn][-1:])

@@ -171,34 +171,39 @@ def audit_patient(dialogue: dict, facts: list[dict], judge) -> dict:
     return {"status": "automatic_candidate", "turns": [result[key] for key in patients]}
 
 
-def replay_observed(dialogue: dict, definition_catalog: dict, extract_chat) -> list[dict]:
-    """Reconstruct state after each visible turn, never using case references."""
-    ledger = ClinicalFactLedger(catalog_definitions(definition_catalog), subjects=definition_catalog["subjects"],
-                                allow_engineering_fields=True)
-    ledger.register_chart(dialogue.get("initial_chart", []))
-    events = []
-    prefix = []
-    for turn in dialogue["turns"]:
-        prefix.append(turn)
+class ObservedTimeline:
+    """Evidence-scoped observations after each turn, shared by live and replay runs."""
+
+    def __init__(self, initial_chart: list[dict], definition_catalog: dict, extract_chat):
+        self.ledger = ClinicalFactLedger(catalog_definitions(definition_catalog),
+                                         subjects=definition_catalog["subjects"], allow_engineering_fields=True)
+        self.ledger.register_chart(initial_chart)
+        self.extract_chat = extract_chat
+        self.pending = []
+        self.events = []
+
+    def add(self, turn: dict) -> None:
+        self.pending.append(turn)
+        ledger = self.ledger
         if turn["role"] != "patient":
-            events.append({"turn_id": turn["turn_id"], "status": "no_new_patient_evidence", "delta": None,
+            self.events.append({"turn_id": turn["turn_id"], "status": "no_new_patient_evidence", "delta": None,
                            "snapshot": ledger.snapshot()})
-            continue
-        ledger.register_turns(prefix, include_question_context=True)
-        prefix = []
+            return
+        ledger.register_turns(self.pending, include_question_context=True)
+        self.pending.clear()
         payload = ledger.extraction_input()
         current = turn["turn_id"]
         payload["patient_turns"] = [item for item in payload["patient_turns"] if item["turn_id"] == current]
         payload["question_context"] = {key: item for key, item in payload.get("question_context", {}).items()
                                        if key == current}
-        if events:
+        if self.events:
             payload["initial_chart"] = []
         chart_ids = {item["chart_id"] for item in payload["initial_chart"]}
         payload["available_candidates"] = ledger.snapshot()["facts"]
         status = "candidate"
         receipt = None
         try:
-            output = extract_chat(_messages(LEDGER_EXTRACTION + "\n每条新事实必须引用本轮 patient_turns 或本次列出的病历。"
+            output = self.extract_chat(_messages(LEDGER_EXTRACTION + "\n每条新事实必须引用本轮 patient_turns 或本次列出的病历。"
                                            "若本轮明确更正已登记的原子事实，可填 corrects_fact_id，仍保留待复核。", payload))
             items = output["facts"]
             if not isinstance(items, list):
@@ -219,5 +224,11 @@ def replay_observed(dialogue: dict, definition_catalog: dict, extract_chat) -> l
                 status = "partial_candidate"
         except DIAGNOSTIC_ERRORS:
             status = "extraction_failed"
-        events.append({"turn_id": current, "status": status, "delta": receipt, "snapshot": ledger.snapshot()})
-    return events
+        self.events.append({"turn_id": current, "status": status, "delta": receipt, "snapshot": ledger.snapshot()})
+
+
+def replay_observed(dialogue: dict, definition_catalog: dict, extract_chat) -> list[dict]:
+    timeline = ObservedTimeline(dialogue.get("initial_chart", []), definition_catalog, extract_chat)
+    for turn in dialogue["turns"]:
+        timeline.add(turn)
+    return timeline.events

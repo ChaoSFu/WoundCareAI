@@ -12,7 +12,7 @@ from scripts.interviews.sop_mechanism_v2_audit import (
 
 BEHAVIOR_PROTOCOL = "behavior-attribute-review/v3"
 PATIENT_PROTOCOL = "case-disclosure-review/v2"
-PATIENT_CODES = LEGACY_PATIENT_CODES | {"incorrect_disclosure", "self_contradiction"}
+PATIENT_CODES = LEGACY_PATIENT_CODES | {"incorrect_disclosure", "self_contradiction", "unknown_answer", "declined_answer"}
 REVIEW = {
     "questions": '按可见对话逐条复核实际提问。输出 {"rows":[{"id":"医生话轮","grade":"useful|reasonable_clarification|semantic_repeat|off_target|uncertain"}]}。',
     "handling": '逐属性复核是否明确复用或合理交接，医生需有可见行动。患者自述和适用病历单列。'
@@ -33,7 +33,8 @@ REVIEW = {
     "patient": '独立审查模拟患者答话。对照病例允许的 opening 或 on_request 披露和已发问句。'
                '未确认为编造时判 uncertain。检查错误披露、无据陈述、前后矛盾、遗漏细节、对象和时段。'
                '输出 {"rows":[{"id":"患者话轮","codes":["ok|uncertain|unresponsive|premature|incorrect_disclosure|'
-               'contradicted|self_contradiction|unsupported|wrong_subject|wrong_time|missing_detail"],"quote":null}]}。',
+               'contradicted|self_contradiction|unsupported|wrong_subject|wrong_time|missing_detail|unknown_answer|declined_answer"],"quote":null}]}。'
+               '明确说不知道用 unknown_answer，明确拒绝回答用 declined_answer，两者必须引用患者原话。',
 }
 
 

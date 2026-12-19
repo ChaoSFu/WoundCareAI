@@ -33,6 +33,7 @@ from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_pati
 from scripts.interviews.sop_mechanism_v2_coverage import (
     CONTEXT_COVERAGE_PROTOCOL, COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions,
 )
+from scripts.interviews.sop_mechanism_v2_ledger import BRANCH_RISK_CODES, LiveAssessment, UNAVAILABLE_REPLY, evidence_dialogue
 from scripts.interviews.sop_mechanism_v2_policy import (
     ALTERNATE_RECOVERY, EARLY_RECOVERY, MECHANISM_REVISION, ARMS, PROMPT_ARMS, prompt_for, run_policy,
 )
@@ -133,60 +134,123 @@ def _setup(args: argparse.Namespace) -> dict:
         setup["mechanism_revision"] = args.mechanism_revision
         if args.mechanism_revision == MECHANISM_REVISION and getattr(args, "command", None) == "run":
             if setup.get("repeat_recovery", EARLY_RECOVERY) != EARLY_RECOVERY:
-                raise ValueError("controlled-v2.2 已预登记首次重复后恢复策略。")
+                raise ValueError("controlled-v2.3 已预登记首次重复后恢复策略。")
             setup["repeat_recovery"] = EARLY_RECOVERY
     return setup
 
 
-def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dict, calls: Calls) -> dict:
+def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dict, calls: Calls,
+                 targets: list[dict], atomic_catalog: dict) -> dict:
     started = monotonic()
     setup = calls.setup
     chart = public_initial_chart(case)
     patient = prepare_patient(case, calls.chat("patient"))
+    controlled = setup.get("mechanism_revision") == MECHANISM_REVISION
+    live_calls = Calls(setup, calls.seed)
+    live = LiveAssessment(targets, atomic_catalog, chart, live_calls) if controlled else None
+    patient_errors = []
+    extraction_errors = []
+    if live is not None:
+        live.add({"turn_id": "T001", "role": "patient", "action": "opening", **opening})
+
+    def reply(turns):
+        if live is not None:
+            live.add(turns[-1])
+        key = f"T{len(turns) + 1:03d}"
+        try:
+            response = patient.reply(turns)
+        except PHASE_ERRORS as exc:
+            if not controlled:
+                raise
+            patient_errors.append({"turn_id": key, "doctor_turn_id": turns[-1]["turn_id"],
+                                   "reason": type(exc).__name__})
+            response = {"text": UNAVAILABLE_REPLY, "disclosures": []}
+        else:
+            if live is not None:
+                live.add({"turn_id": key, "role": "patient", "action": "reply", **response})
+        return response
+
+    extract_chat = calls.chat("extractor")
+
+    def extract_visible(messages):
+        if controlled and patient_errors:
+            last = json.loads(messages[1]["content"])["dialogue"][-1]
+            if last["turn_id"] == patient_errors[-1]["turn_id"]:
+                return {"observations": []}
+        if not controlled:
+            return extract_chat(messages)
+        for attempt in range(2):
+            try:
+                response = extract_chat(messages)
+                if not isinstance(response, dict) or set(response) != {"observations"} or not isinstance(
+                    response["observations"], list
+                ):
+                    raise ValueError("invalid_state_observations")
+                return response
+            except PHASE_ERRORS as exc:
+                key = json.loads(messages[1]["content"])["dialogue"][-1]["turn_id"]
+                extraction_errors.append({"turn_id": key, "attempt": attempt + 1, "reason": type(exc).__name__})
+                messages = [{**messages[0], "content": messages[0]["content"]
+                             + '\n请重试同一话轮并严格返回 {"observations":[...]}。'}, *messages[1:]]
+        return {"observations": []}
+
     if arm == "M3":
-        dialogue = run_qwen_executable(mapping, labels, doctor_chart_view(chart), calls.chat("extractor"), patient.reply,
+        dialogue = run_qwen_executable(mapping, labels, doctor_chart_view(chart), extract_visible, reply,
                                       opening=opening, max_questions=setup["max_questions"])
     elif arm == "M3_static":
-        dialogue = run_qwen_static(map_qwen_static(mapping), labels, doctor_chart_view(chart), patient.reply,
+        dialogue = run_qwen_static(map_qwen_static(mapping), labels, doctor_chart_view(chart), reply,
                                   opening=opening, max_questions=setup["max_questions"])
     else:
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
-                              patient.reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
+                              reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
                               corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
                               mechanism_revision=setup.get("mechanism_revision"),
                               progress_judge=calls.chat("progress_review"), recovery_scope=calls.recovery_scope)
     dialogue["initial_chart"] = chart
     dialogue["actor_flags"] = patient.flags
+    if controlled:
+        dialogue["patient_response_errors"] = patient_errors
+        dialogue["state_extraction_errors"] = extraction_errors
+    live_evaluation = None
+    if live is not None:
+        for turn in dialogue["turns"]:
+            if turn["role"] == "doctor" and turn.get("action") == "finish":
+                live.add(turn)
+        live_evaluation = {"coverage": live.coverage(), "observed": live.observed.events, "calls": live_calls.rows}
+    evidence = evidence_dialogue(dialogue)
     question_seconds = round(monotonic() - started, 3)
     capture, record, final = None, None, None
     errors = {}
     try:
-        capture = score_capture(case, dialogue, calls.chat("capture_judge"), judge_model=setup["models"]["judge"],
+        capture = score_capture(case, evidence, calls.chat("capture_judge"), judge_model=setup["models"]["judge"],
                                 judge_configuration=_judge_config(setup, "capture_judge"))
     except PHASE_ERRORS as exc:
         errors["capture_scoring"] = type(exc).__name__
     try:
-        record, _ = generate_terminal_record(dialogue, labels, calls.chat("record"))
+        record, _ = generate_terminal_record(evidence, labels, calls.chat("record"))
     except PHASE_ERRORS as exc:
         errors["record_generation"] = type(exc).__name__
     if capture is not None and record is not None:
         try:
-            final = score_record(case, dialogue, record, capture, calls.chat("record_judge"),
+            final = score_record(case, evidence, record, capture, calls.chat("record_judge"),
                                  judge_model=setup["models"]["judge"], judge_configuration=_judge_config(setup, "record_judge"))
         except PHASE_ERRORS as exc:
             errors["record_scoring"] = type(exc).__name__
     return {"case_id": case["case_id"], "reference_facts": case["facts"], "arm": arm, "dialogue": dialogue,
             "capture": capture, "doctor_record": record, "record_score": final, "phase_errors": errors,
+            "live_evaluation": live_evaluation,
             "runtime_metrics": {"model_calls_detail": calls.rows, "elapsed_question_phase": question_seconds,
                                 "elapsed_seconds": round(monotonic() - started, 3)}}
 
 
 def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, calls: Calls,
                     reused: tuple[dict, str] | None = None) -> dict:
-    dialogue = record["dialogue"]
+    dialogue = evidence_dialogue(record["dialogue"])
     targets = case_targets["targets"]
     controlled = calls.setup.get("mechanism_revision") == MECHANISM_REVISION
-    coverage = score_questions(dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled)
+    live = record.get("live_evaluation")
+    coverage = live["coverage"] if live else score_questions(
+        dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled)
     if reused is not None:
         prior, revision = reused
         return {**prior, "coverage": coverage,
@@ -198,12 +262,21 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
     behavior = behavior_review(dialogue, coverage, targets, calls.chat("behavior_judge"))
     patient = patient_review(dialogue, record["reference_facts"], calls.chat("patient_judge"))
     observed_error = None
-    try:
-        observed = replay_observed(dialogue, atomic_catalog, calls.chat("observed_extractor"))
-    except PHASE_ERRORS as exc:
-        observed, observed_error = [], type(exc).__name__
+    if live:
+        observed = live["observed"]
+    else:
+        try:
+            observed = replay_observed(dialogue, atomic_catalog, calls.chat("observed_extractor"))
+        except PHASE_ERRORS as exc:
+            observed, observed_error = [], type(exc).__name__
+    unavailable = dialogue.get("patient_response_errors", [])
+    if unavailable:
+        patient["turns"].extend({**item, "codes": ["response_unavailable"]} for item in unavailable)
+        patient["code_counts"]["response_unavailable"] = len(unavailable)
+        patient["planned_turns"] += len(unavailable)
+        patient["status"] = "partial_candidate"
     return {"coverage": coverage, "behavior": behavior, "patient": patient, "observed": observed,
-            "observed_error": observed_error, "calls": calls.rows}
+            "observed_error": observed_error, "calls": [*(live["calls"] if live else []), *calls.rows]}
 
 
 def _phase_cost(calls: list[dict] | None) -> dict:
@@ -241,18 +314,44 @@ def _repeat_metrics(dialogue: dict) -> dict:
             "recovery_exhaustions": sum(item["status"] != "accepted" for item in recovery)}
 
 
-def _execution_summary(record: dict, mapping: dict) -> dict:
+def _execution_summary(record: dict, mapping: dict, evaluation: dict | None = None) -> dict:
     dialogue = record["dialogue"]
     rules = {rule["executable_rule_id"]: rule for rule in mapping["rules"]}
     if not dialogue.get("trace"):
         return {}
     events = Counter()
     route = []
+    condition_risks = []
+    audited_turns = {item["turn_id"]: item for item in (evaluation or {}).get("patient", {}).get("turns", [])}
+    ambiguous_state_turns = {item["turn_id"] for item in dialogue.get("state_extraction_errors", [])
+                             if item["attempt"] == 2}
+    ask_fields = {turn["turn_id"]: turn.get("target_field") for turn in dialogue["turns"]
+                  if turn.get("action") == "ask"}
+    positions = {turn["turn_id"]: index for index, turn in enumerate(dialogue["turns"])}
+    prior_rule_turn = -1
     for entry in dialogue["trace"]:
         action = entry.get("action")
         rule_id = entry.get("executable_rule_id")
         rule = rules.get(rule_id, {})
-        condition = bool((rule.get("executable_condition") or {}).get("all"))
+        conditions = (rule.get("executable_condition") or {}).get("all") or []
+        condition = bool(conditions)
+        condition_fields = {item["field"] for item in conditions}
+        current_position = positions.get(entry.get("turn_id"), prior_rule_turn + 2)
+        if record.get("arm") == "M3" and condition_fields and action in {"ask", "skip", "reuse"}:
+            relevant = [key for key, audit in audited_turns.items()
+                        if positions[key] < current_position
+                        and ask_fields.get(audit.get("doctor_turn_id")) in condition_fields
+                        and BRANCH_RISK_CODES.intersection(audit["codes"])]
+            unavailable_extractions = [
+                key for key in sorted(ambiguous_state_turns) if 0 < positions[key] < current_position
+                and ask_fields.get(dialogue["turns"][positions[key] - 1]["turn_id"]) in condition_fields
+            ]
+            if relevant or unavailable_extractions:
+                condition_risks.append({"rule_id": rule_id, "actual_action": action,
+                                        "condition_fields": sorted(condition_fields), "patient_turn_ids": relevant,
+                                        "state_extraction_unavailable_turn_ids": unavailable_extractions})
+        if action == "ask":
+            prior_rule_turn = current_position
         if action == "ask":
             route.append(rule_id)
             events["clarification_asks"] += int(rule.get("kind") == "clarify")
@@ -264,7 +363,8 @@ def _execution_summary(record: dict, mapping: dict) -> dict:
         events["state_corrections"] += sum(item.get("corrects_turn_id") is not None
                                             for item in entry.get("state_update", {}).get("accepted", []))
     events["handoff_fields"] = len(dialogue.get("handoff") or [])
-    return {"counts": dict(events), "asked_rule_ids": route}
+    return {"counts": dict(events), "asked_rule_ids": route,
+            "conditional_observability_risks": condition_risks}
 
 
 def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict, evaluation: dict) -> dict:
@@ -275,8 +375,11 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
     calls = runtime.get("model_calls_detail")
     by_role = Counter(item["role"] for item in calls or [])
     tokens = [item["usage"].get("total_tokens") if item.get("usage") else None for item in calls or []]
-    primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed" or dialogue["stop_reason"] == "loop_guard")
+    live_protocol = record.get("live_evaluation") is not None
+    primary = bool(dialogue["turns"]) and (dialogue["status"] == "completed"
+                                          or not live_protocol and dialogue["stop_reason"] == "loop_guard")
     question_count = len(coverage["questions"])
+    scored_questions = question_count - len(coverage["scoring_failed_turns"])
     progress = dialogue.get("sop_progress_events")
     phase = {"interview": {"doctor", "patient", "extractor", "repeat_guard", "progress_review"}, "record_generation": {"record"},
              "outcome_judging": {"capture_judge", "record_judge"}}
@@ -304,6 +407,12 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "complete_target_count": coverage["complete_target_count"] if primary else None,
         "prefix_cqcr": coverage["cqcr"] if dialogue["turns"] else None, "cqcr": coverage["cqcr"] if primary else None,
         "prefix_cqcr_bounds": coverage.get("coverage_bounds") if dialogue["turns"] else None,
+        "scored_questions": scored_questions, "planned_question_reviews": question_count,
+        "completion_class": ("technical_or_recovery_interruption" if dialogue["status"] == "failed"
+                             or dialogue["stop_reason"] == "loop_guard" else
+                             "budget" if dialogue["stop_reason"] == "budget_exhaustion" else "normal_procedure"),
+        "prefix_gain_per_question": coverage["coverage_points"] / question_count
+        if coverage["coverage_points"] is not None and question_count else None,
         "complete_coverage": coverage["complete_coverage"] if primary else None,
         "coverage_gain_per_question": coverage["coverage_points"] / question_count if
         primary and coverage["coverage_points"] is not None and question_count else None,
@@ -331,6 +440,8 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "behavior_status": evaluation["behavior"]["status"], "patient_diagnostics_status": evaluation["patient"]["status"],
         "observed_replay_error": evaluation["observed_error"],
         "coverage_protocol": coverage["protocol"], "coverage_attempt_errors": coverage["attempt_errors_by_turn"],
+        "patient_response_unavailable": len(dialogue.get("patient_response_errors", [])),
+        "state_extraction_review_errors": len(dialogue.get("state_extraction_errors", [])),
         "prior_cqcr": evaluation.get("prior_cqcr"),
         "observed_extraction_issues": sum(item["status"] in {"partial_candidate", "extraction_failed"}
                                           for item in evaluation["observed"]),
@@ -611,7 +722,8 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                 else:
                     def generate_scene():
                         if "opening" in shared:
-                            return _build_scene(by_id[case_id], arm, shared["opening"], mapping, labels, Calls(setup, seed))
+                            return _build_scene(by_id[case_id], arm, shared["opening"], mapping, labels,
+                                                Calls(setup, seed), frozen["targets"], atomic_catalog)
                         return {"case_id": case_id, "arm": arm, "reference_facts": by_id[case_id]["facts"],
                                 "dialogue": {"turns": [], "status": "failed", "stop_reason": "opening_failed",
                                              "failure_stage": "opening"}, "phase_errors": {"opening": shared["error"]}}
@@ -625,7 +737,7 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                     lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
                 )
                 row = _shape_row(record, scene, arm, key, frozen, evaluation)
-                row["execution_summary"] = _execution_summary(record, mapping)
+                row["execution_summary"] = _execution_summary(record, mapping, evaluation)
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
                 rows.append(row)
                 print(f"{case_id} · {arm} · {row['status']} · CQCR {row['cqcr']}", flush=True)

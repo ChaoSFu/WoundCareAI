@@ -186,17 +186,26 @@ class MechanismV2Test(unittest.TestCase):
         self.assertNotIn("A001", explicit.snapshot()["selectable_action_ids"])
         self.assertNotIn("A003", explicit.snapshot()["selectable_action_ids"])
 
-    def test_guard_error_is_retried_by_guard_without_further_doctor_calls(self):
-        judge = Mock(return_value={"malformed": True})
-        doctor_chat = Mock(side_effect=[{"action": "ask", "text": "疼吗？"}, {"action": "ask", "text": "什么时候疼？"}])
+    def test_guard_error_is_retried_then_recovers_without_releasing_question(self):
+        judge = Mock(side_effect=[
+            {"relation": "clarify", "reason": "missing_detail", "related_turn_ids": ["T003"]},
+            {"malformed": True},
+            {"relation": "new", "reason": "distinct", "related_turn_ids": []},
+        ])
+        unsafe = {"action": "ask", "text": "什么时候疼？"}
+        alternative = {"action": "ask", "text": "这次来想解决什么问题？"}
+        doctor_chat = Mock(side_effect=[{"action": "ask", "text": "疼吗？"}, unsafe,
+                                       {"actions": [unsafe, alternative]}, {"action": "finish", "text": "谢谢。"}])
         outcome = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, doctor_chat,
                              Mock(return_value=OPENING), judge, mechanism_revision=MECHANISM_REVISION,
                              recovery_policy=EARLY_RECOVERY)
-        self.assertEqual((outcome["stop_reason"], outcome["failure_stage"]), ("semantic_repeat_guard_invalid", "repeat_guard"))
-        self.assertEqual(outcome["doctor_diagnostics"][-1]["status"], "review_failed")
-        self.assertEqual(doctor_chat.call_count, 2)
-        self.assertEqual(judge.call_count, 2)
-        self.assertIn("review_correction", payload(judge.call_args.args[0]))
+        self.assertEqual(outcome["stop_reason"], "natural_finish")
+        self.assertEqual(outcome["doctor_diagnostics"][1]["status"], "review_failed")
+        self.assertEqual(outcome["recovery_events"][0]["trigger_reason"], "semantic_repeat_guard_invalid")
+        self.assertEqual(judge.call_count, 3)
+        self.assertIn("review_correction", payload(judge.call_args_list[1].args[0]))
+        self.assertNotIn(unsafe["text"], [turn["text"] for turn in outcome["turns"]])
+        self.assertNotIn("fields", payload(doctor_chat.call_args_list[2].args[0]))
 
     def test_recovery_continues_after_one_unreviewable_candidate(self):
         same = {"action": "ask", "text": "疼吗？"}
@@ -240,17 +249,103 @@ class MechanismV2Test(unittest.TestCase):
         right = {**wrong, "text": "疼吗？"}
         finish = {"action": "finish", "text": "谢谢。", "action_id": None, "finish_reason": "no_useful_action",
                   "dispositions": []}
-        reviewer = Mock(side_effect=[{"action_match": False, "dispositions": []},
-                                     {"action_match": True, "dispositions": []},
-                                     {"action_match": None, "dispositions": []}])
+        reviewer = Mock(side_effect=[{"action_match": False, "dispositions": {}},
+                                     {"action_match": True, "dispositions": {}},
+                                     {"action_match": None, "dispositions": {}}])
         run = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING,
-                         Mock(side_effect=[wrong, right, finish]), Mock(return_value=OPENING), Mock(),
+                         Mock(side_effect=[wrong, {"actions": [right]}, finish]), Mock(return_value=OPENING), Mock(),
                          mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
         self.assertEqual(run["status"], "completed")
         self.assertEqual([turn["text"] for turn in run["turns"] if turn["action"] == "ask"], ["疼吗？"])
         self.assertEqual(run["doctor_diagnostics"][0]["reason"], "progress_action_question_mismatch")
         self.assertNotIn("reference_facts", payload(reviewer.call_args_list[0].args[0]))
         self.assertNotIn("targets", payload(reviewer.call_args_list[0].args[0]))
+
+    def test_repeat_reviewer_can_link_numbered_doctor_ref_and_only_clarify_once(self):
+        from scripts.interviews.sop_mechanism_v2_policy import RepeatGuard
+
+        turns = [{**patient("T001", "你好。"), "action": "opening"}, doctor("T002", "伤口疼吗？"),
+                 patient("T003", "说不准。")]
+        judge = Mock(return_value={"relation": "clarify", "reason": "missing_detail", "related_turn_ids": ["Q001"]})
+        guard = RepeatGuard(judge)
+        guard.accept("T002", {"related_turn_ids": []})
+        verdict = guard.classify("走路时这处伤口疼吗？", turns)
+        self.assertEqual(verdict["related_turn_ids"], ["T002"])
+        self.assertEqual(set(payload(judge.call_args.args[0])["doctor_question_refs"]), {"Q001"})
+        guard.accept("T004", verdict)
+        turns.extend([doctor("T004", "走路时这处伤口疼吗？"), patient("T005", "还是说不准。")])
+        self.assertEqual(guard.classify("走路时疼不疼？", turns)["reason"], "clarification_already_used")
+
+    def test_early_recovery_prefers_a_new_intent_over_a_clarification(self):
+        first = {"action": "ask", "text": "伤口疼吗？"}
+        clarify = {"action": "ask", "text": "走路时疼吗？"}
+        fresh = {"action": "ask", "text": "什么时候发现伤口的？"}
+        judge = Mock(side_effect=[
+            {"relation": "repeat", "reason": "same_intent", "related_turn_ids": ["Q001"]},
+            {"relation": "clarify", "reason": "missing_detail", "related_turn_ids": ["Q001"]},
+            {"relation": "new", "reason": "distinct", "related_turn_ids": []},
+        ])
+        doctor_chat = Mock(side_effect=[first, first, {"actions": [clarify, fresh]}])
+        run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING,
+                         doctor_chat, Mock(return_value=OPENING), judge, max_questions=2,
+                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY)
+        self.assertEqual([turn["text"] for turn in run["turns"] if turn.get("action") == "ask"],
+                         [first["text"], fresh["text"]])
+        self.assertEqual([item["status"] for item in run["recovery_events"][0]["candidates"]],
+                         ["validated_fallback", "accepted"])
+
+    def test_numbered_progress_repair_cannot_commit_unverified_disposition(self):
+        first = {"action": "ask", "text": "疼吗？", "action_id": "A001", "finish_reason": None, "dispositions": []}
+        finish = {"action": "finish", "text": "谢谢。", "action_id": None, "finish_reason": "remaining_items_deferred",
+                  "dispositions": [{"action_id": "A001", "state": "deferred", "reason": "uncertain",
+                                    "turn_ids": ["T003"]}]}
+        safe = {**finish, "finish_reason": "no_useful_action", "dispositions": []}
+        reviewer = Mock(side_effect=[{"action_match": True, "dispositions": {}},
+                                     {"action_match": None, "dispositions": {"A001": True}},
+                                     {"action_match": None, "dispositions": {"D01": False}},
+                                     {"action_match": None, "dispositions": {}}])
+        run = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING,
+                         Mock(side_effect=[first, finish, {"actions": [safe]}]), Mock(return_value=OPENING), Mock(),
+                         mechanism_revision=MECHANISM_REVISION, recovery_policy=EARLY_RECOVERY, progress_judge=reviewer)
+        self.assertEqual(run["stop_reason"], "natural_finish")
+        self.assertEqual(run["sop_progress_events"][-1]["actions"]["A001"]["state"], "asked")
+        self.assertEqual(payload(reviewer.call_args_list[2].args[0])["review_correction"]["required_disposition_keys"],
+                         ["D01"])
+        self.assertEqual(run["doctor_diagnostics"][1]["reason"], "progress_disposition_unsupported")
+
+    def test_live_scoring_keeps_coverage_when_patient_output_is_unavailable(self):
+        from scripts.interviews.sop_mechanism_v2_ledger import UNAVAILABLE_REPLY, fact_turn_rows
+        from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput
+
+        case = case_for(study.PILOT[0])
+        frozen = freeze_reference([case], CATALOG, set(LABELS))["cases"][case["case_id"]]
+        catalog = build_frozen_field_catalog(SOURCE, PROVENANCE)
+        calls = study.Calls(study._setup(Namespace(command="run", doctor_model="test", patient_model="test",
+                                                       judge_model="test", model_revision="fixture", llm_base_url=None,
+                                                       timeout=1, mechanism_revision=MECHANISM_REVISION)), 1)
+
+        def model(*args, **kwargs):
+            messages = args[2]
+            if payload(messages).get("phase") == "reply":
+                raise InvalidModelOutput("patient_response_shape")
+            return self._synthetic_model(*args, **kwargs)
+
+        with (patch.object(study, "local_chat", side_effect=model),
+              patch.object(study, "score_capture", return_value=None) as capture,
+              patch.object(study, "generate_terminal_record", return_value=({}, []))):
+            row = study._build_scene(case, "M0", OPENING, self.mapping, LABELS, calls, frozen["targets"], catalog)
+            evaluation = study._evaluate_scene(row, frozen, catalog, study.Calls(calls.setup, 1))
+        self.assertEqual(row["dialogue"]["status"], "completed")
+        self.assertEqual(row["dialogue"]["turns"][2]["text"], UNAVAILABLE_REPLY)
+        self.assertEqual(evaluation["patient"]["code_counts"]["response_unavailable"], 1)
+        self.assertTrue(evaluation["coverage"]["cqcr"] > 0)
+        self.assertEqual(sum(call["role"] == "coverage_judge" for call in evaluation["calls"]), 1)
+        self.assertNotIn("T003", {turn["turn_id"] for turn in evaluation["observed"]})
+        self.assertNotIn("T003", {turn["turn_id"] for turn in capture.call_args.args[1]["turns"]})
+        ledger = list(fact_turn_rows({**row, "evaluation": evaluation, "targets": frozen["targets"]}, {"arm": "M0"}))
+        missing = next(item for item in ledger if item["turn_id"] == "T003")
+        self.assertEqual(missing["patient_answer_status"], "response_unavailable")
+        self.assertIsNone(missing["patient_answer"])
 
     def test_behavior_and_patient_review_keep_valid_items_after_local_failures(self):
         dialogue = {"status": "completed", "stop_reason": "natural_finish", "turns": [
@@ -505,7 +600,7 @@ class MechanismV2Test(unittest.TestCase):
         if system == PROGRESS_REVIEW:
             self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
             return {"action_match": True if data["proposed_action"] == "ask" else None,
-                    "dispositions": [{"action_id": item["action_id"], "supported": True} for item in data["dispositions"]]}
+                    "dispositions": dict.fromkeys(data["disposition_refs"], True)}
         if system in REVIEW.values():
             rows = []
             for key in data["items_to_review"]:

@@ -215,7 +215,8 @@ def _score_question(question: dict, previous: list[dict], options: dict, judge,
     return None, issues, partial, affected, clauses
 
 
-def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False) -> dict:
+def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False,
+                    cache: dict | None = None) -> dict:
     # Only prior visible context can disambiguate an observed question.
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
@@ -238,7 +239,14 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
         if options:
             turn = question["turn_id"]
             context = contexts.get(turn) if use_prior_context else None
-            matches, codes, partial, affected, clauses = _score_question(question, questions[:index], options, judge, context)
+            evidence = (question, questions[:index], context)
+            if cache is not None and turn in cache and cache[turn][0] == evidence:
+                outcome = cache[turn][1]
+            else:
+                outcome = _score_question(question, questions[:index], options, judge, context)
+                if cache is not None:
+                    cache[turn] = (evidence, outcome)
+            matches, codes, partial, affected, clauses = outcome
             context_ids[turn] = [item["turn_id"] for item in context or []]
             if codes:
                 issues[turn] = codes
@@ -283,7 +291,8 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
                                  "previously_asked_components": repeated_components,
                                  "validated_partial_matches": partial_matches.get(turn, []),
                                  "context_turn_ids": context_ids.get(turn, []),
-                                 "new_coverage_points": float(incremental) if matches is not None else None})
+                                 "new_coverage_points": float(incremental) if matches is not None else None,
+                                 "verified_new_coverage_points": float(incremental)})
         unknown_here = [list(item) for item in sorted(uncertain) if not seen[item[0]][item[1]]]
         snapshots.append({
             "turn_id": turn, "question_number": index,

@@ -21,8 +21,11 @@ from scripts.interviews.sop_dialogue_runtime import _comparison_text
 from scripts.interviews.sop_evaluation import read_frozen
 from scripts.interviews.sop_mechanism_v2 import SCHEMA, Calls, _destination
 from scripts.interviews.sop_mechanism_v2_policy import (
-    ALTERNATE_RECOVERY, ARMS, PROMPT_ARMS, RepeatGuard, StepProgress, recover_ordered_alternatives,
+    ALTERNATE_RECOVERY, ARMS, EARLY_RECOVERY, PROMPT_ARMS, RepeatGuard, RepeatReviewFailure, StepProgress,
+    recover_ordered_alternatives,
 )
+
+from scripts.interviews.sop_mechanism_v2_progress import ActionProgress
 
 
 SCENE_KEY = re.compile(r"\d{4}-\d{2}-(?:M0|M1|M2-R|M2-P|M3_static|M3)")
@@ -93,6 +96,11 @@ def _restore_decision(record: dict, knowledge: dict, labels: dict, max_questions
     asks = [turn for turn in turns if turn.get("action") == "ask"]
     accepted = {entry["questions_sent"]: entry["semantic_check"] for entry in dialogue["doctor_diagnostics"]
                 if entry["status"] == "accepted" and entry.get("semantic_check") is not None}
+    for event in dialogue.get("recovery_events", []):
+        if event["status"] == "accepted":
+            candidate = next(item for item in event["candidates"] if item["status"] == "accepted")
+            if candidate["action"] == "ask":
+                accepted[event["questions_sent"]] = candidate["semantic_check"]
     if len(asks) != dialogue["doctor_questions"] or set(accepted) != set(range(len(asks))) or len(asks) >= max_questions:
         raise ValueError("保存的医生决策、话轮或剩余预算不匹配。")
     guard = RepeatGuard(repeat_judge)
@@ -103,26 +111,32 @@ def _restore_decision(record: dict, knowledge: dict, labels: dict, max_questions
     progress = StepProgress(knowledge) if arm == "M2-P" else None
     if progress is not None:
         saved = dialogue["sop_progress_events"]
-        for event in saved:
-            deferred = set(event["deferred_node_ids"]) - progress.deferred
-            progress.apply(event["chosen_node_id"], sorted(deferred))
-        if not saved or any(saved[-1][key] != value for key, value in progress.snapshot().items()):
+        if saved and "chosen_action_id" in saved[0]:
+            progress = ActionProgress(knowledge)
+            for event in saved:
+                metadata = {key: event[key] for key in ("dispositions", "finish_reason", "clarification_parent_id")}
+                progress.apply(event["chosen_action_id"], metadata, event["turn_id"])
+                if any(event[key] != value for key, value in progress.snapshot().items()):
+                    raise ValueError("保存的 M2-P 动作轨迹无法复现。")
+        else:
+            for event in saved:
+                deferred = set(event["deferred_node_ids"]) - progress.deferred
+                progress.apply(event["chosen_node_id"], sorted(deferred))
+        if saved and any(saved[-1][key] != value for key, value in progress.snapshot().items()):
             raise ValueError("保存的 M2-P 节点轨迹无法复现。")
         shared["sop_progress"] = progress.snapshot()
     return shared, progress, guard
 
 
 def run_probe(plan: dict, checkpoints: list, mapping: dict, labels: dict, case_ids: list[str], arms: list[str],
-              timing: str = "late") -> list[dict]:
+              timing: str = "late", *, expected_points: int | None = None, review_rejected: bool = False) -> list[dict]:
     setup = plan["setup"]
-    if setup.get("repeat_recovery"):
-        raise ValueError("此探针用于尚未启用排序候选恢复的原试跑。")
     seeds = {(scene["case_id"], scene["repeat"]): scene["seed"] for scene in plan["scenes"]}
     selected = [(row, record, revision) for row, record, revision in checkpoints
                 if row["stop_reason"] == "loop_guard" and row["arm"] in PROMPT_ARMS
                 and (not case_ids or row["case_id"] in case_ids) and (not arms or row["arm"] in arms)]
-    if not selected:
-        raise ValueError("未选择到可重放的循环中断。")
+    if not selected or expected_points is not None and len(selected) != expected_points:
+        raise ValueError(f"冻结选择包含 {len(selected)} 个循环中断，预期 {expected_points or '至少 1'} 个。")
     results = []
     for row, record, revision in selected:
         dialogue = record["dialogue"]
@@ -134,13 +148,23 @@ def run_probe(plan: dict, checkpoints: list, mapping: dict, labels: dict, case_i
             shared, progress, guard = _restore_decision(record, mapping["knowledge"], labels, setup["max_questions"],
                                                          calls.chat("repeat_guard"))
             trace_prefix = terminal[:first_repeat + 1] if condition == "early" else terminal
+            repeat_check = None
+            frozen_proposal = terminal[first_repeat].get("model_output")
+            if review_rejected and isinstance(frozen_proposal, dict) and isinstance(frozen_proposal.get("text"), str):
+                try:
+                    repeat_check = guard.classify(frozen_proposal["text"], dialogue["turns"])
+                except RepeatReviewFailure as exc:
+                    repeat_check = {"error": str(exc), "review_errors": exc.errors}
             action, trace = recover_ordered_alternatives(shared, dialogue["turns"], trace_prefix, progress, guard,
-                                                          calls.chat("doctor"), independent_review=True)
+                                                          calls.chat("doctor"), independent_review=True,
+                                                          progress_judge=calls.chat("progress_review"))
             outcome = {"case_id": row["case_id"], "arm": row["arm"], "source_sha256": revision, "timing": condition,
                        "question_budget_left": shared["remaining_questions"],
                        "saved_prior_doctor_attempts": len(trace_prefix),
                        "preceding_exchange_turn_ids": [turn["turn_id"] for turn in dialogue["turns"][-2:]],
-                       "candidate_action": action[0] if action else None, "trace": trace, "calls": calls.rows}
+                       "candidate_action": action[0] if action else None, "trace": trace, "calls": calls.rows,
+                       "progress_protocol": type(progress).__name__ if progress else None,
+                       "frozen_rejected_question_review": repeat_check}
             results.append(outcome)
             print(f"{row['case_id']} · {row['arm']} · {condition} · {outcome['candidate_action'] or trace['status']}", flush=True)
     return results
@@ -156,6 +180,8 @@ def main() -> None:
     parser.add_argument("--case-id", action="append", default=[])
     parser.add_argument("--arm", action="append", choices=ARMS, default=[])
     parser.add_argument("--timing", choices=("early", "late", "paired"), default="late")
+    parser.add_argument("--expect-points", type=int, help="校验冻结点数量后才调用模型。")
+    parser.add_argument("--review-rejected", action="store_true", help="额外用新协议复审被冻结的原候选问句。")
     args = parser.parse_args()
     try:
         plan, source_sha, checkpoints = load_pilot(args.source)
@@ -171,7 +197,8 @@ def main() -> None:
         if any(plan["provenance"].get(key) != value for key, value in provenance.items()):
             raise ValueError("冻结 SOP 与原试跑不一致。")
         labels = {item["id"]: item["label"] for item in source["fields"]}
-        results = run_probe(plan, checkpoints, mapping, labels, args.case_id, args.arm, args.timing)
+        results = run_probe(plan, checkpoints, mapping, labels, args.case_id, args.arm, args.timing,
+                            expected_points=args.expect_points, review_rejected=args.review_rejected)
         counts = {condition: dict(Counter(item["candidate_action"] or "no_accepted_action" for item in results
                                          if item["timing"] == condition))
                   for condition in sorted({item["timing"] for item in results})}
@@ -180,7 +207,8 @@ def main() -> None:
             paired.setdefault((item["case_id"], item["arm"]), {})[item["timing"]] = item["candidate_action"] or "no_accepted_action"
         paired_outcomes = dict(Counter(f"{item['early']} -> {item['late']}" for item in paired.values()
                                        if "early" in item and "late" in item))
-        write_json_once(out, {"strategy": ALTERNATE_RECOVERY, "pilot_report_sha256": source_sha,
+        write_json_once(out, {"strategy": EARLY_RECOVERY if args.timing == "early" else ALTERNATE_RECOVERY,
+                              "diagnosis_point_count": len(paired), "pilot_report_sha256": source_sha,
                               "counts": counts, "paired_early_to_late": paired_outcomes,
                               "results": results, "clinical_review_status": "pending"})
         print(json.dumps({"candidate_decisions": counts, "paired_early_to_late": paired_outcomes,

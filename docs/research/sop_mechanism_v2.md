@@ -2,6 +2,57 @@
 
 [controlled-v2.1 的变量控制、评价口径和服务器命令](sop_mechanism_controlled_v2_1.md) 单独登记了新版方案。本文保留早期试验口径和结果。
 
+
+## controlled-v2.3 开发试跑
+
+主要指标为医生提问覆盖率 CQCR。正确事实采集、患者模拟忠实度和终稿留存分别评分。评价目标和权重沿用已冻结的病例评价目录，实验干预沿用同一份 Qwen SOP。当前目录没有独立预登记的临床关键问题，单独的关键问题覆盖率留空。
+
+- M0、M1、M2-R、M2-P 共用重复审查和首次拦截时的排序候选恢复。重复审查使用独立的医生问句编号。一次有效澄清可以针对答复不清、未知或拒答留下的明确缺口。相同意图的额外候选继续被拒绝。审查格式错误最多修正一次，之后尝试由医生模型生成的其他候选。未通过审查的问句不会发出。
+- M2-P 处置审查使用独立的处置编号。每个决定都需要程序校验和审查员的证据判断，通过后才写入进度。M3 的状态提取暂不可用时保留诊断并跳过该次状态更新。六组共享模拟患者的输出异常处理，技术缺答记为缺证据，并继续允许下一次合法问诊动作。
+- 受控试跑逐轮维护独立的观察账本和医生问题评分，问诊结束后关联事实级采集评分、披露审查、必要追问和终稿。一轮一次独立问题评价，终点评分复用已经校验的结果。问诊、患者模拟和执行模型只接收各组协议允许的输入。冻结对话复评按原顺序重建相同的证据链。
+- `fact_question_turn_ledger.jsonl` 包含原子事实、参照值、实际问答、已覆盖和未覆盖维度、未评分维度、模型声明的披露及独立评分证据。多个参照事实可能映射到一个评价目标，因此不能直接平均此账本的每事实行得到 CQCR。该账本只能在授权服务器复核。`fact_coverage_scores.csv` 提供不含逐字文本的摘要。
+- 技术中断和候选用尽保留前缀及评分上下界。主 CQCR 报告计划场次及整场有分数，另报每场可校验问句数及配对共同预算。条件可观察性敏感性只标记 M3 已评估条件前的对应模拟答话异常或临床状态提取失败，报告成对排除这些病例轮次后的结果。该标记无法证明分支在反事实对话中必然触发。
+- 例如，两个适用目标中，目标甲的三个等权维度问到两项，目标乙的两个维度全部问到。CQCR 为 (2/3 + 1) / 2 = 83.3%。若甲缺失的最后一项其实由于评分协议错误待核，则前缀覆盖的上下界为 83.3% 至 100%，点估计缺失。若随后合法问出这一维度，同一目标才能新增 1/3 分。病例只贡献一次配对差。
+
+### 服务器运行顺序
+
+本轮先核验并重放 13 个冻结终止点，再用同一批四例和相同开场运行 24 场。用本轮交付提交替换命令中的 `<commit>`。原试跑的 M2-P 使用节点级进度，探针沿用保存的节点轨迹。新版处置协议通过离线回归与新试跑单独验证。冻结点与新试跑都使用新目录。
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+branch=codex/wound-sop-research-v2
+cd "$repo"
+git fetch origin "$branch"
+code="$(mktemp -d /tmp/woundcare-v23.XXXXXX)"
+git worktree add --detach "$code" <commit>
+
+py=/data/conda_envs/envs/wound-asr/bin/python
+base="$repo/data/processed/interviews/sop_evaluation"
+study="$base/core-interview-mechanism-v2/20261219-141556"
+pilot="$study/pilot-4x6-cqcr-v2"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+out="$study/controlled-v2.3-$(date +%Y%m%d-%H%M%S)"
+revision='qwen-vl-wound | /data/models_home/qwen/Qwen3.6-35B-A3B | vLLM=0.24.0 | weights-revision=unverified'
+
+"$py" "$code/scripts/interviews/sop_mechanism_v2_repeat_probe.py" probe \
+  --project-root "$repo" --comparison-dir "$comparison" --source "$pilot" \
+  --timing early --expect-points 13 --review-rejected --out "$out/repeat-probe.json"
+
+"$py" "$code/scripts/interviews/sop_mechanism_v2.py" run --phase pilot \
+  --project-root "$repo" --comparison-dir "$comparison" \
+  --original-run-dir "$base/20261210-20261216-pair-v1" \
+  --targets "$study/frozen-case-targets.json" --reuse-openings "$pilot" \
+  --mechanism-revision controlled-v2.3 --model-revision "$revision" \
+  --llm-base-url http://127.0.0.1:8001/v1 --out "$out/pilot-4x6"
+
+cat "$out/pilot-4x6/report.md"
+)
+```
+
+下文保留早期机制、历史复评和完整开发实验的运行记录。
+
 ## 审计结论与实验解释
 
 历史四组的 44 场里，M2 全部因循环保护停止。在 M2 的实际停止点，采集评分累计 M2 有 21 条，M3 有 16 条，M3 在之后累计取得另外 43 条。先前四例试跑中，静态组与动态组均正确采集 24/25 条。两条结果分别提示应控制可用问诊轮次，并保留静态执行消融。历史数值沿用原评分协议。[历史批次结果](current_state_audit.md)
