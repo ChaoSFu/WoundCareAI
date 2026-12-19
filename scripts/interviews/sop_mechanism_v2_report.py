@@ -23,7 +23,7 @@ RATES = (
 COUNTS = (
     "questions", "coverage_gain_per_question", "model_calls", "doctor_calls", "patient_calls",
     "state_extraction_calls", "repeat_guard_calls", "total_tokens", "elapsed_seconds",
-    "evaluation_model_calls", "evaluation_tokens",
+    "evaluation_model_calls", "evaluation_tokens", "repeat_recovery_attempts", "repeat_recovery_accepts",
 )
 METRIC_NAMES = (*RATES, *COUNTS)
 
@@ -244,6 +244,16 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         diff = result["difference"]
         effect = "缺失" if diff is None else f"{diff:+.2f} 个百分点"
         lines.append(f"- {name} · {effect} · {result['paired_runs']}/{result['planned_pairs']} 对。")
+    lines.extend(["", "## 问诊终止", "",
+                  "| 组别 | 问诊完成 | 循环中断 | 其他失败 | 循环后新方案尝试 / 验证通过 |",
+                  "| --- | ---: | ---: | ---: | ---: |"])
+    for arm in arms:
+        group = [row for row in rows if row["arm"] == arm]
+        loops = sum(row["stop_reason"] == "loop_guard" for row in group)
+        finished = sum(row["status"] == "completed" and row["stop_reason"] != "loop_guard" for row in group)
+        attempts = sum(row["repeat_recovery_attempts"] for row in group)
+        accepts = sum(row["repeat_recovery_accepts"] for row in group)
+        lines.append(f"| {arm} | {finished} | {loops} | {len(group) - finished - loops} | {attempts} / {accepts} |")
     lines.extend(["", "## CQCR 缺分诊断", ""])
     failed = Counter(reason for row in rows for turn in row["scoring_failed_turns"]
                      for reason in row["coverage_attempt_errors"][turn][-1:])

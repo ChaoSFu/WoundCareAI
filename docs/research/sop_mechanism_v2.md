@@ -97,6 +97,24 @@ cat "$study/pilot-4x6/report.md"
 
 24 场的执行和评分检查通过后，抽查 `scoring_review_candidates.csv` 中的覆盖差、语义重复、错误时段和答非所问。四个病例特别核对 002、004、010、011。术后或多个伤口导致的否定范围，以及问句无法消歧的目标，应保留候选状态。模拟器优化如有需要，另行版本化并对六组同时切换。
 
+### 诊断已保存的循环中断
+
+`pilot-4x6-cqcr-v2` 已记录 24/24 场，问诊完成 9 场，失败 15 场，CQCR 有分 22 场。代码仅在循环保护耗尽时保留失败场次的整场 CQCR，因此可从进度行确认 13 场循环中断。剩余 2 场的错误码以服务端检查点为准。重复率只计算发给患者的问句，拦下的拟问句在决策日志中单列。已有 CQCR 说明模型问到了部分目标，合理收尾和技术完成要独立计数。
+
+```bash
+pilot="$study/pilot-4x6-cqcr-v2"
+probe="$code/scripts/interviews/sop_mechanism_v2_repeat_probe.py"
+
+"$py" "$probe" audit --source "$pilot"
+
+"$py" "$probe" probe --project-root "$repo" --source "$pilot" \
+  --comparison-dir "$comparison" --out "$study/pilot-repeat-alternatives-probe.json"
+```
+
+`audit` 只读，输出终止原因、末次拒绝原因、不同候选问句的数量及相关话轮编号。`probe` 只重放保存的循环中断决策，复用当时的可见历史、预算、语义保护和模型配置。它请求医生模型最多提出三个互异、按偏好排序的候选。程序挑出第一个通过原约束的候选，问句仍由医生模型产生。新问、结束及无动作分开统计，候选内容在服务器供盲审。两类结果都属于一次冻结决策，后续问诊完成率需由小规模新试跑检验。
+
+如果人工抽查证实候选问题转向了值得采集的事项，可在命令 `run --phase pilot` 增加 `--repeat-recovery ordered_alternatives_v1` 并使用新输出目录，对四个模型自主组统一启用该策略，六组重新成对运行。原有纠错次数、患者预算和 SOP 知识继续固定。如果探针主要返回收尾陈述或仍重复，应先核对门控误拦与策略失误。完整实验验收时使用本次候选机制对应的试跑报告，并同步提供 `--repeat-recovery`。
+
 ### 3. 完整开发实验
 
 ```bash

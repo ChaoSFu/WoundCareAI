@@ -8,13 +8,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.interviews import sop_mechanism_v2 as study
+from scripts.interviews import sop_mechanism_v2_repeat_probe as repeat_probe
 from scripts.interviews.offline_sop_pipeline import write_json
 from scripts.interviews.sop_clinical_field_catalog import build_frozen_field_catalog
 from scripts.interviews.sop_core_executable import FROZEN_QWEN_SHA256, map_qwen_sop
 from scripts.interviews.sop_dialogue_runtime import PATIENT_SYSTEM
 from scripts.interviews.sop_mechanism_v2_audit import BEHAVIOR_JUDGE, PATIENT_JUDGE, replay_observed
 from scripts.interviews.sop_mechanism_v2_coverage import CATALOG_SCHEMA, QUESTION_JUDGE, freeze_reference, score_questions
-from scripts.interviews.sop_mechanism_v2_policy import ARMS, SEMANTIC_GATE, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_policy import ALTERNATE_RECOVERY, ARMS, SEMANTIC_GATE, prompt_for, run_policy
 
 
 FIELD = "wound.pain"
@@ -179,6 +180,56 @@ class MechanismV2Test(unittest.TestCase):
         }}))
         self.assertEqual(grounded.evaluate("这里疼吗？", turns)["relation"], "new")
 
+    def test_bounded_alternate_recovery_sends_only_the_valid_doctor_choice(self):
+        same = {"action": "ask", "text": "疼吗？"}
+        different = {"action": "ask", "text": "什么时候第一次发现的？"}
+        finish = {"action": "finish", "text": "谢谢。"}
+        repeated = {"relation": "repeat", "related_turn_ids": ["T002"], "reason": "same_intent"}
+        fresh = {"relation": "new", "related_turn_ids": [], "reason": "distinct"}
+        chat = Mock(side_effect=[same, same, same, {"actions": [same, different]}, finish])
+        actor = Mock(return_value={"text": "说不准。", "disclosures": []})
+        run = run_policy("M0", LABELS, self.mapping["knowledge"], [], OPENING, chat, actor,
+                         Mock(side_effect=[repeated, repeated, fresh]), corrections=1,
+                         recovery_policy=ALTERNATE_RECOVERY)
+        self.assertEqual((run["status"], run["stop_reason"], run["doctor_questions"]),
+                         ("completed", "natural_finish", 2))
+        self.assertEqual(actor.call_count, 2)
+        self.assertEqual([turn["text"] for turn in run["turns"] if turn["action"] == "ask"],
+                         [same["text"], different["text"]])
+        request = payload(chat.call_args_list[3].args[0])
+        self.assertTrue(request["blocked_questions"])
+        self.assertFalse({"fields", "sop", "sop_progress", "targets"} & request.keys())
+        [recorded] = run["recovery_events"]
+        self.assertEqual(recorded["candidates"][0]["reason"], "previously_blocked_candidate")
+        self.assertEqual(recorded["candidates"][1]["status"], "accepted")
+
+    def test_frozen_progress_probe_reuses_original_history_and_rejects_bad_nodes(self):
+        same = {"action": "ask", "text": "疼吗？", "node_id": "pain", "defer_node_ids": []}
+        reason = {"relation": "repeat", "related_turn_ids": ["T002"], "reason": "same_intent"}
+        run = run_policy("M2-P", LABELS, self.mapping["knowledge"], [], OPENING, Mock(return_value=same),
+                         Mock(return_value={"text": "说不准。", "disclosures": []}),
+                         Mock(return_value=reason), corrections=1)
+        checkpoint = {"arm": "M2-P", "dialogue": run}
+        row = {"case_id": self.case["case_id"], "arm": "M2-P", "stop_reason": "loop_guard", "repeat": 1}
+        args = Namespace(model_revision="test", llm_base_url=None, doctor_model="test", patient_model="test",
+                         judge_model="test", timeout=5)
+        plan = {"setup": study._setup(args), "scenes": [{"case_id": row["case_id"], "repeat": 1, "seed": 1}]}
+
+        def model(url, model, messages, timeout, tokens, *, usage_observer, seed):
+            if messages[0]["content"] == SEMANTIC_GATE:
+                return {"relation": "new", "related_turn_ids": [], "reason": "distinct"}
+            request = payload(messages)
+            self.assertEqual(request["sop_progress"]["visited_node_ids"], ["pain"])
+            return {"actions": [{**same, "node_id": "unmapped"}, {**same, "text": "还有什么要补充吗？", "node_id": "closing"}]}
+
+        with patch.object(study, "local_chat", side_effect=model) as model_calls:
+            [result] = repeat_probe.run_probe(plan, [(row, checkpoint, "fixture")], self.mapping, LABELS, [], [])
+        self.assertEqual([item["role"] for item in result["calls"]], ["doctor", "repeat_guard"])
+        self.assertEqual(payload(model_calls.call_args_list[0].args[2])["sop_progress"]["visited_node_ids"], ["pain"])
+        self.assertEqual(run["doctor_questions"], 1)
+        self.assertEqual(result["candidate_action"], "ask")
+        self.assertEqual(result["trace"]["candidates"][0]["reason"], "invalid_sop_node")
+
     def test_observed_facts_preserve_both_claims_and_only_use_visible_sources(self):
         ledger_catalog = build_frozen_field_catalog(SOURCE, PROVENANCE)
         dialogue = {"turns": [patient("T001", "疼。"), doctor("T002", "再核对一下疼痛？"), patient("T003", "不疼。")]}
@@ -249,6 +300,8 @@ class MechanismV2Test(unittest.TestCase):
                   patch.object(study, "generate_terminal_record", return_value=({"entries": []}, [])),
                   patch.object(study, "score_record", return_value={"record_rate": 0, "correct_record": 0})):
                 report = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                _, _, saved = repeat_probe.load_pilot(args.out)
+                self.assertEqual(repeat_probe.diagnose(saved)["failed"], 0)
                 self.assertEqual(set(report["arms"]), set(ARMS))
                 self.assertEqual(len(report["runs"]), 24)
                 self.assertTrue(all(row["cqcr"] == 1 / 3 and row["capture_rate"] == 0 for row in report["runs"]))

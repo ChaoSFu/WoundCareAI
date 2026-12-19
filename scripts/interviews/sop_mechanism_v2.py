@@ -30,7 +30,7 @@ from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_independent_scoring import score_capture, score_record
 from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, recalculate_behavior, replay_observed
 from scripts.interviews.sop_mechanism_v2_coverage import COVERAGE_PROTOCOL, REFERENCE_SCHEMA, freeze_reference, score_questions
-from scripts.interviews.sop_mechanism_v2_policy import ARMS, PROMPT_ARMS, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_policy import ALTERNATE_RECOVERY, ARMS, PROMPT_ARMS, prompt_for, run_policy
 from scripts.interviews.sop_mechanism_v2_report import write_report
 from src.perception.segmentation.interview_simulation_state import session_write_lock
 
@@ -103,13 +103,16 @@ def _setup(args: argparse.Namespace) -> dict:
     endpoint = args.llm_base_url or os.environ.get("WOUNDCARE_LLM_BASE_URL") or DEFAULT_URL
     if args.timeout <= 0:
         raise ValueError("模型超时须为正整数。")
-    return {
+    setup = {
         "max_questions": 25, "seed": 20261216, "repeats": 1, "max_corrections": 3,
         "model_revision": revision, "sampling": {"temperature": 0.1, "paired_provider_seed": True},
         "timeout_seconds": args.timeout, "models": {key: getattr(args, f"{key}_model") for key in ("doctor", "patient", "judge")},
         "endpoints": dict.fromkeys(("doctor", "patient", "judge"), endpoint),
         "max_tokens": {role: spec[1] for role, spec in ROLES.items()},
     }
+    if getattr(args, "repeat_recovery", None) is not None:
+        setup["repeat_recovery"] = args.repeat_recovery
+    return setup
 
 
 def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dict, calls: Calls) -> dict:
@@ -126,7 +129,7 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
     else:
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening, calls.chat("doctor"),
                               patient.reply, calls.chat("repeat_guard"), max_questions=setup["max_questions"],
-                              corrections=setup["max_corrections"])
+                              corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"))
     dialogue["initial_chart"] = chart
     dialogue["actor_flags"] = patient.flags
     question_seconds = round(monotonic() - started, 3)
@@ -193,6 +196,8 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "program_success_rate": int(dialogue["status"] == "completed"),
         "abnormal_termination_rate": int(dialogue["status"] == "failed" or dialogue["stop_reason"] == "loop_guard"),
         "loop_interrupted": dialogue["stop_reason"] == "loop_guard",
+        "repeat_recovery_attempts": len(dialogue.get("recovery_events", [])),
+        "repeat_recovery_accepts": sum(item["status"] == "accepted" for item in dialogue.get("recovery_events", [])),
         "progress_nodes_visited": len(progress[-1]["visited_node_ids"]) if progress else None,
         "progress_nodes_deferred": len(progress[-1]["deferred_node_ids"]) if progress else None,
         "target_count": coverage["target_count"], "coverage_points": coverage["coverage_points"] if primary else None,
@@ -485,6 +490,8 @@ def main() -> None:
     replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
+    run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY,),
+                     help="在共同重复纠错耗尽后允许模型提交多个候选动作。单独版本化的开发对照。")
     for command in (replay, run):
         command.add_argument("--targets", type=Path, required=True)
         command.add_argument("--model-revision", required=True)
