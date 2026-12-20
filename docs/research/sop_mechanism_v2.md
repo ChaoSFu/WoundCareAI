@@ -100,6 +100,42 @@ cat "$out/m1-end-to-end.md" "$out/repeat-mechanism.md" "$out/sop-expression.md"
 ```
 
 
+## controlled-v2.6-intent 开发验证
+
+冻结病例 002、004、010。先在首次重复前缀运行三种单步诊断，各两次。原样对照保留请求。位置探针只交换首个步骤和后面第一个基础采集步骤的呈现位置，步骤内容、字段、分支和收尾沿用源定义。复用探针只更改首步 `reuse_confirmed`。位置探针同时改变模型看到的顺序提示，其结果用于定位位置与顺序线索，不能单独归因于模板。探针均使用原始 Qwen SOP 的副本。
+
+原运行和单次意图规划分别回放首次重复、持续重复前缀，每个病例和前缀都做两次配对。最多新增六问，医生仍看到原 32 问预算。两组共用冻结前缀的评分缓存，独立评价实际发出的问句。对话证据、评审错误和传输记录留在服务器。问诊后计算语义重复率，报告其实际有效评审分母，并用属性加权并集计算 CQCR 和逐问新增。两组的末点覆盖以及共同已发问数处的增量分别报告。遇到技术中断保留已发问句。双阶段规划留待单次结果验证后决定。
+
+每个已发问句记录模型给出的目标短语，必须能在实际问句中原样定位。缺失或无法定位的目标留空并记原因，患者只看到实际问句。账本仅来自医生实际已发的话轮，不附加字段目录、参照事实、评价信息或临床状态。M0、M1、M2-R、M2-P 共用相同的单次调用协议，M2-P 的原有进度仍按已有证据校验。M3-static 与 M3 继续使用冻结 SOP 及各自的原执行机制。
+
+晋级要求至少两例在两个前缀的两次配对中都取得严格正的 CQCR 增量差，每次比较至少有两道共同已发问题且两场均正常结束。存在观察到的负差值或意图组技术失败时暂停晋级。仅原医生模型的验收结果用于生成四病例六组命令，第二医生模型的结果独立报告。六组命令保留原开场、模型配置、冻结知识和 32 问预算。开发通过后仍需在独立病例上评估外推。
+
+### 服务器运行
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+cd "$repo"
+git fetch origin codex/wound-sop-research-v2
+code="$(mktemp -d /tmp/woundcare-intent.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD
+
+base="$repo/data/processed/interviews/sop_evaluation"
+out="$base/intent-study-$(date +%Y%m%d-%H%M%S)"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+/data/conda_envs/envs/wound-asr/bin/python "$code/scripts/interviews/sop_mechanism_intent_study.py" \
+  --project-root "$repo" --p0-source "$base/p0-20261220-144322" \
+  --expression-source "$base/sop-expression-20261220-151805" \
+  --comparison-dir "$comparison" --out "$out"
+
+cat "$out/report.md"
+)
+```
+
+同一版本和配置重启时使用原 `--out` 路径，已保存的检查点按哈希复用。若 P0 对应的试跑目录迁移，可通过 `--pilot` 指定其位置。第二医生模型已在授权服务器的回环 API 部署时，同时传入 `--second-doctor-model`、`--second-doctor-endpoint` 和 `--second-doctor-revision`。患者模型、评分配置和冻结前缀沿用原设置。晋级后才会生成独立的 `six-arm-pilot-command.sh`，开发命令不会启动六组回归。
+
+
 ## controlled-v2.4 自主问诊试跑
 
 六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。

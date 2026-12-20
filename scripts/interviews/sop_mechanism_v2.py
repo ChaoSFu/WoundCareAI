@@ -37,7 +37,8 @@ from scripts.interviews.sop_mechanism_v2_coverage import (
 from scripts.interviews.sop_mechanism_v2_ledger import BRANCH_RISK_CODES, LiveAssessment, UNAVAILABLE_REPLY, evidence_dialogue
 from scripts.interviews.sop_mechanism_v2_policy import (
     ALTERNATE_RECOVERY, ARMS, AUTONOMOUS_REVISIONS, CONTROLLED_REVISIONS, DEFAULT_QUESTION_BUDGET, EARLY_RECOVERY,
-    MECHANISM_REVISION, P0_REVISION, PROMPT_ARMS, REVIEW_GATED_REVISION, prompt_for, run_policy,
+    ATTRIBUTE_UNION_REVISIONS, INTENT_REVISION, MECHANISM_REVISION, P0_REVISION, PROMPT_ARMS,
+    REVIEW_GATED_REVISION, prompt_for, run_policy,
 )
 from scripts.interviews.sop_mechanism_v2_review import (
     BEHAVIOR_PROTOCOL, PATIENT_PROTOCOL, audit_behavior_attributes, audit_disclosure, review_question_behavior,
@@ -152,9 +153,9 @@ def _setup(args: argparse.Namespace) -> dict:
         if "repeat_recovery" in setup:
             raise ValueError("自主问诊版本使用独立评价阶段的重复审查。")
         setup["repeat_review"] = "after_interview"
-    if mechanism == P0_REVISION:
+    if mechanism in ATTRIBUTE_UNION_REVISIONS:
         if setup["max_questions"] != 32:
-            raise ValueError("P0 工程诊断固定为 32 问。")
+            raise ValueError(f"{mechanism} 固定为 32 问。")
         setup["max_corrections"] = 1
     if mechanism == REVIEW_GATED_REVISION and getattr(args, "command", None) == "run":
         if setup.get("repeat_recovery", EARLY_RECOVERY) != EARLY_RECOVERY:
@@ -227,7 +228,7 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
                                   opening=opening, max_questions=setup["max_questions"])
     else:
         dialogue = run_policy(arm, labels, mapping["knowledge"], chart, opening,
-                              calls.chat("doctor", trace_doctor=mechanism == P0_REVISION),
+                              calls.chat("doctor", trace_doctor=mechanism in ATTRIBUTE_UNION_REVISIONS),
                               reply, None if mechanism in AUTONOMOUS_REVISIONS else calls.chat("repeat_guard"),
                               max_questions=setup["max_questions"],
                               corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
@@ -239,7 +240,7 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
         if sent != dialogue["doctor_questions"] or sent > setup["max_questions"]:
             raise ValueError("实际问句数量和统一预算不一致。")
         dialogue["question_budget"] = setup["max_questions"]
-    if mechanism == P0_REVISION and arm in PROMPT_ARMS:
+    if mechanism in ATTRIBUTE_UNION_REVISIONS and arm in PROMPT_ARMS:
         trace_calls = [item for item in calls.rows if item["role"] == "doctor"]
         prefixes = [dialogue["turns"][:idx] for idx, turn in enumerate(dialogue["turns"]) if turn["role"] == "doctor"]
         prefixes.append(dialogue["turns"])
@@ -309,7 +310,7 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
         repeats = {key for key, item in question_review[0].items() if item["grade"] == "semantic_repeat"}
     coverage = live["coverage"] if live else score_questions(
         dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled, repeat_turn_ids=repeats,
-        suppress_semantic_repeats=mechanism != P0_REVISION)
+        suppress_semantic_repeats=mechanism not in ATTRIBUTE_UNION_REVISIONS)
     if reused is not None:
         prior, revision = reused
         return {**prior, "coverage": coverage,
@@ -635,7 +636,8 @@ def _load_or_start(out: Path, plan: dict, frozen: dict, *, resume: bool) -> str:
         for arm in PROMPT_ARMS:
             prompt = out / f"doctor_prompt_{arm}.txt"
             mechanism = plan["setup"].get("mechanism_revision")
-            system = prompt_for(arm, mechanism in CONTROLLED_REVISIONS, advisory=mechanism in AUTONOMOUS_REVISIONS) + "\n"
+            system = prompt_for(arm, mechanism in CONTROLLED_REVISIONS, advisory=mechanism in AUTONOMOUS_REVISIONS,
+                                intent_planning=mechanism == INTENT_REVISION) + "\n"
             if prompt.is_file():
                 if prompt.read_text(encoding="utf-8") != system:
                     raise ValueError("保存的医生提示词与运行计划实现不符。")
@@ -753,7 +755,16 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         key_cases = validate_key_questions(spec, targets, targets_sha)
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
-    doctor_guidance, expression_provenance = None, None
+    doctor_guidance, expression_provenance, intent_provenance = None, None, None
+    intent_study = getattr(args, "intent_study", None)
+    if mechanism == INTENT_REVISION:
+        if historical or args.phase != "pilot" or intent_study is None or args.reuse_openings is None:
+            raise ValueError("controlled-v2.6-intent 仅用于通过冻结前缀验收并复用原开场的四病例试跑。")
+        from scripts.interviews.sop_mechanism_intent_study import validate_promotion
+        _destination(out, intent_study, args.project_root)
+        intent_provenance = validate_promotion(intent_study, args.reuse_openings, setup, targets_sha, provenance)
+    elif intent_study is not None:
+        raise ValueError("--intent-study 仅用于 controlled-v2.6-intent。")
     if getattr(args, "expression_study", None) is not None:
         if historical or args.phase != "pilot" or mechanism != P0_REVISION:
             raise ValueError("已验证表达只用于 controlled-v2.5-p0 的四病例配对。")
@@ -796,18 +807,20 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
             case_source["source_opening_sha256_by_case"] = {
                 f"{case}:{repeat}": record["source_opening_sha256"] for (case, repeat), record in reused_openings.items()}
     plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
-            "coverage_protocol": (ATTRIBUTE_UNION_PROTOCOL if mechanism == P0_REVISION else
+            "coverage_protocol": (ATTRIBUTE_UNION_PROTOCOL if mechanism in ATTRIBUTE_UNION_REVISIONS else
                                   REPEAT_AUDITED_PROTOCOL if mechanism == MECHANISM_REVISION else
                                   CONTEXT_COVERAGE_PROTOCOL if controlled else COVERAGE_PROTOCOL),
             "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
             "scenes": scenes, "arms": arms}
     if expression_provenance is not None:
         plan["validated_sop_expression"] = expression_provenance
+    if intent_provenance is not None:
+        plan["validated_intent_study"] = intent_provenance
     if key_spec_sha is not None:
         plan["key_questions"] = {"sha256": key_spec_sha, "cases": key_cases}
     if controlled:
         plan.update(behavior_protocol=BEHAVIOR_PROTOCOL, patient_protocol=PATIENT_PROTOCOL,
-                    metric_formula_version=("weighted-attribute-union/v5" if mechanism == P0_REVISION else
+                    metric_formula_version=("weighted-attribute-union/v5" if mechanism in ATTRIBUTE_UNION_REVISIONS else
                                             "weighted-components-and-independent-repeat/v4" if mechanism == MECHANISM_REVISION
                                             else "weighted-components-and-observed-prefix/v3"))
     if phase == "full":
@@ -902,6 +915,7 @@ def main() -> None:
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
     run.add_argument("--expression-study", type=Path, help="已通过表达筛选及 M1 端到端验收的目录。")
+    run.add_argument("--intent-study", type=Path, help="已通过冻结前缀开发验收的单次意图规划对照目录。")
     run.add_argument("--max-questions", type=int, help="六组共用每场实际提问预算，controlled-v2.4 默认 32。")
     run.add_argument("--reuse-openings", type=Path, help="复用前一轮六组试跑的同病例开场。")
     run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY, EARLY_RECOVERY),

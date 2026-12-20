@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from contextlib import nullcontext
 
@@ -51,7 +52,9 @@ EARLY_RECOVERY = "ordered_alternatives_first_repeat_v2"
 REVIEW_GATED_REVISION = "controlled-v2.3"
 MECHANISM_REVISION = "controlled-v2.4"
 P0_REVISION = "controlled-v2.5-p0"
-AUTONOMOUS_REVISIONS = (MECHANISM_REVISION, P0_REVISION)
+INTENT_REVISION = "controlled-v2.6-intent"
+ATTRIBUTE_UNION_REVISIONS = (P0_REVISION, INTENT_REVISION)
+AUTONOMOUS_REVISIONS = (MECHANISM_REVISION, *ATTRIBUTE_UNION_REVISIONS)
 CONTROLLED_REVISIONS = (REVIEW_GATED_REVISION, *AUTONOMOUS_REVISIONS)
 DEFAULT_QUESTION_BUDGET = 32
 
@@ -99,21 +102,49 @@ RECOVERY_PROGRESS = """
 有独立未访问节点可优先考虑；finish 的 node_id 为 null。defer_node_ids 只能含已访问、尚未待核的节点。
 """.strip()
 
+INTENT_POLICY = """
+提交动作前先自主确定这一轮要了解的一个信息目标，再写需要患者回答的自然问句。
+ask 须额外包含 intent，使用患者可见问句中一段原样出现、能表明目标的简短连续文字。
+finish 使用 intent:null。原协议的其他字段仍然适用。
+sent_question_intents 只列出已向患者发出的问句及其目标提示，null 表示没有可核实的目标提示。
+结合完整问答自行判断哪些目标已回答。已充分回答的目标直接推进到其他事项。
+若某目标答复不足，只在能澄清一个具体缺口时追问一次。仍无法确认时换目标或留待核对。
+同义改写不产生新目标。不要把目标账本发给患者。
+""".strip()
 
-def prompt_for(arm: str, action_progress: bool = False, *, advisory: bool = False) -> str:
+
+def prompt_for(arm: str, action_progress: bool = False, *, advisory: bool = False,
+               intent_planning: bool = False) -> str:
     if arm == "M2-P" and action_progress:
         common = doctor_system_prompt("M0")
         first = common.index("每轮只返回一个 JSON 对象。")
         last = common.index("遵守 remaining_questions")
         common = common[:first] + "每轮只返回一个 JSON 对象，使用下方流程动作协议。请求核对或补充也算提问。\n" + common[last:]
         protocol = ADVISORY_ACTION_RESPONSE if advisory else ACTION_RESPONSE
-        return "\n\n".join((common, GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, REPEAT_POLICY, protocol))
-    parts = [doctor_system_prompt(PROMPT_ARMS[arm]), REPEAT_POLICY]
-    if arm == "M2-P":
-        parts.append(PROGRESS_POLICY)
-    if advisory:
-        parts.append("每次只提交一个聚焦问题。达到预算前可自行判断是否结束。")
+        parts = [common, GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, REPEAT_POLICY, protocol]
+    else:
+        parts = [doctor_system_prompt(PROMPT_ARMS[arm]), REPEAT_POLICY]
+        if arm == "M2-P":
+            parts.append(PROGRESS_POLICY)
+        if advisory:
+            parts.append("每次只提交一个聚焦问题。达到预算前可自行判断是否结束。")
+    if intent_planning:
+        parts = [part.replace('{"action":"ask",', '{"action":"ask","intent":"目标原文",')
+                 .replace('{"action":"finish",', '{"action":"finish","intent":null,') for part in parts]
+        parts.append(INTENT_POLICY)
     return "\n\n".join(parts)
+
+
+def grounded_intent(raw: dict, text: str, action: str) -> tuple[str | None, str]:
+    if action == "finish":
+        return None, "finish" if "intent" in raw and raw["intent"] is None else "invalid_finish_intent"
+    intent = raw.get("intent")
+    if not isinstance(intent, str) or not 1 <= len(intent.strip()) <= 120:
+        return None, "intent_missing_or_invalid"
+    intent = intent.strip()
+    if intent not in text or not re.search(r"\w", intent):
+        return None, "intent_not_grounded_in_question"
+    return intent, "literal_question_span"
 
 
 class StepProgress:
@@ -402,7 +433,8 @@ def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], openi
     if mechanism_revision in AUTONOMOUS_REVISIONS:
         return run_autonomous(arm, fields, knowledge, chart, opening, doctor, patient, max_questions=max_questions,
                               corrections=corrections, progress_judge=progress_judge,
-                              normalize_finish=mechanism_revision == P0_REVISION, doctor_guidance=doctor_guidance)
+                              normalize_finish=mechanism_revision in ATTRIBUTE_UNION_REVISIONS,
+                              intent_planning=mechanism_revision == INTENT_REVISION, doctor_guidance=doctor_guidance)
     controlled = mechanism_revision == REVIEW_GATED_REVISION
     progress = (ActionProgress(knowledge) if controlled else StepProgress(knowledge)) if arm == "M2-P" else None
     guard = RepeatGuard(repeat_judge)
@@ -614,10 +646,11 @@ def _advisory_progress(progress: ActionProgress, raw: dict, turn: dict, history:
 def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
                    doctor, patient, *, max_questions: int, corrections: int, progress_judge=None,
                    normalize_finish: bool = False, resume_turns: list[dict] | None = None,
-                   doctor_guidance: dict | str | None = None) -> dict:
+                   doctor_guidance: dict | str | None = None, intent_planning: bool = False,
+                   replay_question_limit: int | None = None) -> dict:
     """Send each legal doctor action once. Optional M2-P metadata never controls the dialogue."""
     progress = ActionProgress(knowledge) if arm == "M2-P" else None
-    system = prompt_for(arm, bool(progress), advisory=True)
+    system = prompt_for(arm, bool(progress), advisory=True, intent_planning=intent_planning)
     turns = [{"turn_id": "T001", "role": "patient", "action": "opening", **opening}]
     if resume_turns is not None:
         if (progress is not None or not resume_turns or resume_turns[0] != turns[0]
@@ -629,15 +662,27 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
             raise ValueError("续跑须使用完整且连续的自主问答冻结前缀。")
         turns = list(resume_turns)
     diagnostics, progress_events = [], []
+    intents = []
+    if intent_planning:
+        intents = [{"turn_id": turn["turn_id"], "question": turn["text"], "intent": None, "status": "frozen_prefix"}
+                   for turn in turns if turn["action"] == "ask"]
     status, stop, failed = "completed", "budget_exhaustion", None
     questions = sum(turn["action"] == "ask" for turn in turns)
     if questions > max_questions:
         raise ValueError("冻结前缀超出提问预算。")
+    stop_at = max_questions if replay_question_limit is None else replay_question_limit
+    if not questions <= stop_at <= max_questions:
+        raise ValueError("冻结回放上限超出实际问诊预算。")
+    if stop_at < max_questions:
+        stop = "short_replay_budget"
     guidance = knowledge if doctor_guidance is None else doctor_guidance
-    while questions < max_questions:
+    while questions < stop_at:
         payload = doctor_decision_payload(PROMPT_ARMS[arm], fields, guidance, chart, turns, max_questions - questions)
         if progress is not None:
             payload["sop_progress"] = progress.snapshot()
+        if intent_planning:
+            payload["sent_question_intents"] = [{key: value for key, value in item.items() if key != "status"}
+                                                for item in intents]
         for attempt in range(corrections + 1):
             raw, outcome = None, {}
             if normalize_finish:
@@ -649,8 +694,13 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
                 candidate = raw
                 if progress is not None and isinstance(raw, dict):
                     candidate = {name: raw.get(name) for name in ("action", "text")}
+                elif intent_planning and isinstance(raw, dict):
+                    candidate = {key: value for key, value in raw.items() if key != "intent"}
                 action, text = (normalize_doctor_action(candidate, outcome) if normalize_finish else
                                 _doctor_action(candidate, []))
+                if intent_planning:
+                    intent, reason = grounded_intent(raw, text, action)
+                    outcome["intent_alignment"] = reason
             except (PipelineError, OSError, ValueError, TypeError, KeyError) as exc:
                 reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
                 technical = isinstance(exc, (PipelineError, OSError)) and not isinstance(exc, LLMOutputError)
@@ -675,6 +725,8 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
         turns.append(turn)
         if action == "ask":
             questions += 1
+            if intent_planning:
+                intents.append({"turn_id": turn["turn_id"], "question": text, "intent": intent, "status": reason})
             try:
                 reply = patient(turns)
                 turns.append({"turn_id": f"T{len(turns) + 1:03d}", "role": "patient", "action": "reply", **reply})
@@ -690,4 +742,4 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
             break
     return {"status": status, "stop_reason": stop, "failure_stage": failed, "turns": turns,
             "initial_chart": chart, "doctor_questions": questions, "doctor_diagnostics": diagnostics,
-            "sop_progress_events": progress_events}
+            "sop_progress_events": progress_events, **({"doctor_intent_ledger": intents} if intent_planning else {})}
