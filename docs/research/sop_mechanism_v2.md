@@ -65,6 +65,41 @@ P0 的 102 次调用均正常生成结束，实际请求的历史、角色映射
 每个可用设置重放两次，最多 36 次医生调用。独立评审使用完整冻结历史核对新询问意图和换题。所有请求均只重放下一问，正式六组的配置保持原样。若压缩方向有变化，还需长度对照区分重复模式与整体提示变短的作用。
 
 
+
+## S0–S3 表达验证及 004 / M1 端到端回归
+
+- S0 沿用字段目录和通用策略。S1 使用原始 Qwen SOP。S2 用自然语言逐条呈现冻结步骤、条件、模板、采集目标及收尾。S3 保留原结构和收尾，只把固定逐字问法改为同源的简短意图。逐步对应及改写记录见 `sop-expression-mapping.json`。各条件使用同一份原可见病例资料，评价目标与参照事实用于独立评审。
+- 002、004、010 各使用首次重复前及持续重复时的冻结前缀。每种表达按原配对配置尝试两次，共 48 个计划下一问。原上下文对照中与本轮请求字节一致的 S0/S1 复用原响应。报告单列实发、复用、无效动作、字面重复、语义重复及换题。S2/S3 或 S0 产生新意图时，执行该问及最多五个后续问题，并给同一配对的可用 S1 做短程对照。完整原问答历史参与意图复核。
+- 进入选择要求同一前缀两次均产生新询问意图，且在与 S1 共同的已发问数下，新增 CQCR 均更高。至少两例满足，所有可比短程轨迹均无下降。整场与技术中断前缀分别统计，患者异常独立记录。短程和 M1 使用 `weighted-attribute-union/v5`。
+- M1 回归复用原 31 问及已验证的冻结医生原始回复，使用通用规范化执行第 32 问，调用患者模拟模型产生新的回答，再执行终稿生成、采集及终稿评审、整场评分与账本汇总。新患者回答缺失、32 问停止未达成或相关评分不可用时，端到端验收留为待核。
+- 两项验收同时通过才生成 `six-arm-pilot-command.sh`。该脚本准备统一的原四病例六组试跑。提示组引用已验证的表达，执行组沿用同一冻结 Qwen 源定义。三个开发病例的结果用于筛选表达。
+
+### 服务器运行表达验证
+
+`--p0-source` 使用已完成的 P0 诊断目录。脚本按哈希定位原四病例试跑和上一轮上下文对照，可用 `--pilot` 与 `--context-source` 明确定位。`all` 先验证 M1，再核对重复机制与待核意图，最后比较 SOP 表达。所有结果保存到新目录。
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+cd "$repo"
+git fetch origin codex/wound-sop-research-v2
+code="$(mktemp -d /tmp/woundcare-expression.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD
+
+base="$repo/data/processed/interviews/sop_evaluation"
+out="$base/sop-expression-$(date +%Y%m%d-%H%M%S)"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+
+/data/conda_envs/envs/wound-asr/bin/python "$code/scripts/interviews/sop_mechanism_expression_study.py" all \
+  --project-root "$repo" --p0-source "$base/p0-20261220-144322" \
+  --comparison-dir "$comparison" --out "$out"
+
+cat "$out/m1-end-to-end.md" "$out/repeat-mechanism.md" "$out/sop-expression.md"
+)
+```
+
+
 ## controlled-v2.4 自主问诊试跑
 
 六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。

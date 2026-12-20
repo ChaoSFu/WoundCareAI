@@ -101,7 +101,7 @@ def doctor_chart_view(chart: list[dict]) -> list[dict]:
     ]
 
 
-def doctor_decision_payload(mode: str, fields: dict, guidance: dict | None, chart: list[dict],
+def doctor_decision_payload(mode: str, fields: dict, guidance: dict | str | None, chart: list[dict],
                             turns: list[dict], remaining_questions: int) -> dict:
     """Build the public input for one doctor decision from accepted turns."""
     payload = {"dialogue": _dialogue(turns), "remaining_questions": remaining_questions}

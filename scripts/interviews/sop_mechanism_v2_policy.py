@@ -392,7 +392,7 @@ def recover_ordered_alternatives(shared: dict, turns: list[dict], rejected: list
 def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
                doctor, patient, repeat_judge, *, max_questions: int | None = None, corrections: int = 3,
                recovery_policy: str | None = None, mechanism_revision: str | None = None, progress_judge=None,
-               recovery_scope=nullcontext) -> dict:
+               recovery_scope=nullcontext, doctor_guidance: dict | str | None = None) -> dict:
     if max_questions is None:
         max_questions = DEFAULT_QUESTION_BUDGET if mechanism_revision in AUTONOMOUS_REVISIONS else 25
     if (arm not in PROMPT_ARMS or type(max_questions) is not int or max_questions < 1
@@ -402,7 +402,7 @@ def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], openi
     if mechanism_revision in AUTONOMOUS_REVISIONS:
         return run_autonomous(arm, fields, knowledge, chart, opening, doctor, patient, max_questions=max_questions,
                               corrections=corrections, progress_judge=progress_judge,
-                              normalize_finish=mechanism_revision == P0_REVISION)
+                              normalize_finish=mechanism_revision == P0_REVISION, doctor_guidance=doctor_guidance)
     controlled = mechanism_revision == REVIEW_GATED_REVISION
     progress = (ActionProgress(knowledge) if controlled else StepProgress(knowledge)) if arm == "M2-P" else None
     guard = RepeatGuard(repeat_judge)
@@ -613,16 +613,29 @@ def _advisory_progress(progress: ActionProgress, raw: dict, turn: dict, history:
 
 def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
                    doctor, patient, *, max_questions: int, corrections: int, progress_judge=None,
-                   normalize_finish: bool = False) -> dict:
+                   normalize_finish: bool = False, resume_turns: list[dict] | None = None,
+                   doctor_guidance: dict | str | None = None) -> dict:
     """Send each legal doctor action once. Optional M2-P metadata never controls the dialogue."""
     progress = ActionProgress(knowledge) if arm == "M2-P" else None
     system = prompt_for(arm, bool(progress), advisory=True)
     turns = [{"turn_id": "T001", "role": "patient", "action": "opening", **opening}]
+    if resume_turns is not None:
+        if (progress is not None or not resume_turns or resume_turns[0] != turns[0]
+                or any(turn["turn_id"] != f"T{index + 1:03d}"
+                       or (turn["role"], turn["action"]) != (("patient", "opening" if index == 0 else "reply")
+                           if index % 2 == 0 else ("doctor", "ask"))
+                       for index, turn in enumerate(resume_turns))
+                or resume_turns[-1]["action"] not in {"opening", "reply"}):
+            raise ValueError("续跑须使用完整且连续的自主问答冻结前缀。")
+        turns = list(resume_turns)
     diagnostics, progress_events = [], []
     status, stop, failed = "completed", "budget_exhaustion", None
-    questions = 0
+    questions = sum(turn["action"] == "ask" for turn in turns)
+    if questions > max_questions:
+        raise ValueError("冻结前缀超出提问预算。")
+    guidance = knowledge if doctor_guidance is None else doctor_guidance
     while questions < max_questions:
-        payload = doctor_decision_payload(PROMPT_ARMS[arm], fields, knowledge, chart, turns, max_questions - questions)
+        payload = doctor_decision_payload(PROMPT_ARMS[arm], fields, guidance, chart, turns, max_questions - questions)
         if progress is not None:
             payload["sop_progress"] = progress.snapshot()
         for attempt in range(corrections + 1):

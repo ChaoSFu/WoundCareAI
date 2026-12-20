@@ -164,7 +164,7 @@ def _setup(args: argparse.Namespace) -> dict:
 
 
 def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dict, calls: Calls,
-                 targets: list[dict], atomic_catalog: dict) -> dict:
+                 targets: list[dict], atomic_catalog: dict, doctor_guidance: dict | str | None = None) -> dict:
     started = monotonic()
     setup = calls.setup
     chart = public_initial_chart(case)
@@ -232,7 +232,8 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
                               max_questions=setup["max_questions"],
                               corrections=setup["max_corrections"], recovery_policy=setup.get("repeat_recovery"),
                               mechanism_revision=setup.get("mechanism_revision"),
-                              progress_judge=calls.chat("progress_review"), recovery_scope=calls.recovery_scope)
+                              progress_judge=calls.chat("progress_review"), recovery_scope=calls.recovery_scope,
+                              doctor_guidance=doctor_guidance)
     if mechanism in AUTONOMOUS_REVISIONS:
         sent = sum(turn.get("action") == "ask" for turn in dialogue["turns"] if turn["role"] == "doctor")
         if sent != dialogue["doctor_questions"] or sent > setup["max_questions"]:
@@ -259,6 +260,13 @@ def _build_scene(case: dict, arm: str, opening: dict, mapping: dict, labels: dic
             if turn["role"] == "doctor" and turn.get("action") == "finish":
                 live.add(turn)
         live_evaluation = {"coverage": live.coverage(), "observed": live.observed.events, "calls": live_calls.rows}
+    return finish_interview_scene(case, arm, dialogue, labels, calls, started, live_evaluation=live_evaluation)
+
+
+def finish_interview_scene(case: dict, arm: str, dialogue: dict, labels: dict, calls: Calls, started: float, *,
+                           live_evaluation: dict | None = None) -> dict:
+    """Use the same terminal generation path for full and frozen-prefix experiments."""
+    setup = calls.setup
     evidence = evidence_dialogue(dialogue)
     question_seconds = round(monotonic() - started, 3)
     capture, record, final = None, None, None
@@ -698,6 +706,34 @@ def _reuse_openings(directory: Path, setup: dict, targets_sha: str, scenes: list
     return result
 
 
+def validated_expression(directory: Path, setup: dict, mapping: dict, provenance: dict, targets_sha: str) -> tuple:
+    """Admit an alternative presentation only after the scoped expression and M1 validations."""
+    from scripts.interviews.sop_mechanism_sop_expression import render_expression
+
+    report, study_sha = read_frozen(directory / "sop-expression.json")
+    m1, m1_sha = read_frozen(directory / "m1-end-to-end.json")
+    selected = report.get("selected_expression")
+    stability = report.get("stability", {}).get(selected, {})
+    before = report["setup"]
+    if (report.get("schema") != "wound-sop-expression-study/v1" or selected not in {"S2", "S3"}
+            or not stability.get("passed") or len(set(stability.get("qualifying_cases", []))) < 2
+            or stability.get("regression_cases") or m1.get("passed") is not True
+            or m1.get("case_id") != "demo_004_e001" or m1.get("questions") != 32
+            or m1.get("stop_reason") != "budget_exhaustion" or not m1.get("checks")
+            or not all(m1["checks"].values()) or report.get("targets_sha256") != targets_sha
+            or m1.get("input_source_sha256") != report.get("input_source_sha256")
+            or m1.get("targets_sha256") != targets_sha
+            or report.get("source_provenance") != provenance or report.get("maximum_questions") != 32
+            or any(before[name] != setup[name] for name in ("models", "endpoints", "model_revision", "sampling", "seed"))):
+        raise ValueError("未达到同配置下的 SOP 表达筛选与 M1 端到端验收。")
+    guidance, manifest = render_expression(mapping["knowledge"], mapping["source_sop_sha256"], selected)
+    if report["sop_expression_mappings"].get(selected) != manifest:
+        raise ValueError("通过验证的 SOP 表达与当前代码中的呈现版本不符。")
+    return guidance, {"manifest": manifest, "study_report_sha256": study_sha, "m1_report_sha256": m1_sha,
+                      "arm_presentations": {"M2-R": selected, "M2-P": selected,
+                                            "M3_static": "canonical_executable", "M3": "canonical_executable"}}
+
+
 def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -> dict:
     setup = _setup(args)
     mechanism = setup.get("mechanism_revision")
@@ -717,6 +753,12 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         key_cases = validate_key_questions(spec, targets, targets_sha)
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
+    doctor_guidance, expression_provenance = None, None
+    if getattr(args, "expression_study", None) is not None:
+        if historical or args.phase != "pilot" or mechanism != P0_REVISION:
+            raise ValueError("已验证表达只用于 controlled-v2.5-p0 的四病例配对。")
+        doctor_guidance, expression_provenance = validated_expression(
+            args.expression_study, setup, mapping, provenance, targets_sha)
     checkpoints, by_id = {}, {}
     reused = {}
     reused_openings = {}
@@ -759,6 +801,8 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                                   CONTEXT_COVERAGE_PROTOCOL if controlled else COVERAGE_PROTOCOL),
             "targets_sha256": targets_sha, "catalog_version": targets["catalog_version"], "cases_source": case_source,
             "scenes": scenes, "arms": arms}
+    if expression_provenance is not None:
+        plan["validated_sop_expression"] = expression_provenance
     if key_spec_sha is not None:
         plan["key_questions"] = {"sha256": key_spec_sha, "cases": key_cases}
     if controlled:
@@ -812,7 +856,8 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                     def generate_scene():
                         if "opening" in shared:
                             return _build_scene(by_id[case_id], arm, shared["opening"], mapping, labels,
-                                                Calls(setup, seed), frozen["targets"], atomic_catalog)
+                                                Calls(setup, seed), frozen["targets"], atomic_catalog,
+                                                doctor_guidance=doctor_guidance)
                         return {"case_id": case_id, "arm": arm, "reference_facts": by_id[case_id]["facts"],
                                 "dialogue": {"turns": [], "status": "failed", "stop_reason": "opening_failed",
                                              "failure_stage": "opening"}, "phase_errors": {"opening": shared["error"]}}
@@ -856,6 +901,7 @@ def main() -> None:
     replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
+    run.add_argument("--expression-study", type=Path, help="已通过表达筛选及 M1 端到端验收的目录。")
     run.add_argument("--max-questions", type=int, help="六组共用每场实际提问预算，controlled-v2.4 默认 32。")
     run.add_argument("--reuse-openings", type=Path, help="复用前一轮六组试跑的同病例开场。")
     run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY, EARLY_RECOVERY),
