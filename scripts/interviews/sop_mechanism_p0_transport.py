@@ -34,11 +34,12 @@ CONTROL_TOKENS = ("蓝色方块", "橙色圆形")
 CONTROL_SYSTEM = '把最后一条用户消息逐字复制到 text，只输出 JSON 对象 {"action":"ask","text":"收到的文字"}。'
 
 
-def load_transport(source: Path, case_id: str, condition: str, attempt: int, source_sha: str) -> tuple[dict, str]:
-    file = source / "private" / f"{case_id}-sustained_repeat-{condition}-{attempt}.json"
+def load_transport(source: Path, case_id: str, condition: str, attempt: int, source_sha: str,
+                   *, prefix: str = "sustained_repeat") -> tuple[dict, str]:
+    file = source / "private" / f"{case_id}-{prefix}-{condition}-{attempt}.json"
     saved, revision = read_frozen(file)
     if (saved["identity"]["source_sha256"] != source_sha or saved["identity"]["condition"] != condition
-            or saved["identity"]["replicate"] != attempt or saved["identity"]["prefix"] != "sustained_repeat"
+            or saved["identity"]["replicate"] != attempt or saved["identity"]["prefix"] != prefix
             or _digest(saved["value"]) != saved["value_sha256"]):
         raise ValueError("原 P0 传输检查点的来源或内容哈希不符。")
     trace = saved["value"]["decisions"][0]["private_transport"]
