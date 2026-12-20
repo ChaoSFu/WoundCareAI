@@ -709,7 +709,7 @@ def _llm_opener():
 
 
 def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int, *,
-               usage_observer=None, seed: int | None = None, temperature: float = 0.1,
+               usage_observer=None, seed: int | None = None, temperature: float = 0.1, enforce_json: bool = True,
                request_observer: Callable[[dict], None] | None = None,
                response_content_observer: Callable[[str], None] | None = None,
                wire_observer: Callable[[bytes], None] | None = None) -> Any:
@@ -725,9 +725,10 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"},
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    if enforce_json:
+        payload["response_format"] = {"type": "json_object"}
+    payload["chat_template_kwargs"] = {"enable_thinking": False}
     if seed is not None:
         payload["seed"] = seed
     wire_body = json.dumps(payload).encode("utf-8")
