@@ -7,7 +7,7 @@ from contextlib import nullcontext
 
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError
 from scripts.interviews.sop_core_dialogue import (
-    GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, doctor_decision_payload, doctor_system_prompt, _doctor_action,
+    GENERAL_INTERVIEW_STRATEGY, TEXTUAL_SOP_INSTRUCTION, doctor_decision_payload, doctor_system_prompt, _doctor_action, normalize_doctor_action,
 )
 from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, _comparison_text, _dialogue, _messages
 from scripts.interviews.sop_mechanism_v2_progress import ActionProgress
@@ -50,7 +50,9 @@ ALTERNATE_RECOVERY = "ordered_alternatives_v1"
 EARLY_RECOVERY = "ordered_alternatives_first_repeat_v2"
 REVIEW_GATED_REVISION = "controlled-v2.3"
 MECHANISM_REVISION = "controlled-v2.4"
-CONTROLLED_REVISIONS = (REVIEW_GATED_REVISION, MECHANISM_REVISION)
+P0_REVISION = "controlled-v2.5-p0"
+AUTONOMOUS_REVISIONS = (MECHANISM_REVISION, P0_REVISION)
+CONTROLLED_REVISIONS = (REVIEW_GATED_REVISION, *AUTONOMOUS_REVISIONS)
 DEFAULT_QUESTION_BUDGET = 32
 
 ADVISORY_ACTION_RESPONSE = """
@@ -392,14 +394,15 @@ def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], openi
                recovery_policy: str | None = None, mechanism_revision: str | None = None, progress_judge=None,
                recovery_scope=nullcontext) -> dict:
     if max_questions is None:
-        max_questions = DEFAULT_QUESTION_BUDGET if mechanism_revision == MECHANISM_REVISION else 25
+        max_questions = DEFAULT_QUESTION_BUDGET if mechanism_revision in AUTONOMOUS_REVISIONS else 25
     if (arm not in PROMPT_ARMS or type(max_questions) is not int or max_questions < 1
             or not 0 <= corrections <= len(CORRECTIONS)
             or recovery_policy not in (None, ALTERNATE_RECOVERY, EARLY_RECOVERY)):
         raise ValueError("六组提示问诊配置无效。")
-    if mechanism_revision == MECHANISM_REVISION:
+    if mechanism_revision in AUTONOMOUS_REVISIONS:
         return run_autonomous(arm, fields, knowledge, chart, opening, doctor, patient, max_questions=max_questions,
-                              corrections=corrections, progress_judge=progress_judge)
+                              corrections=corrections, progress_judge=progress_judge,
+                              normalize_finish=mechanism_revision == P0_REVISION)
     controlled = mechanism_revision == REVIEW_GATED_REVISION
     progress = (ActionProgress(knowledge) if controlled else StepProgress(knowledge)) if arm == "M2-P" else None
     guard = RepeatGuard(repeat_judge)
@@ -609,7 +612,8 @@ def _advisory_progress(progress: ActionProgress, raw: dict, turn: dict, history:
 
 
 def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], opening: dict,
-                   doctor, patient, *, max_questions: int, corrections: int, progress_judge=None) -> dict:
+                   doctor, patient, *, max_questions: int, corrections: int, progress_judge=None,
+                   normalize_finish: bool = False) -> dict:
     """Send each legal doctor action once. Optional M2-P metadata never controls the dialogue."""
     progress = ActionProgress(knowledge) if arm == "M2-P" else None
     system = prompt_for(arm, bool(progress), advisory=True)
@@ -622,24 +626,36 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
         if progress is not None:
             payload["sop_progress"] = progress.snapshot()
         for attempt in range(corrections + 1):
-            raw = None
+            raw, outcome = None, {}
+            if normalize_finish:
+                outcome = {"original_action": None, "normalized_action": None, "normalization_reason": None,
+                           "validation_error_code": None, "response_correction": payload.get("response_correction")}
+            technical = False
             try:
                 raw = doctor(_messages(system, payload))
                 candidate = raw
                 if progress is not None and isinstance(raw, dict):
                     candidate = {name: raw.get(name) for name in ("action", "text")}
-                action, text = _doctor_action(candidate, [])
+                action, text = (normalize_doctor_action(candidate, outcome) if normalize_finish else
+                                _doctor_action(candidate, []))
             except (PipelineError, OSError, ValueError, TypeError, KeyError) as exc:
                 reason = str(exc) if isinstance(exc, InvalidModelOutput) else type(exc).__name__
+                technical = isinstance(exc, (PipelineError, OSError)) and not isinstance(exc, LLMOutputError)
+                if normalize_finish and outcome["validation_error_code"] is None:
+                    outcome["validation_error_code"] = reason
                 diagnostics.append({"questions_sent": questions, "attempt": attempt, "status": "invalid_doctor_output",
-                                    "reason": reason, "model_output": raw})
-                payload["response_correction"] = {"reason": reason, "instruction": "按本组协议提供有效的 ask 或 finish。"}
+                                    "reason": reason, "model_output": raw, **outcome})
+                instruction = ("需要患者回答时提交 ask。结束时使用无需患者回答的 finish。"
+                               if normalize_finish and reason == "doctor_finish_intent_ambiguous"
+                               else "按本组协议提供有效的 ask 或 finish。")
+                payload["response_correction"] = {"reason": reason, "instruction": instruction}
             else:
                 diagnostics.append({"questions_sent": questions, "attempt": attempt, "status": "accepted",
-                                    "reason": None, "model_output": raw})
+                                    "reason": None, "model_output": raw, **outcome})
                 break
         else:
-            status, stop, failed = "failed", "doctor_output_unavailable", "doctor"
+            stop = "doctor_service_unavailable" if normalize_finish and technical else "doctor_output_unavailable"
+            status, failed = "failed", "doctor"
             break
         turn = {"turn_id": f"T{len(turns) + 1:03d}", "role": "doctor", "action": action, "text": text}
         history = [item for item in turns if not item.get("response_unavailable")] if progress is not None else []

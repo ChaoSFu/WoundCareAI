@@ -18,7 +18,7 @@ CONTRASTS = (("M1", "M0"), ("M2-R", "M1"), ("M2-P", "M2-R"), ("M3_static", "M2-P
 HISTORICAL_CONTRASTS = (("M2", "M1"), ("M3", "M2"), ("M3_static", "M2"))
 RATES = (
     "cqcr", "complete_coverage", "appropriate_handling_rate", "necessary_followup_recall", "useful_question_rate",
-    "semantic_repeat_rate", "capture_rate", "record_rate", "evidence_retention", "appropriate_termination",
+    "literal_repeat_rate", "semantic_repeat_rate", "capture_rate", "record_rate", "evidence_retention", "appropriate_termination",
     "program_success_rate", "abnormal_termination_rate", "candidate_repeat_rate", "repeat_recovery_rate", "prefix_cqcr",
     "key_question_coverage",
 )
@@ -401,18 +401,23 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
              "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
              ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
               if plan["setup"].get("mechanism_revision") in {
-                  "controlled-v2.1", "controlled-v2.2", "controlled-v2.3", "controlled-v2.4"}
+                  "controlled-v2.1", "controlled-v2.2", "controlled-v2.3", "controlled-v2.4", "controlled-v2.5-p0"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
-             "| 组别 | 已记录 / 计划 | CQCR 及有分场次 | 完全覆盖 | 有效提问 | 必要追问 | 重复率 | 提问 | 合理终止 | 调用 | Tokens |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+             ""]
+    metrics = (
+        ("关键问题覆盖", "key_question_coverage"), ("必要追问召回", "necessary_followup_recall"),
+        ("字面重复率", "literal_repeat_rate"), ("语义重复率", "semantic_repeat_rate"),
+        ("提问", "questions"), ("每问新增", "coverage_gain_per_question"), ("合理结束率", "appropriate_termination"),
+    )
+    names = ["组别", "已记录 / 计划", "CQCR 及有分场次", *(name for name, _ in metrics)]
+    lines.extend(["| " + " | ".join(names) + " |", "| " + " | ".join(["---", *(["---:"] * (len(names) - 1))]) + " |"])
     for arm, summary in summaries.items():
         def fmt(metric):
             value = summary["macro"][metric]["mean"]
             return "—" if value is None else f"{value:.1%}" if metric in RATES else f"{value:.1f}"
-        lines.append(f"| {arm} | {summary['reported']} / {summary['planned']} | {fmt('cqcr')} "
-                     f"({summary['macro']['cqcr']['scored_runs']}) | " + " | ".join(fmt(metric) for metric in
-                     ("key_question_coverage", "necessary_followup_recall", "semantic_repeat_rate",
-                      "questions", "coverage_gain_per_question", "appropriate_termination")) + " |")
+        cells = [arm, f"{summary['reported']} / {summary['planned']}",
+                 f"{fmt('cqcr')} ({summary['macro']['cqcr']['scored_runs']})", *(fmt(metric) for _, metric in metrics)]
+        lines.append("| " + " | ".join(cells) + " |")
     lines.extend(["", "## CQCR 病例配对差", ""])
     for name, metrics in comparisons.items():
         result = metrics["cqcr"]
@@ -427,7 +432,15 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
         lines.append(f"| {arm} | " + " | ".join(str(counts.get(category, 0)) for category in
                      ("doctor_finished", "budget_exhaustion", "deterministic_schedule_finished",
                       "technical_failure", "historical_repeat_guard")) + " |")
-    lines.append("主动结束、预算耗尽和确定性调度结束均可纳入整场覆盖评价。临床合理结束另行评审。")
+    lines.append("主动结束、预算耗尽和确定性调度结束均可纳入整场覆盖评价。技术中断保留实际前缀覆盖。临床合理结束另行评审。")
+    prefixes = [row for row in rows if row.get("evaluation_scope") == "observed_prefix"]
+    if prefixes:
+        lines.extend(["", "| 病例 | 组别 | 已发问句 | 前缀 CQCR | 前缀上下界 |", "| --- | --- | ---: | ---: | --- |"])
+        for row in prefixes:
+            value = row["prefix_cqcr"]
+            bounds = " 至 ".join(f"{item:.1%}" for item in row["prefix_cqcr_bounds"] or []) or "—"
+            lines.append(f"| {row['case_id']} | {row['arm']} | {row['questions']} | "
+                         f"{'—' if value is None else format(value, '.1%')} | {bounds} |")
     for arm, summary in summaries.items():
         reasons = "，".join(f"{code} {count} 场" for code, count in sorted(summary["stop_reasons"].items()))
         checks = summary["question_review_completeness"]

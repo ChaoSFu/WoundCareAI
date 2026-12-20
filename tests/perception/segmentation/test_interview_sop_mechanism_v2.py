@@ -803,6 +803,11 @@ class MechanismV2Test(unittest.TestCase):
                 if prompt_arm:
                     self.assertEqual(row["questions"], 32)
                     self.assertEqual(row["semantic_repeat_rate"], 31 / 32)
+            lines = (args.out / "report.md").read_text().splitlines()
+            header_index = next(index for index, line in enumerate(lines) if "CQCR 及有分场次" in line)
+            self.assertTrue(all(line.count("|") == lines[header_index].count("|")
+                                for line in lines[header_index + 1:header_index + 8]))
+            self.assertIn("字面重复率", lines[header_index])
             self.assertTrue((args.out / "coverage_curve.csv").is_file())
             self.assertTrue((args.out / "fact_question_turn_ledger.jsonl").is_file())
             args.max_questions = 40

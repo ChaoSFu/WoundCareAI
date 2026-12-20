@@ -17,6 +17,7 @@ PERIODS = {"past", "current", "planned", "unspecified"}
 COVERAGE_PROTOCOL = "doctor-question-coverage/numbered-evidence-v2"
 CONTEXT_COVERAGE_PROTOCOL = "doctor-question-coverage/prior-reference-context-v4"
 REPEAT_AUDITED_PROTOCOL = "doctor-question-coverage/independent-repeat-review-v5"
+ATTRIBUTE_UNION_PROTOCOL = "doctor-question-coverage/attribute-union-v6"
 QUESTION_JUDGE = """
 独立评价当前医生问句明确询问了哪些临床属性。先前医生问句仅用于解析当前指代，不给先前问题打分。
 没有提供患者答案。对象或时段不符用 wrong_scope；仅凭医生问句无法判断用 scope_unclear。
@@ -217,7 +218,8 @@ def _score_question(question: dict, previous: list[dict], options: dict, judge,
 
 
 def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False,
-                    cache: dict | None = None, repeat_turn_ids: set[str] | None = None) -> dict:
+                    cache: dict | None = None, repeat_turn_ids: set[str] | None = None,
+                    suppress_semantic_repeats: bool = True) -> dict:
     # Only prior visible context can disambiguate an observed question.
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
@@ -275,7 +277,8 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
         incremental = Fraction(0)
         repeated_components = []
         audited_repeat = turn in (repeat_turn_ids or ())
-        if not audited_repeat:
+        suppress = audited_repeat and suppress_semantic_repeats
+        if not suppress:
             uncertain.update(map(tuple, failure_details.get(turn, {}).get("affected", [])))
         if matches is not None or partial_matches.get(turn):
             for match in matches if matches is not None else partial_matches[turn]:
@@ -285,7 +288,7 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
                 previous = seen[target][component]
                 if previous:
                     repeated_components.append([target, component])
-                if audited_repeat:
+                if suppress:
                     continue
                 if not previous:
                     incremental += Fraction(weights[target][component], sum(weights[target].values()))
@@ -297,7 +300,7 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
                                  "validated_partial_matches": partial_matches.get(turn, []),
                                  "context_turn_ids": context_ids.get(turn, []),
                                  "audited_semantic_repeat": audited_repeat,
-                                 "new_coverage_points": float(incremental) if matches is not None or audited_repeat else None,
+                                 "new_coverage_points": float(incremental) if matches is not None or suppress else None,
                                  "verified_new_coverage_points": float(incremental)})
         unknown_here = [list(item) for item in sorted(uncertain) if not seen[item[0]][item[1]]]
         snapshots.append({
@@ -312,8 +315,9 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
     incomplete = bool(unknown) if use_prior_context else bool(errors)
     complete = sum(all(components.values()) for components in seen.values()) if not incomplete else None
     upper = cumulative + sum(Fraction(weights[target][component], sum(weights[target].values())) for target, component in unknown)
-    protocol = REPEAT_AUDITED_PROTOCOL if repeat_turn_ids is not None else (
-        CONTEXT_COVERAGE_PROTOCOL if use_prior_context else COVERAGE_PROTOCOL)
+    protocol = (ATTRIBUTE_UNION_PROTOCOL if not suppress_semantic_repeats else
+                REPEAT_AUDITED_PROTOCOL if repeat_turn_ids is not None else
+                CONTEXT_COVERAGE_PROTOCOL if use_prior_context else COVERAGE_PROTOCOL)
     return {"protocol": protocol,
             "attempt_errors_by_turn": issues, "failure_details_by_turn": failure_details,
             "unknown_components": unknown,

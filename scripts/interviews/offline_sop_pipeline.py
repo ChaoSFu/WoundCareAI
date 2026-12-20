@@ -661,17 +661,7 @@ def _chat_response_header(diagnostic: dict, response: Any) -> None:
             break
 
 
-def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int, *,
-               usage_observer=None, seed: int | None = None,
-               request_observer: Callable[[dict], None] | None = None,
-               response_content_observer: Callable[[str], None] | None = None) -> Any:
-    """Call the local provider. Attempt diagnostics expose hashes and protocol metadata only.
-
-    The separate content observer receives transient provider text before output validation.
-    Callers are responsible for keeping that text in the authorized process or data directory.
-    """
-    if not model.strip():
-        raise PipelineError("--model 不能为空")
+def _loopback_llm(base_url: str) -> None:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or ""
     try:
@@ -693,11 +683,47 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
             is_loopback = False
     if parsed.scheme != "http" or not is_loopback:
         raise PipelineError("为防止上传病患语料，LLM 地址只允许 http://localhost、127.0.0.1 或 [::1] 的本机服务。")
+
+
+def local_model_context(base_url: str, model: str, timeout: int) -> dict:
+    """Read the provider's advertised model and context limit, if exposed."""
+    _loopback_llm(base_url)
+    request = urllib.request.Request(base_url.rstrip("/") + "/models")
+    try:
+        with _llm_opener().open(request, timeout=timeout) as response:
+            data = json.loads(response.read())
+        card = next(item for item in data["data"] if item["id"] == model)
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return {"status": "unavailable", "model": model, "max_model_len": None}
+    limit = card.get("max_model_len")
+    return {"status": "reported", "model": card["id"], "max_model_len": limit if type(limit) is int else None,
+            "model_root": card.get("root"), "owner": card.get("owned_by"), "created": card.get("created")}
+
+
+def _llm_opener():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+            return None
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeout: int, max_tokens: int, *,
+               usage_observer=None, seed: int | None = None, temperature: float = 0.1,
+               request_observer: Callable[[dict], None] | None = None,
+               response_content_observer: Callable[[str], None] | None = None,
+               wire_observer: Callable[[bytes], None] | None = None) -> Any:
+    """Call the local provider. Private observers opt in to exact request bytes and provider text."""
+    if not model.strip():
+        raise PipelineError("--model 不能为空")
+    if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+        raise ValueError("temperature 须在 0 至 2 之间")
+    _loopback_llm(base_url)
     endpoint = base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
         "messages": messages,
-        "temperature": 0.1,
+        "temperature": temperature,
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "chat_template_kwargs": {"enable_thinking": False},
@@ -713,12 +739,9 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
     stage = "http_exchange"
     try:
         try:
-            class NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-                    return None
-
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-            with opener.open(request, timeout=timeout) as response:
+            if wire_observer is not None:
+                wire_observer(request.data)
+            with _llm_opener().open(request, timeout=timeout) as response:
                 if diagnostic is not None:
                     _chat_response_header(diagnostic, response)
                 raw_response = response.read()
@@ -728,6 +751,15 @@ def local_chat(base_url: str, model: str, messages: list[dict[str, str]], timeou
             body = json.loads(raw_response.decode("utf-8"))
             stage = "response_envelope"
             if diagnostic is not None and isinstance(body, dict):
+                for key in ("model", "system_fingerprint"):
+                    diagnostic[f"response_{key}"] = body[key] if isinstance(body.get(key), str) else None
+                usage = body.get("usage")
+                if isinstance(usage, dict):
+                    diagnostic["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                                           if type(usage.get(key)) is int}
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+                        diagnostic["usage"]["cached_prompt_tokens"] = details["cached_tokens"]
                 if isinstance(body.get("id"), str):
                     diagnostic["response_id"] = body["id"]
                 if diagnostic["request_id"] is None and isinstance(body.get("request_id"), str):

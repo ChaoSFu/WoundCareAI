@@ -189,6 +189,65 @@ def _doctor_action(response: object, turns: list[dict]) -> tuple[str, str]:
     return action, text.strip()
 
 
+
+_FAREWELL_QUESTION = re.compile(
+    r"^(?:(?:那)?(?:今天|这次)?(?:先)?(?:就)?(?:到这里|这样|这么定)(?:吧|了)?|"
+    r"(?:好|行|可以)(?:了)?(?:吗|吧)|对吧|是吧|(?:这样|这么说)(?:就)?(?:好|行|可以)吗)$"
+)
+_RESPONSE_CUE = re.compile(
+    r"(?:有没有|是否|能不能|可不可以|能否|是不是|对不对|有无|什么|怎么|怎样|哪[里一边侧个种天]|"
+    r"多久|多长|多大|几天|几周|几次|([\u4e00-\u9fff])不\1|吗$|么$|呢$)"
+)
+_REPLY_DIRECTIVE = re.compile(r"^(?:那|最后|另外|还想)?(?:请问|是否|有没有|有无|能否|想问一下|想确认一下|"
+                              r"请(?:您|你)(?:回答|确认|核对|补充|告诉我|说一下))")
+_FAREWELL = re.compile(r"(?:谢谢|感谢|再见|祝您|祝你|到这里|先这样|就这样|就到这|辛苦您|辛苦你)")
+
+
+def normalize_doctor_action(response: object, diagnostic: dict) -> tuple[str, str]:
+    """Normalize explicit requests for an answer while preserving genuine closing statements."""
+    original = response.get("action") if isinstance(response, dict) else None
+    diagnostic.update(original_action=original if original in ("ask", "finish", None) else "invalid",
+                      normalized_action=None, normalization_reason=None,
+                      validation_error_code=None)
+    try:
+        if (not isinstance(response, dict) or set(response) != {"action", "text"}
+                or original not in ("ask", "finish") or not _utterance(response["text"], 1200)):
+            _doctor_action(response, [])
+        text = response["text"].strip()
+        action, reason = original, "action_as_declared"
+        if action == "finish":
+            prose = QUOTED_TEXT.sub("", text)
+            substantive = False
+            ambiguous = False
+            for match in re.finditer(r"([^。！？?；，,;\n]+)([。！？?；，,;\n]?)", prose):
+                clause, end = match[1].strip(" ：:、."), match[2]
+                if not clause or _FAREWELL_QUESTION.fullmatch(clause):
+                    continue
+                # Conditionals and instructions to ask a different clinician are closing guidance.
+                if re.match(r"^(?:如(?:果)?|若|要是|有疑问时|建议(?:您|你)下次)", clause):
+                    ambiguous |= end in ("?", "？")
+                    continue
+                if (_REPLY_DIRECTIVE.search(clause) or CLOSING_RESPONSE_REQUEST.search(clause)
+                        or _RESPONSE_CUE.search(clause) and (end in ("?", "？") or clause.endswith(("吗", "么", "呢")))):
+                    if _FAREWELL.search(clause) or re.match(r"^(?:谁不|难道|何必|何尝|怎么(?:会|能)不)", clause):
+                        ambiguous |= end in ("?", "？")
+                    else:
+                        substantive = True
+                elif end in ("?", "？"):
+                    ambiguous = True
+            if substantive:
+                action, reason = "ask", "finish_requests_patient_response"
+            elif ambiguous:
+                raise InvalidModelOutput("doctor_finish_intent_ambiguous")
+            else:
+                reason = "closing_without_response_request"
+        diagnostic.update(normalized_action=action, normalization_reason=reason)
+        return action, text
+    except InvalidModelOutput as exc:
+        diagnostic["validation_error_code"] = str(exc)
+        raise
+
+
 def _next_doctor_action(system: str, payload: dict, turns: list[dict], doctor_chat: Chat, *,
                         repeat_policy: str, max_correction_attempts: int, flags: list,
                         diagnostics: list, action_counts: Counter) -> tuple[str, str] | None:

@@ -4,6 +4,47 @@
 
 
 
+
+## P0 冻结决策诊断
+
+本阶段只读取已完成的 `controlled-v2.4` 试跑，修复结束动作与评价口径，并在服务器重放冻结决策。`controlled-v2.5-p0` 是可选的验证版本。当前沿用默认采样、消息结构和 SOP 提示，P0 命令只运行定点诊断。
+
+- `inspect` 仅读源检查点，检查话轮顺序、独立计算字面重复与属性并集覆盖，以及提取 004/M1 最后一次决策的历史解析输出。历史原始 HTTP 字节、助手原文和 `finish_reason` 若未记录，保留为空。纠错消息按 v2.4 的代码重建。
+- `closing` 在 004/M1 的第 31 问后重放保存的候选决策请求，同一实时响应分别交给原校验和 P0 校验。明确要求患者回答的 `finish` 规范为 `ask` 并占用预算。礼貌性结语允许结束。意图仍不清楚时可纠错一次，服务失败另记。探针只采样最后决策，保留原对话和实际前缀分。
+- `probe` 固定 002、004、010 的 M2-R 轨迹。每例使用第一次重复前和最晚仍预留六问的持续重复前缀。D0 重发原配置，D1 只变更消息组织，D2 使用预登记种子，D3 单独变更温度，D4 加入主题切换提示，D5 只替换顺序及收尾的提示块，D6 仅替换一处有原病例证据支持的患者答话。D6 留存待复核的答话和证据，缺乏证据时单列缺失。
+- D0 和同配置条件保留重复抽样。下一问主题切换在至少两例中优于对应 D0 的设置，连同 D0 做后五轮短程跟踪。全部候选包括失败与无改善都保留。报告分开统计下一问、后五轮、唯一意图及新增属性，记录模型调用成本。后五轮筛选用于定位故障，效果需独立复现。
+- 对实时调用保存交给 HTTP 请求对象的字节、请求和响应哈希、实际末条患者编号、历史与角色一致性、请求参数、服务回显模型、token 用量、生成停止原因及助手原文。日志区分发送参数与服务回显，缺少服务端内部配置、权重标识或缓存数据时保留缺失。相同输出哈希可证明观察到相同输出，无法单独区分采样、提示或服务缓存。
+- P0 CQCR 用实际发出问句的有效属性并集，每个属性只计一次。字面与语义重复独立报告。若一条语义重复问句有经核验的新属性，该属性仍可得分。整场和技术中断的前缀覆盖在报告中分列。
+
+### 服务器执行 P0
+
+复制原 `controlled-v2.4` 试跑目录路径到 `V24`。探针和最后决策会调用 Qwen。三个命令共用一个新结果目录。
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+cd "$repo"
+git fetch origin codex/wound-sop-research-v2
+code="$(mktemp -d /tmp/woundcare-p0.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD
+
+py=/data/conda_envs/envs/wound-asr/bin/python
+base="$repo/data/processed/interviews/sop_evaluation"
+comparison="$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a"
+V24="/替换为原controlled-v2.4试跑的绝对路径/pilot-4x6"
+out="$base/p0-$(date +%Y%m%d-%H%M%S)"
+for step in inspect closing probe; do
+  "$py" "$code/scripts/interviews/sop_mechanism_p0.py" "$step" \
+    --project-root "$repo" --comparison-dir "$comparison" --source "$V24" --out "$out"
+done
+cat "$out/inspection.md" "$out/m1-closing-regression.md" "$out/repeat-root-cause.md"
+)
+```
+
+同一提交和来源可以继续使用相同输出目录。逐点检查点会校验冻结前缀和协议。请仅分享汇总 Markdown，患者对话和原请求保留在服务器受控目录。
+
+
 ## controlled-v2.4 自主问诊试跑
 
 六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。
