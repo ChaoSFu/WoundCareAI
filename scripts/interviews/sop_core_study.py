@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError, local_chat, secure_write
+from scripts.interviews.offline_sop_pipeline import PipelineError, local_chat, secure_write
 from scripts.interviews.sop_core_analysis import MECHANISM_ARMS, MECHANISM_CONTRASTS, analyze_core_run, summarize_core_runs
 from scripts.interviews.sop_core_dialogue import (
     doctor_chart_view,
@@ -33,10 +33,10 @@ from scripts.interviews.sop_core_executable import (
     FROZEN_QWEN_SHA256, map_qwen_sop, map_qwen_static, run_qwen_executable, run_qwen_static,
 )
 from scripts.interviews.sop_dialogue_evaluation import CASE_SCHEMA, DEFAULT_URL, load_saved_dialogue_run, save_json
-from scripts.interviews.sop_dialogue_runtime import InvalidModelOutput, recover_doctor_record
 from scripts.interviews.sop_independent_scoring import RECORD_SCHEMA, score_capture, score_record
 from scripts.interviews.sop_evaluation import DEFAULT_COMPARISON, read_frozen
 from scripts.interviews.sop_evaluation_runtime import validate_draft
+from scripts.interviews.sop_terminal_record_repair import recover_terminal_record
 from src.perception.segmentation.interview_simulation_state import session_write_lock
 
 
@@ -52,9 +52,10 @@ CODE_FILES = (
     "sop_core_study.py", "sop_core_dialogue.py", "sop_core_executable.py", "sop_core_analysis.py",
     "sop_dialogue_runtime.py", "sop_independent_scoring.py", "sop_state_tracker.py", "sop_case_011_audit.py",
     "sop_executable_interview.py", "sop_evaluation_runtime.py", "sop_dialogue_scoring.py",
-    "sop_dialogue_analysis.py", "offline_sop_pipeline.py", "sop_core_record_replay.py",
+    "sop_dialogue_analysis.py", "offline_sop_pipeline.py", "sop_core_record_replay.py", "sop_terminal_record_repair.py",
 )
-REPLAY_CODE_FILES = {"sop_core_study.py", "sop_independent_scoring.py", "sop_core_record_replay.py"}
+REPLAY_CODE_FILES = {"sop_core_study.py", "sop_independent_scoring.py", "sop_core_record_replay.py",
+                     "sop_terminal_record_repair.py"}
 
 
 def _digest(data: dict) -> str:
@@ -202,21 +203,12 @@ def _judge_config(setup: dict, phase: str) -> dict:
             "max_tokens": setup["max_tokens"][phase]}
 
 
-def generate_terminal_record(dialogue: dict, fields: dict, doctor_chat) -> tuple[dict, list[dict]]:
+def generate_terminal_record(dialogue: dict, fields: dict, doctor_chat, *, attempts=None, traced_chat=None) -> tuple[dict, list[dict]]:
     turns = dialogue["turns"]
     if turns and turns[-1]["role"] == "doctor" and turns[-1]["action"] == "finish":
         turns = turns[:-1]
     source = {"turns": turns, "initial_chart": dialogue.get("initial_chart", [])}
-    try:
-        return recover_doctor_record(source, fields, doctor_chat)
-    except (InvalidModelOutput, LLMOutputError):
-        def repair(messages):
-            reminder = ("\n\n上一次记录未通过格式校验。只输出 summary、entries、handoff 三个键，"
-                        "entries 和 handoff 均为数组。摘要简短，未取得的信息留待核实。"
-                        "每个条目按要求提供字段和真实引用。")
-            return doctor_chat([{**messages[0], "content": messages[0]["content"] + reminder}, *messages[1:]])
-
-        return recover_doctor_record(source, fields, repair)
+    return recover_terminal_record(source, fields, doctor_chat, attempts=attempts, traced_chat=traced_chat)
 
 
 def run_arm(case: dict, arm: str, opening: dict, labels: dict, mapping: dict, setup: dict, calls: ModelCalls) -> dict:

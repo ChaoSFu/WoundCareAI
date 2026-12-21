@@ -47,6 +47,7 @@ from scripts.interviews.sop_mechanism_v2_review import (
 from scripts.interviews.sop_mechanism_v2_report import write_report
 from scripts.interviews.sop_mechanism_v2_wire import safe_wire, traced_completion
 from scripts.interviews.sop_dialogue_runtime import _comparison_text
+from scripts.interviews.sop_terminal_record_repair import auxiliary_model_call
 from src.perception.segmentation.interview_simulation_state import session_write_lock
 
 
@@ -275,24 +276,32 @@ def finish_interview_scene(case: dict, arm: str, dialogue: dict, labels: dict, c
     question_seconds = round(monotonic() - started, 3)
     capture, record, final = None, None, None
     errors = {}
+    def auxiliary_chat(role):
+        def call(messages, transport=None, increase=False):
+            return auxiliary_model_call(setup, calls.seed, role, calls.rows, messages, transport, increase,
+                                        transport_chat=local_chat, recovery=any(row["role"] == role for row in calls.rows))
+        return call
+
     try:
-        capture = score_capture(case, evidence, calls.chat("capture_judge"), judge_model=setup["models"]["judge"],
+        capture = score_capture(case, evidence, auxiliary_chat("capture_judge"), judge_model=setup["models"]["judge"],
                                 judge_configuration=_judge_config(setup, "capture_judge"))
     except PHASE_ERRORS as exc:
         errors["capture_scoring"] = type(exc).__name__
+    terminal_attempts = []
     try:
-        record, _ = generate_terminal_record(evidence, labels, calls.chat("record"))
+        record_chat = auxiliary_chat("record")
+        record, _ = generate_terminal_record(evidence, labels, record_chat, attempts=terminal_attempts, traced_chat=record_chat)
     except PHASE_ERRORS as exc:
         errors["record_generation"] = type(exc).__name__
     if capture is not None and record is not None:
         try:
-            final = score_record(case, evidence, record, capture, calls.chat("record_judge"),
+            final = score_record(case, evidence, record, capture, auxiliary_chat("record_judge"),
                                  judge_model=setup["models"]["judge"], judge_configuration=_judge_config(setup, "record_judge"))
         except PHASE_ERRORS as exc:
             errors["record_scoring"] = type(exc).__name__
     return {"case_id": case["case_id"], "reference_facts": case["facts"], "arm": arm, "dialogue": dialogue,
             "capture": capture, "doctor_record": record, "record_score": final, "phase_errors": errors,
-            "live_evaluation": live_evaluation,
+            "live_evaluation": live_evaluation, "terminal_record_attempts": terminal_attempts,
             "runtime_metrics": {"model_calls_detail": calls.rows, "elapsed_question_phase": question_seconds,
                                 "elapsed_seconds": round(monotonic() - started, 3)}}
 

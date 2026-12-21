@@ -232,14 +232,14 @@ class ExpressionStudyTest(TestCase):
                        "reference_facts": [reference]}, "revision")}}
         patient_calls = []
 
-        def model(_url, _model, messages, _timeout, _max_tokens, *, usage_observer, seed):
+        def model(_url, _model, messages, _timeout, _max_tokens, *, usage_observer, seed, **transport):
             from scripts.interviews.sop_mechanism_v2_review import REVIEW
             system, data = messages[0]["content"], json.loads(messages[1]["content"])
             usage_observer({"total_tokens": 5})
             if system == PATIENT_SYSTEM:
                 patient_calls.append(data["dialogue"][-1]["turn_id"])
                 return {"text": "疼。", "disclosures": [{"fact_id": "f1", "quote": "疼"}]}
-            if system == DOCTOR_RECORD_RECOVERY:
+            if system.startswith(DOCTOR_RECORD_RECOVERY):
                 self.assertEqual(data["dialogue"][-1]["turn_id"], "T065")
                 return {"summary": "患者自述疼痛。", "handoff": [],
                         "entries": [{"field": FIELD, "state": "present", "value": "疼", "scope": "current",

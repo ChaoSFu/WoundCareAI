@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,6 +56,16 @@ CAPTURE_PROMPT = RATING_RULES + """
 只返回 JSON：
 {"facts":[{"fact_id":"事实编号","dialogue":{"status":"correct","evidence":[{"turn_id":"患者轮编号","quote":"逐字引文"}]}}],
  "patient_claim_issues":[{"kind":"unsupported 或 contradiction","fact_id":null,"turn_id":"患者轮编号","quote":"逐字引文"}]}
+""".rstrip()
+
+CAPTURE_FACT_RETRY_PROMPT = RATING_RULES + """
+
+只补评 requested_fact_ids 中的患者事实，每个编号恰好返回一次。validation_errors 是上次的校验错误。
+只返回 {"facts":[{"fact_id":"编号","dialogue":{"status":"correct","evidence":[{"turn_id":"患者轮编号","quote":"逐字引文"}]}}]}。
+""".rstrip()
+CAPTURE_CLAIM_RETRY_PROMPT = CAPTURE_PROMPT + """
+
+本次只复核患者偏差。只返回 patient_claim_issues，不返回 facts。没有偏差时返回空数组。
 """.rstrip()
 
 RECORD_FACT_RULES = RATING_RULES + """
@@ -158,7 +169,7 @@ def _rate_facts(raw: object, facts: dict[str, dict], validate: Callable) -> tupl
     for row in raw:
         identifier = row.get("fact_id") if isinstance(row, Mapping) else None
         if not isinstance(identifier, str) or identifier not in expected:
-            errors.append({"reason": "unexpected_fact_rating"})
+            errors.append({"reason": "unexpected_fact_rating", "response_item": row})
         elif identifier in indexed:
             duplicates.add(identifier)
         else:
@@ -174,7 +185,7 @@ def _rate_facts(raw: object, facts: dict[str, dict], validate: Callable) -> tupl
             result.update(rating_status="complete", **validate(indexed[identifier], fact))
         except DialogueScoringError as exc:
             result.update(rating_status="failed", error=str(exc))
-            errors.append({"fact_id": identifier, "reason": str(exc)})
+            errors.append({"fact_id": identifier, "reason": str(exc), "response_item": indexed.get(identifier)})
         rows.append(result)
     return rows, errors, _status(sum(row["rating_status"] == "complete" for row in rows), len(expected), errors)
 
@@ -187,7 +198,7 @@ def _rate_claims(raw: object, key: str, items: dict, facts: dict) -> tuple[list[
         try:
             checked, = _validate_issues([issue], key, items, facts)
         except DialogueScoringError as exc:
-            errors.append({"index": index, "reason": str(exc)})
+            errors.append({"index": index, "reason": str(exc), "response_item": issue})
         else:
             identifier = checked["kind"], checked["fact_id"], checked[key], checked["quote"]
             if identifier not in seen:
@@ -200,17 +211,88 @@ def _overall(facts: str, claims: str) -> str:
     return facts if facts == claims else "partial"
 
 
-def _capture_result(verdict: Mapping, facts: dict, turns: list[dict]) -> dict:
+def _recover_facts(rows, errors, facts, validate, prompt, scoped_payload, judge_chat, attempts):
+    """Retry only unresolved IDs. Each checked row is merged by its original ID."""
+    current = {row["fact_id"]: row for row in rows}
+    pending = {key: facts[key] for key, row in current.items() if row["rating_status"] != "complete"}
+    feedback = {item["fact_id"]: item for item in errors if item.get("fact_id") in pending}
+
+    def request(stage, subset):
+        instructions = prompt
+        if stage == "fact_retry":
+            instructions += ("\n本次只有一个事实。先核对该编号与提供的真实证据，再返回恰好一项。"
+                             "逐一核对证据编号和逐字引文，不要沿用失败的引用。")
+        verdict, error = _judge(instructions,
+                                scoped_payload(subset, [feedback[key] for key in subset if key in feedback]), judge_chat)
+        repaired, diagnostics, status = _rate_facts(verdict.get("facts"), subset, validate)
+        attempts.append({"stage": stage, "fact_ids": list(subset), "judge_error": error,
+                         "facts_status": status, "errors": {"facts": diagnostics}, "response": dict(verdict)})
+        for row in repaired:
+            current[row["fact_id"]] = row
+            feedback.pop(row["fact_id"], None)
+        feedback.update({item["fact_id"]: item for item in diagnostics if item.get("fact_id") in subset})
+
+    if pending:
+        request("facts_retry", pending)
+        for key in pending:
+            if current[key]["rating_status"] != "complete":
+                request("fact_retry", {key: pending[key]})
+    remaining = list(feedback.values())
+    verified = sum(row["rating_status"] == "complete" for row in current.values())
+    return list(current.values()), remaining, _status(verified, len(current), remaining)
+
+
+def _recover_claims(issues, errors, status, key, pointer, items, facts, payload, prompt, judge_chat, attempts):
+    if status == "complete":
+        return issues, errors, status
+    verdict, error = _judge(prompt, {**payload, "validation_errors": errors}, judge_chat)
+    checked, errors, status = _rate_claims(verdict.get(key), pointer, items, facts)
+    attempts.append({"stage": "claims_retry", "judge_error": error, "claims_status": status,
+                     "errors": {"claims": errors}, "response": dict(verdict)})
+    merged = issues + [issue for issue in checked if issue not in issues]
+    return merged, errors, status if status == "complete" or not merged else "partial"
+
+
+def _saved_parts(prior, claim_key, fact_status, claim_status, expected):
+    rows = deepcopy(prior["fact_ratings"])
+    ids = [row["fact_id"] for row in rows]
+    if len(ids) != len(expected) or set(ids) != set(expected):
+        raise ValueError("已保存评分的事实编号与冻结参照不一致。")
+    return (rows, prior["errors"]["facts"], prior[fact_status],
+            deepcopy(prior[claim_key]), prior["errors"]["claims"], prior[claim_status])
+
+
+def _capture_result(verdict: Mapping, facts: dict, turns: list[dict], *,
+                    judge_chat=None, attempts=None, prior=None) -> dict:
     patients = {row["turn_id"]: row for row in turns if row["role"] == "patient"}
-    rows, rating_errors, facts_status = _rate_facts(
-        verdict.get("facts"), facts,
-        lambda row, _: {"dialogue": _validate_rating(row.get("dialogue"), "turn_id", patients)},
-    )
-    issues, claim_errors, claims_status = _rate_claims(
-        verdict.get("patient_claim_issues"), "turn_id", patients, facts,
-    )
+    def validate(row, _):
+        return {"dialogue": _validate_rating(row.get("dialogue"), "turn_id", patients)}
+
+    if prior is None:
+        rows, rating_errors, facts_status = _rate_facts(verdict.get("facts"), facts, validate)
+        issues, claim_errors, claims_status = _rate_claims(verdict.get("patient_claim_issues"), "turn_id", patients, facts)
+    else:
+        rows, rating_errors, facts_status, issues, claim_errors, claims_status = _saved_parts(
+            prior, "verified_patient_claim_issues", "capture_fact_rating_status", "patient_claim_issue_status",
+            [key for key, fact in facts.items() if fact["scorable"] is True])
+    warnings = deepcopy(prior.get("scoring_warnings", [])) if prior else []
+    warnings = [item for item in warnings if item["kind"] == "capture_uses_flagged_patient_claim"]
+    if judge_chat is not None:
+        if prior is None:
+            attempts[-1].update(facts_status=facts_status, claims_status=claims_status,
+                                errors={"facts": rating_errors, "claims": claim_errors})
+
+        def scoped(subset, errors):
+            return {"dialogue": turns, "requested_fact_ids": list(subset), "validation_errors": errors,
+                    "reference_facts": [fact for key, fact in facts.items() if key in subset or not fact["scorable"]]}
+
+        rows, rating_errors, facts_status = _recover_facts(
+            rows, rating_errors, facts, validate, CAPTURE_FACT_RETRY_PROMPT, scoped, judge_chat, attempts)
+        issues, claim_errors, claims_status = _recover_claims(
+            issues, claim_errors, claims_status, "patient_claim_issues", "turn_id", patients, facts,
+            {"dialogue": turns, "reference_facts": list(facts.values())},
+            CAPTURE_CLAIM_RETRY_PROMPT, judge_chat, attempts)
     valid_rows = [row for row in rows if row["rating_status"] == "complete"]
-    warnings = []
     for row in valid_rows:
         identifier = row["fact_id"]
         rating = row["dialogue"]
@@ -246,14 +328,24 @@ def _verify_capture(capture: dict, hashes: dict) -> None:
 
 
 def score_capture(case: dict, dialogue: dict, judge_chat: JudgeChat, *, judge_model: str,
-                  judge_configuration: Mapping | None = None) -> dict:
+                  judge_configuration: Mapping | None = None, prior: dict | None = None) -> dict:
     """Generate an independent capture artifact from patient turns and references."""
     turns, facts, hashes = _frozen_inputs(case, dialogue)
     provenance = _provenance(CAPTURE_PROMPT, CAPTURE_SCHEMA, judge_model)
-    verdict, error = _judge(CAPTURE_PROMPT, {"dialogue": turns, "reference_facts": list(facts.values())}, judge_chat)
+    attempts = []
+    if prior is not None:
+        _verify_capture(prior, hashes)
+        verdict, error = {}, None
+    else:
+        verdict, error = _judge(CAPTURE_PROMPT, {"dialogue": turns, "reference_facts": list(facts.values())}, judge_chat)
+        attempts.append({"stage": "bulk", "judge_error": error, "response": dict(verdict)})
+    result = _capture_result(verdict, facts, turns, judge_chat=judge_chat, attempts=attempts, prior=prior)
     return _seal({"schema": CAPTURE_SCHEMA, **hashes, **provenance, "review_status": "automatic",
                   "judge_configuration": dict(judge_configuration or {}),
-                  **_capture_result(verdict, facts, turns), "judge_error": error})
+                  **result, "judge_error": next((item["judge_error"] for item in reversed(attempts)
+                                                  if item["judge_error"]), None),
+                  "scoring_attempt_count": len(attempts), "scoring_attempts": attempts,
+                  **({"parent_capture_sha256": prior["capture_sha256"]} if prior else {})})
 
 
 def revise_capture(case: dict, dialogue: dict, capture: dict, reviewed: Mapping, *, reviewer: str) -> dict:
@@ -336,7 +428,8 @@ def _score_record_row(row: dict, fact: dict, capture: dict, records: dict, patie
 
 
 def score_record(case: dict, dialogue: dict, record: dict, capture: dict, judge_chat: JudgeChat, *,
-                 judge_model: str, judge_configuration: Mapping | None = None) -> dict:
+                 judge_model: str, judge_configuration: Mapping | None = None, prior: dict | None = None,
+                 prior_capture: dict | None = None) -> dict:
     """Score a saved record against an independent capture artifact."""
     turns, facts, hashes = _frozen_inputs(case, dialogue)
     _verify_capture(capture, hashes)
@@ -365,46 +458,53 @@ def score_record(case: dict, dialogue: dict, record: dict, capture: dict, judge_
     def validate_fact(row: dict, fact: dict) -> dict:
         return _score_record_row(row, fact, capture_rows[fact["id"]], records, patients, chart, references)
 
-    verdict, error = _judge(RECORD_PROMPT, payload, judge_chat)
-    rows, rating_errors, facts_status = _rate_facts(verdict.get("facts"), facts, validate_fact)
-    issues, claim_errors, claims_status = _rate_claims(verdict.get("record_claim_issues"), "record_id", records, facts)
-    attempts = [{"stage": "bulk", "judge_error": error, "facts_status": facts_status, "claims_status": claims_status,
-                 "errors": {"facts": rating_errors, "claims": claim_errors}}]
-    facts_judge_error = claims_judge_error = error
+    attempts = []
+    if prior is None:
+        verdict, error = _judge(RECORD_PROMPT, payload, judge_chat)
+        rows, rating_errors, facts_status = _rate_facts(verdict.get("facts"), facts, validate_fact)
+        issues, claim_errors, claims_status = _rate_claims(verdict.get("record_claim_issues"), "record_id", records, facts)
+        attempts.append({"stage": "bulk", "judge_error": error, "facts_status": facts_status,
+                         "claims_status": claims_status, "errors": {"facts": rating_errors, "claims": claim_errors},
+                         "response": dict(verdict)})
+    else:
+        original_capture = prior_capture if prior_capture is not None else capture
+        _verify_capture(original_capture, hashes)
+        expected = {"schema": RECORD_SCHEMA, **hashes, "record_sha256": _digest(record),
+                    "capture_sha256": original_capture["capture_sha256"]}
+        if any(prior.get(key) != value for key, value in expected.items()):
+            raise ValueError("已保存终稿评分与冻结对话、终稿或原采集评分不符。")
+        rows, rating_errors, facts_status, issues, claim_errors, claims_status = _saved_parts(
+            prior, "verified_unsupported_claims", "record_fact_rating_status", "record_claim_issue_status", eligible)
+        rating_errors = list(rating_errors)
+        before = _indexed(original_capture["fact_ratings"], "fact_id", "原采集评分")
+        for row in rows:
+            key = row["fact_id"]
+            if row["rating_status"] != "complete" or before[key].get("dialogue") == capture_rows[key].get("dialogue"):
+                continue
+            try:
+                row.update(validate_fact(row, facts[key]))
+            except DialogueScoringError as exc:
+                old = dict(row)
+                row.clear()
+                row.update(fact_id=key, field=facts[key]["field"], rating_status="failed", error=str(exc))
+                rating_errors.append({"fact_id": key, "reason": str(exc), "response_item": old})
 
-    failed_facts = {row["fact_id"]: facts[row["fact_id"]] for row in rows if row["rating_status"] != "complete"}
-    if failed_facts:
-        retry_record_ids = {key: record_ids_by_fact[key] for key in failed_facts}
+    def scoped(subset, errors):
+        retry_record_ids = {key: record_ids_by_fact[key] for key in subset}
         relevant_record_ids = {identifier for identifiers in retry_record_ids.values() for identifier in identifiers}
-        repair_payload = {
-            **payload, "requested_fact_ids": list(failed_facts),
+        return {
+            **payload, "requested_fact_ids": list(subset),
             "allowed_record_ids_by_fact": retry_record_ids,
-            "reference_facts": [fact for key, fact in facts.items() if key in failed_facts or not fact["scorable"]],
+            "reference_facts": [fact for key, fact in facts.items() if key in subset or not fact["scorable"]],
             "final_record": [item for item in payload["final_record"] if item["record_id"] in relevant_record_ids],
-            "validation_errors": [item for item in rating_errors if item.get("fact_id") in failed_facts],
+            "validation_errors": errors,
         }
-        repaired, facts_judge_error = _judge(RECORD_FACT_RETRY_PROMPT, repair_payload, judge_chat)
-        repaired_rows, repaired_errors, repair_status = _rate_facts(repaired.get("facts"), failed_facts, validate_fact)
-        attempts.append({"stage": "facts_retry", "judge_error": facts_judge_error, "fact_ids": list(failed_facts),
-                         "facts_status": repair_status, "errors": {"facts": repaired_errors}})
-        by_id = {row["fact_id"]: row for row in repaired_rows}
-        rows = [by_id.get(row["fact_id"], row) for row in rows]
-        rating_errors = [item for item in rating_errors if item.get("fact_id") not in failed_facts
-                         and item["reason"] != "invalid_fact_ratings"] + repaired_errors
-        facts_status = _status(sum(row["rating_status"] == "complete" for row in rows), len(rows), rating_errors)
-
-    if claims_status != "complete":
-        claim_payload = {key: value for key, value in payload.items()
-                         if key not in {"requested_fact_ids", "allowed_record_ids_by_fact"}}
-        audited, claims_judge_error = _judge(RECORD_CLAIM_RETRY_PROMPT, claim_payload, judge_chat)
-        audited_issues, audited_errors, audit_status = _rate_claims(
-            audited.get("record_claim_issues"), "record_id", records, facts,
-        )
-        attempts.append({"stage": "claims_retry", "judge_error": claims_judge_error, "claims_status": audit_status,
-                         "errors": {"claims": audited_errors}})
-        issues += [issue for issue in audited_issues if issue not in issues]
-        claims_status = audit_status if audit_status == "complete" or not issues else "partial"
-        claim_errors = audited_errors
+    rows, rating_errors, facts_status = _recover_facts(
+        rows, rating_errors, facts, validate_fact, RECORD_FACT_RETRY_PROMPT, scoped, judge_chat, attempts)
+    issues, claim_errors, claims_status = _recover_claims(
+        issues, claim_errors, claims_status, "record_claim_issues", "record_id", records, facts,
+        {key: value for key, value in payload.items() if key not in {"requested_fact_ids", "allowed_record_ids_by_fact"}},
+        RECORD_CLAIM_RETRY_PROMPT, judge_chat, attempts)
 
     valid_rows = [row for row in rows if row["rating_status"] == "complete"]
     for row in valid_rows:
@@ -439,8 +539,9 @@ def score_record(case: dict, dialogue: dict, record: dict, capture: dict, judge_
         "unsupported_claims": issues if claims_status == "complete" else None,
         "verified_unsupported_claims": issues, "errors": {"facts": rating_errors, "claims": claim_errors},
         "scoring_warnings": _shared_evidence_warnings(valid_rows, "record", "record_id"),
-        "judge_error": facts_judge_error or claims_judge_error,
+        "judge_error": next((item["judge_error"] for item in reversed(attempts) if item["judge_error"]), None),
         "scoring_attempt_count": len(attempts), "scoring_attempts": attempts,
+        **({"parent_record_score_sha256": _digest(prior)} if prior else {}),
     }
 
 

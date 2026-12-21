@@ -142,6 +142,60 @@ class IndependentScoringTest(unittest.TestCase):
         self.assertEqual(result["fact_ratings"][1]["rating_status"], "failed")
         self.assertNotIn("dialogue", result["fact_ratings"][1])
 
+    def test_capture_retries_duplicate_illegal_status_and_bad_quote_without_losing_valid_fact(self):
+        rows = self.capture_verdict()["facts"]
+        bad_claim = {"kind": "unsupported", "fact_id": None, "turn_id": "T001", "quote": "医生提问"}
+        duplicate = {"facts": [rows[0], rows[1], rows[1]], "patient_claim_issues": [bad_claim]}
+        invalid = {"facts": [{**rows[1], "dialogue": {"status": "correct", "evidence": [
+            {"turn_id": "T002", "quote": "引用不存在"}]}}]}
+        judge = Mock(side_effect=[duplicate, invalid, {"facts": [rows[1]]}, {"patient_claim_issues": []}])
+
+        result = score_capture(self.case, self.dialogue, judge, judge_model="fixture")
+
+        self.assertEqual(result["correct_capture"], 1)
+        self.assertEqual(result["capture_evidence"]["F1"], rows[0]["dialogue"]["evidence"])
+        self.assertEqual(result["patient_claim_issues"], [])
+        self.assertEqual([a["stage"] for a in result["scoring_attempts"]],
+                         ["bulk", "facts_retry", "fact_retry", "claims_retry"])
+        self.assertEqual(result["scoring_attempts"][1]["errors"]["facts"][0]["response_item"], invalid["facts"][0])
+        payload = json.loads(judge.call_args_list[2].args[0][1]["content"])
+        self.assertEqual(payload["requested_fact_ids"], ["F2"])
+        with self.subTest("illegal state stays missing if unrecovered"):
+            illegal = {"facts": [rows[0], {**rows[1], "dialogue": {"status": "maybe", "evidence": []}}],
+                       "patient_claim_issues": []}
+            result = self.capture(illegal)
+            self.assertIsNone(result["capture_rate"])
+            self.assertEqual(result["fact_ratings"][1]["rating_status"], "failed")
+
+    def test_prior_capture_and_dependent_record_are_updated_without_rejudging_valid_record(self):
+        votes = self.capture_verdict()
+        prior_capture = self.capture({"facts": [votes["facts"][1]], "patient_claim_issues": []})
+        prior_record = self.score(prior_capture)
+        self.assertIsNone(prior_record["record_rate"])
+        self.assertIsNone(prior_record["fact_ratings"][0]["supported_record_status"])
+        judge = Mock(return_value={"facts": [votes["facts"][0]]})
+        revised = score_capture(self.case, self.dialogue, judge, judge_model="fixture", prior=prior_capture)
+        judge.assert_called_once()
+        self.assertEqual(revised["fact_ratings"][1], prior_capture["fact_ratings"][1])
+        no_models = Mock()
+        result = score_record(self.case, self.dialogue, self.record, revised, no_models, judge_model="fixture",
+                              prior=prior_record, prior_capture=prior_capture)
+        no_models.assert_not_called()
+        self.assertEqual(result["record_rate"], 1)
+        self.assertEqual(result["evidence_retention"], 1)
+        self.assertEqual(result["fact_ratings"][1], prior_record["fact_ratings"][1])
+        self.assertIsNone(prior_record["fact_ratings"][0]["supported_record_status"])
+
+    def test_single_record_fact_recovery_retains_verified_bulk_evidence(self):
+        expected = self.record_verdict()
+        bad = copy.deepcopy(expected)
+        bad["facts"][0]["dialogue_support"][0]["turn_id"] = "T001"
+        judge = Mock(side_effect=[bad, {"facts": [bad["facts"][0]]}, {"facts": [expected["facts"][0]]}])
+        result = score_record(self.case, self.dialogue, self.record, self.capture(), judge, judge_model="fixture")
+        self.assertEqual(result["record_rate"], 1)
+        self.assertEqual(result["fact_ratings"][1]["record"], expected["facts"][1]["record"])
+        self.assertEqual(result["scoring_attempts"][2]["fact_ids"], ["F1"])
+
     def test_fact_retry_requests_only_failed_facts_and_preserves_valid_bulk_rows(self):
         capture = self.capture()
         verdict = self.record_verdict()
@@ -190,7 +244,7 @@ class IndependentScoringTest(unittest.TestCase):
         verdict["facts"][1].pop("chart_support")
         result = self.score(self.capture(), verdict, record=record)
 
-        self.assertEqual(result["scoring_attempt_count"], 2)
+        self.assertEqual(result["scoring_attempt_count"], 4)
         self.assertEqual(result["record_fact_rating_status"], "failed")
         self.assertIn("与该记录的引用不符", result["fact_ratings"][0]["error"])
         self.assertIn("既往资料证据须为", result["fact_ratings"][1]["error"])
@@ -202,12 +256,13 @@ class IndependentScoringTest(unittest.TestCase):
         verdict = self.record_verdict()
         verdict["facts"].pop()
         verdict["record_claim_issues"] = [valid_issue, invalid_issue]
-        judge = Mock(side_effect=[verdict, OSError("fixture"), {"record_claim_issues": []}])
+        judge = Mock(side_effect=[verdict, OSError("fixture"), {"facts": []}, {"record_claim_issues": []}])
 
         result = score_record(self.case, self.dialogue, self.record, self.capture(), judge, judge_model="fixture")
 
-        self.assertEqual(judge.call_count, 3)
-        self.assertEqual([item["stage"] for item in result["scoring_attempts"]], ["bulk", "facts_retry", "claims_retry"])
+        self.assertEqual(judge.call_count, 4)
+        self.assertEqual([item["stage"] for item in result["scoring_attempts"]],
+                         ["bulk", "facts_retry", "fact_retry", "claims_retry"])
         self.assertEqual(result["scoring_attempts"][0]["claims_status"], "partial")
         self.assertEqual(result["record_fact_rating_status"], "partial")
         self.assertEqual(result["record_claim_issue_status"], "complete")
