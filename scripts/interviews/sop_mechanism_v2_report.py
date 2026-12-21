@@ -388,6 +388,10 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
                                         "sha256": key_spec["sha256"] if key_spec else None,
                                         "scored_runs": sum(row.get("key_question_coverage") is not None for row in rows)},
               "review_status": "pending_clinical_review"}
+    cohort_lines = []
+    if plan.get("cohorts"):
+        from scripts.interviews.sop_mechanism_v2_complete_report import complete_report
+        report["cohort_analysis"], cohort_lines = complete_report(out, rows, checkpoints, plan)
     _write_tables(out, rows, checkpoints, comparisons)
     _csv(out / "coverage_curve.csv",
          [{"arm": arm, **point} for arm, summary in summaries.items() for point in summary["coverage_curve"]],
@@ -532,5 +536,16 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
                      "对的实际提问规则序列不同。触发、复用和交接细目见 JSON。")
     lines.extend(["", "置信区间、配对分母、等预算曲线、逐病例数据和调试码见 JSON 及表格。"
                   "历史复评分别报告，不与新六组并作独立临床样本。", ""])
-    secure_write(out / "report.md", "\n".join(lines))
+    if plan.get("auxiliary_review"):
+        lines.extend(["", "## 原24场辅助异常复评", "",
+                      "终止合理性和信息充分性沿用有效判定。患者披露和属性引用只补评校验失败条目。"
+                      "程序进度诊断与 M3 条件可观察性单列，原问诊轨迹及 CQCR 保留。"])
+        for row in rows:
+            info = row.get("auxiliary_diagnostics", {})
+            if info.get("changes") or info.get("progress_update_reasons") or info.get("condition_observability"):
+                actions = ", ".join(change["metric"] for change in info["changes"]) or "—"
+                lines.append(f"- {row['case_id']} · {row['arm']} · 复评 {actions} · 额外调用 {info['extra_cost']['calls']} · "
+                             f"进度诊断 {info['progress_update_reasons']} · 条件风险 {len(info['condition_observability'])} · "
+                             f"终稿异常 {info['remaining_record_phase_errors']}。")
+    secure_write(out / "report.md", "\n".join([*lines, *cohort_lines]))
     return report

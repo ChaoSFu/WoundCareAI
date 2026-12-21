@@ -198,6 +198,37 @@ class MechanismV2Test(unittest.TestCase):
                 self.assertEqual(updated["attempt_errors_by_turn"]["T004"], [error])
                 self.assertEqual(updated["components"]["E001"]["intensity"], ["T004"])
 
+    def test_pilot_auxiliary_recheck_reuses_the_dialogue_and_successful_patient_rows(self):
+        from scripts.interviews.sop_mechanism_v2_pilot_review import review_scene
+        case_id = self.case["case_id"]
+        turns = [patient("T001", "您好。"), doctor("T002", "疼吗？"), patient("T003", "疼。")]
+        record = {"arm": "M1", "case_id": case_id, "dialogue": {"turns": turns, "stop_reason": "natural_finish"},
+                  "reference_facts": self.case["facts"], "capture": {"capture_rate": 1}, "doctor_record": None,
+                  "record_score": None, "phase_errors": {"record_generation": "InvalidModelOutput"},
+                  "runtime_metrics": {"model_calls_detail": []}}
+        patient_row = {"turn_id": "T001", "codes": ["ok"], "quote": None, "doctor_turn_id": None,
+                       "disclosure_rule_flags": []}
+        evaluation = {"coverage": {"cqcr": 1.0}, "behavior": {"measures": {}, "tasks": {}},
+                      "patient": {"turns": [patient_row], "validated_turns": 1, "planned_turns": 2,
+                                  "errors": {"T003": ["missing_or_duplicate_item"]}}}
+        calls = Mock(setup={"models": {"judge": "fixture"}, "endpoints": {"judge": "http://127.0.0.1:8001/v1"},
+                            "model_revision": "fixture", "timeout_seconds": 5, "max_tokens": {"record_judge": 100}},
+                     rows=[])
+        judge = Mock(return_value={"rows": [{"id": "T003", "codes": ["ok"], "quote": None}]})
+        calls.chat.side_effect = lambda role: judge if role == "patient_judge" else Mock()
+        with (patch("scripts.interviews.sop_mechanism_v2_pilot_review.generate_terminal_record",
+                    return_value=({"summary": "fixture"}, [])),
+              patch("scripts.interviews.sop_mechanism_v2_pilot_review.score_record", return_value={"record_rate": 1})):
+            reviewed = review_scene({"record": record, "evaluation": evaluation, "row": {}},
+                                    self.frozen["cases"][case_id], LABELS, calls)
+        self.assertEqual(reviewed["record"]["dialogue"], record["dialogue"])
+        self.assertEqual(reviewed["evaluation"]["coverage"], evaluation["coverage"])
+        self.assertEqual(reviewed["evaluation"]["patient"]["turns"][0], patient_row)
+        self.assertEqual(set(payload(judge.call_args.args[0])["items_to_review"]), {"T003"})
+        self.assertEqual(reviewed["evaluation"]["patient"]["validated_turns"], 2)
+        self.assertEqual(reviewed["auxiliary_diagnostics"]["new"]["record_rate"], 1)
+        self.assertIsNone(record["doctor_record"])
+
     def test_action_progress_slots_require_reasons_and_stop_after_clarification(self):
         knowledge = {"steps": [
             {"id": "s1", "kind": "collect", "prompts": {"wound.pain": "x", "wound.location": "y"}},
@@ -881,7 +912,13 @@ class MechanismV2Test(unittest.TestCase):
                 ("baseline", "v26", "intent", "protocol-regression", "attribute-regression")]
             target_file = parent / "case_evaluation_targets.json"
             cases = [case_for(case_id) for case_id in study.PILOT]
-            frozen = freeze_reference(cases, CATALOG, set(LABELS)) | PROVENANCE | CASE_SOURCE
+            remaining = [case_for(f"demo_{n:03d}_e001") for n in (1, 3, 5, 6, 8, 9, 12)]
+            all_cases = [*cases, *remaining]
+            source_links = {case["case_id"]: {"with_sop": "fixture"} for case in all_cases}
+            pilot_source = {**CASE_SOURCE, "source_checkpoint_sha256": {case["case_id"]: source_links[case["case_id"]]
+                                                                        for case in cases}}
+            full_case_source = {**CASE_SOURCE, "source_checkpoint_sha256": source_links}
+            frozen = freeze_reference(all_cases, CATALOG, set(LABELS)) | PROVENANCE | CASE_SOURCE
             write_json(target_file, frozen)
             target_sha = study.digest_file(target_file)
             args = Namespace(project_root=root, command="run", phase="pilot", out=base / "integrated",
@@ -924,7 +961,7 @@ class MechanismV2Test(unittest.TestCase):
                 "policy_code_sha256": integrated.INTENT_POLICY_SHA, "study_code_sha256": integrated.INTENT_STUDY_SHA,
             })
             parent_plan = {**baseline_plan, "phase": "pilot", "arms": list(ARMS), "coverage_protocol": ATTRIBUTE_UNION_PROTOCOL,
-                           "cases_source": {**CASE_SOURCE, "source_opening_sha256_by_case": opening_hashes},
+                           "cases_source": {**pilot_source, "source_opening_sha256_by_case": opening_hashes},
                            "provenance": {**PROVENANCE, "git_commit": integrated.INTENT_COMMIT, "working_tree_dirty": False,
                                           "code_sha256": {"sop_mechanism_v2_policy.py": integrated.INTENT_POLICY_SHA}},
                            "validated_intent_study": {"intent_study_sha256": study.digest_file(study_dir / "intent-study.json"),
@@ -990,10 +1027,16 @@ class MechanismV2Test(unittest.TestCase):
             write_json(attribute / "report.json", {**proofs[attribute], "coverage_recheck": summary})
 
             systems = {prompt_for(arm, arm == "M2-P", advisory=True, intent_planning=True): arm for arm in study.PROMPT_ARMS}
-            case_by_seed = {scene["seed"]: scene["case_id"] for scene in scenes}
+            case_by_seed = {random.Random(f"{setup['seed']}:{case['case_id']}:1").randrange(2**31): case["case_id"]
+                            for case in all_cases}
+            permit_uncertain = True
+            observed_new_seeds = set()
+            launching_full = False
 
             def model(url, name, messages, timeout, max_tokens, *, usage_observer, seed, **trace_callbacks):
                 system, data = messages[0]["content"], payload(messages)
+                if launching_full:
+                    observed_new_seeds.add(seed)
                 if system in systems:
                     arm = systems[system]
                     self.assertEqual("fields" in data, arm != "M0")
@@ -1001,7 +1044,8 @@ class MechanismV2Test(unittest.TestCase):
                     self.assertEqual("sop_progress" in data, arm == "M2-P")
                     self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
                     self.assertFalse({"targets", "reference_facts"} & data.keys())
-                    self.assertEqual(data["dialogue"][0]["text"], case_by_seed[seed])
+                    if not launching_full:
+                        self.assertEqual(data["dialogue"][0]["text"], case_by_seed[seed])
                     trace_callbacks["wire_observer"](json.dumps({"messages": messages}).encode())
                     trace_callbacks["request_observer"]({"status": "success"})
                     usage_observer({"total_tokens": 10})
@@ -1019,14 +1063,14 @@ class MechanismV2Test(unittest.TestCase):
                 if system == SINGLE_ATTRIBUTE_REVIEW:
                     self.assertNotIn("options", data)
                     attr = data["attribute"]["attribute"]
-                    if data["question"]["turn_id"] == "T018" and case_by_seed[seed] == study.PILOT[-1] and attr == "trigger":
+                    if data["question"]["turn_id"] == "T018" and case_by_seed[seed] == study.PILOT[-1] and attr == "trigger" and permit_uncertain:
                         return {"scope": "uncertain", "clause": None}
                     if attr in {"presence", "intensity"} and data["question"]["turn_id"] == "T002":
                         return {"scope": "matched", "clause": "Q1"}
                     return {"scope": "no_match", "clause": None}
                 return self._synthetic_model(url, name, messages, timeout, max_tokens, usage_observer=usage_observer, seed=seed)
 
-            with (patch.object(study, "select_cases", return_value=(cases, CASE_SOURCE)),
+            with (patch.object(study, "select_cases", side_effect=lambda *a: (all_cases, full_case_source) if a[4] else (cases, pilot_source)),
                   patch.object(study, "local_chat", side_effect=model) as provider,
                   patch.object(study, "score_capture", return_value={"capture_rate": 0, "correct_capture": 0}),
                   patch.object(study, "generate_terminal_record", return_value=({"entries": []}, [])),
@@ -1086,6 +1130,63 @@ class MechanismV2Test(unittest.TestCase):
                 self.assertEqual(limited["coverage_recovery"]["model_calls"], 1)
                 self.assertEqual(limited["coverage"]["attempt_errors_by_turn"]["T002"],
                                  ["attribute_recheck_budget_exhausted"] * 2)
+
+
+                # Save a second accepted synthetic pilot with complete core scores.
+                # An auxiliary diagnostic can still be partial in that pilot.
+                write_json(attribute / "report.json", {**proofs[attribute], "coverage_recheck": summary})
+                permit_uncertain = False
+                args.resume = False
+                args.out = base / "accepted-integrated"
+                original_audit = study.audit_disclosure
+
+                def partial_patient(*positional, **keywords):
+                    result = original_audit(*positional, **keywords)
+                    result["status"] = "partial_candidate"
+                    return result
+
+                with patch.object(study, "audit_disclosure", side_effect=partial_patient):
+                    accepted = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertTrue(all(row["cqcr"] is not None and row["patient_diagnostics_status"] == "partial_candidate"
+                                    for row in accepted["runs"]))
+                args.accepted_pilot = args.out / "report.json"
+                archive_sha = study.digest_file(args.accepted_pilot)
+                from scripts.interviews import sop_mechanism_v2_extension as extension
+                from scripts.interviews.sop_mechanism_v2_key_catalog import freeze_catalog
+                args.key_questions = base / "keys.json"
+                freeze_catalog(target_file, args.key_questions, {case["case_id"] for case in all_cases})
+                args.phase, args.out = "full", base / "full"
+                launching_full = True
+                with patch.object(extension, "verify_core", return_value={"fixture": "synthetic-core"}):
+                    full = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                    self.assertEqual(len(full["runs"]), 66)
+                    self.assertEqual(len({(row["case_id"], row["arm"], row["repeat"]) for row in full["runs"]}), 66)
+                    self.assertEqual(len(full["plan"]["reused_scenes"]), 24)
+                    self.assertEqual(observed_new_seeds, {seed for seed, case_id in case_by_seed.items()
+                                                         if case_id not in study.PILOT})
+                    self.assertEqual(study.digest_file(args.accepted_pilot), archive_sha)
+                    original = {(row["case_id"], row["arm"]): row["cqcr"] for row in accepted["runs"]}
+                    self.assertTrue(all(original[row["case_id"], row["arm"]] == row["cqcr"] for row in full["runs"]
+                                        if row["cohort"] == "pilot_retrospective"))
+                    self.assertEqual(len(full["plan"]["cohorts"]["new_prospective"]), 7)
+                    openings = json.loads((args.out / "evaluation_manifest.json").read_text())["shared_openings"]
+                    self.assertEqual(sum(row["origin"] == "reused_pilot" for row in openings), 4)
+                    self.assertTrue((args.out / "paired_metrics.csv").is_file())
+                    full_calls = provider.call_count
+                    args.resume = True
+                    self.assertEqual(study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS), full)
+                    self.assertEqual(provider.call_count, full_calls)
+                args.resume = False
+                args.accepted_pilot = None
+                args.independent_cohort_reason = "synthetic compatibility failure"
+                args.out = base / "independent"
+                with patch.object(study, "_build_scene", side_effect=OSError("before first new scene")):
+                    with self.assertRaisesRegex(OSError, "before first new scene"):
+                        study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                separate = json.loads((args.out / "experiment_plan.json").read_text())
+                self.assertEqual(sum(len(scene["order"]) for scene in separate["scenes"]), 66)
+                self.assertNotIn("reused_scenes", separate)
+                self.assertEqual(separate["independent_cohort_reason"], args.independent_cohort_reason)
 
     def test_replays_historical_checkpoints_without_changing_source_or_resimulating(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -5,6 +5,7 @@ umask 077
 mode=${1:-}
 if [[ "$mode" != start && "$mode" != resume && "$mode" != status ]]; then
   printf '用法: %s {start|resume|status} /data/code/WoundCareAI\n' "$0" >&2
+  printf '11病例扩展请使用同目录的 launch_sop_integrated_full.sh\n' >&2
   exit 2
 fi
 

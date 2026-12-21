@@ -44,9 +44,10 @@ REVIEW = {
 }
 
 
-def _review_rows(task: str, candidates: dict, payload: dict, judge, validate) -> tuple[dict, dict, list]:
-    verified, errors, discarded = {}, {}, []
-    keys = list(candidates)
+def _review_rows(task: str, candidates: dict, payload: dict, judge, validate, *,
+                 retained: dict | None = None) -> tuple[dict, dict, list]:
+    verified, errors, discarded = dict(retained or {}), {}, []
+    keys = [key for key in candidates if key not in verified]
     for offset in range(0, len(keys), 8):
         pending = set(keys[offset:offset + 8])
         for attempt in range(2):
@@ -107,7 +108,8 @@ def review_question_behavior(dialogue: dict, judge) -> tuple[dict, dict, list]:
 
 
 def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict], judge, *,
-                              question_review: tuple[dict, dict, list] | None = None) -> dict:
+                              question_review: tuple[dict, dict, list] | None = None,
+                              prior: dict | None = None) -> dict:
     if not dialogue["turns"]:
         planned = sum(len(target["components"]) for target in targets)
         return {"status": "dialogue_unavailable", "measures": {},
@@ -174,12 +176,28 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
                                        "patient_visible_finish": any(turn["role"] == "doctor" and turn["action"] == "finish"
                                                                      for turn in visible)}}, validate_termination),
              ("sufficiency", {"end": {"applicable_attributes": attributes}}, validate_sufficiency))
+    if prior is not None:
+        original_tasks = prior["tasks"]
+        question_review = ({row["turn_id"]: row for row in prior["questions"]}, original_tasks["questions"]["errors"],
+                           original_tasks["questions"]["discarded"])
     checked, errors, discarded = question_review if question_review is not None else review_question_behavior(dialogue, judge)
     output = {"questions": checked}
     diagnostics = {"questions": {"planned": len(asks), "validated": len(checked),
                                  "errors": errors, "discarded": discarded}}
     for task, items, validator in tasks:
-        checked, errors, discarded = _review_rows(task, items, payload, judge, validator)
+        if prior is not None and task != "followups":
+            if task == "handling":
+                output[task] = {key: item["reviewed_handling"] for key, item in prior["attributes"].items()
+                                if item["reviewed_handling"]}
+            else:
+                output[task] = {"end": prior[task]} if original_tasks[task]["validated"] else {}
+            diagnostics[task] = original_tasks[task]
+            continue
+        retained = None
+        if prior is not None:
+            retained = {key: {name: value for name, value in item["followup"].items() if name != "fulfillment"}
+                        for key, item in prior["attributes"].items() if item["followup"]}
+        checked, errors, discarded = _review_rows(task, items, payload, judge, validator, retained=retained)
         output[task] = checked
         diagnostics[task] = {"planned": len(items), "validated": len(checked), "errors": errors, "discarded": discarded}
     opportunities = {}
@@ -205,7 +223,15 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
     # No later question is deterministic non-fulfillment. For every other
     # opportunity review fulfillment separately; failed linkage cannot erase it.
     remaining = {key: item for key, item in opportunities.items() if item["subsequent_doctor_turn_ids"]}
-    fulfilled, errors, discarded = _review_rows("fulfillment", remaining, payload, judge, validate_fulfillment)
+    retained = None
+    if prior is not None:
+        retained = {}
+        for key in remaining:
+            previous = prior["attributes"][key]["followup"].get("fulfillment")
+            previous_errors = original_tasks["fulfillment"]["errors"]
+            if previous and (previous["grade"] != "uncertain" or key not in previous_errors):
+                retained[key] = previous
+    fulfilled, errors, discarded = _review_rows("fulfillment", remaining, payload, judge, validate_fulfillment, retained=retained)
     for key in opportunities.keys() - remaining.keys():
         fulfilled[key] = {"grade": "unfulfilled", "doctor_turn_id": None}
     diagnostics["fulfillment"] = {"planned": len(opportunities), "validated": len(fulfilled),
@@ -267,7 +293,7 @@ def audit_behavior_attributes(dialogue: dict, coverage: dict, targets: list[dict
     return _apply_termination_status(result, dialogue)
 
 
-def audit_disclosure(dialogue: dict, facts: list[dict], judge) -> dict:
+def audit_disclosure(dialogue: dict, facts: list[dict], judge, *, prior: dict | None = None) -> dict:
     visible = _visible(dialogue)
     public = {turn["turn_id"]: turn for turn in visible if turn["role"] == "patient"}
     if not public:
@@ -307,8 +333,9 @@ def audit_disclosure(dialogue: dict, facts: list[dict], judge) -> dict:
         return {"turn_id": key, "codes": final, "quote": quote,
                 "doctor_turn_id": nearby_questions[key], "disclosure_rule_flags": flags}
 
+    retained = None if prior is None else {row["turn_id"]: row for row in prior["turns"] if row["turn_id"] in public}
     checked, errors, discarded = _review_rows("patient", public, {"dialogue": visible, "reference_facts": profile,
-                                                                   "declared_disclosures": declared}, judge, validate)
+                                                                   "declared_disclosures": declared}, judge, validate, retained=retained)
     return {"protocol": PATIENT_PROTOCOL, "status": "automatic_candidate" if len(checked) == len(public) else "partial_candidate",
             "turns": list(checked.values()), "planned_turns": len(public), "validated_turns": len(checked),
             "code_counts": dict(Counter(code for key in public

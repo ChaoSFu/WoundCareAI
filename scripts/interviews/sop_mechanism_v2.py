@@ -780,9 +780,11 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         if frozen["target_sha256"] != _digest(frozen["targets"]):
             raise ValueError("病例目标被改动。")
     key_cases, key_spec_sha = {}, None
+    key_evidence = None
     if getattr(args, "key_questions", None) is not None:
         spec, key_spec_sha = read_frozen(args.key_questions)
         key_cases = validate_key_questions(spec, targets, targets_sha)
+        key_evidence = spec
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
     doctor_guidance, expression_provenance, intent_provenance, integrated_source = None, None, None, None
@@ -790,8 +792,8 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
     integrated_evidence = [getattr(args, name, None) for name in
                            ("protocol_source", "protocol_regression", "attribute_regression")]
     if mechanism == INTEGRATED_REVISION:
-        if historical or args.phase != "pilot" or intent_study is None or args.reuse_openings is None or None in integrated_evidence:
-            raise ValueError("集成版须提供原试跑、两个定点回归、意图对照及冻结开场，只支持四病例试跑。")
+        if historical or args.phase not in {"pilot", "full"} or intent_study is None or args.reuse_openings is None or None in integrated_evidence:
+            raise ValueError("集成版须提供原试跑、两个定点回归、意图对照及冻结开场。")
         from scripts.interviews.sop_mechanism_v2_integrated import validate_integrated_promotion
         for origin in (intent_study, args.reuse_openings, *integrated_evidence):
             _destination(out, origin, args.project_root)
@@ -814,6 +816,13 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
     checkpoints, by_id = {}, {}
     reused = {}
     reused_openings = {}
+    integrated_full = mechanism == INTEGRATED_REVISION and args.phase == "full"
+    independent_reason = getattr(args, "independent_cohort_reason", None)
+    if independent_reason is not None and (not integrated_full or not independent_reason.strip()
+                                           or getattr(args, "pilot_auxiliary", None) is not None):
+        raise ValueError("独立66场须记录兼容性原因，且不能复用辅助评分副本。")
+    prior_scenes = {}
+    bundle = None
     case_source = {}
     if historical:
         phase = "historical-rescore"
@@ -843,8 +852,46 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                            "order": _order(setup["seed"], index, 1, ARMS),
                            "seed": random.Random(f"{setup['seed']}:{case_id}:1").randrange(2**31)})
         arms = list(ARMS)
-        if getattr(args, "reuse_openings", None) is not None:
+        if integrated_full:
+            from scripts.interviews.sop_mechanism_v2_extension import pilot_bundle, reviewed_overlay
+            from scripts.interviews.sop_mechanism_v2_key_catalog import validate_frozen_catalog
+            if key_evidence is None or args.accepted_pilot is None and independent_reason is None:
+                raise ValueError("集成完整试跑须提供冻结关键问题目录及已验收 pilot，或明确登记独立运行原因。")
+            validate_frozen_catalog(key_evidence, set(by_id))
+            predecessor, admission = integrated_source
+            if independent_reason is None:
+                pilot_dir = args.accepted_pilot.parent
+                _destination(out, pilot_dir, args.project_root)
+                bundle = pilot_bundle(pilot_dir, targets, targets_sha, setup)
+                if (bundle["plan"]["validated_integrated_repairs"] != admission
+                        or bundle["plan"]["validated_intent_study"] != intent_provenance):
+                    raise ValueError("完整试跑的已验收定点修复来源不一致。")
+            originals = {item["case_id"]: item for item in (bundle["plan"] if bundle else predecessor)["scenes"]}
+            predecessor_openings = _reuse_openings(args.reuse_openings, setup, targets_sha, list(originals.values()))
+            if (list(originals.values()) != predecessor["scenes"]
+                    or bundle is not None and any(bundle["plan"]["cases_source"].get(key) != value
+                                                  for key, value in predecessor["cases_source"].items())
+                    or any(case_source["source_checkpoint_sha256"].get(case) != hashes for case, hashes in
+                           predecessor["cases_source"]["source_checkpoint_sha256"].items())
+                    or bundle is not None and any(item["opening"] != bundle["openings"][key]["opening"]
+                                                  for key, item in predecessor_openings.items())):
+                raise ValueError("集成试跑的病例、历史开场或配对配置不一致。")
+            for scene in scenes:
+                origin = originals.get(scene["case_id"])
+                if origin:
+                    if any(scene[key] != origin[key] for key in ("seed", "repeat", "group")):
+                        raise ValueError("已验收病例种子或分组改变。")
+                    scene["order"] = origin["order"]
+                    scene["original_case_number"] = origin["case"]
+            reused_openings = bundle["openings"] if bundle else predecessor_openings
+            prior_scenes = bundle["scenes"] if bundle else {}
+            auxiliary = getattr(args, "pilot_auxiliary", None)
+            if auxiliary is not None:
+                _destination(out, auxiliary, args.project_root)
+                prior_scenes = reviewed_overlay(auxiliary, bundle, key_spec_sha)
+        elif getattr(args, "reuse_openings", None) is not None:
             reused_openings = _reuse_openings(args.reuse_openings, setup, targets_sha, scenes)
+        if reused_openings:
             case_source["source_opening_sha256_by_case"] = {
                 f"{case}:{repeat}": record["source_opening_sha256"] for (case, repeat), record in reused_openings.items()}
     plan = {"schema": SCHEMA, "phase": phase, "setup": setup, "provenance": {**provenance, **_provenance()},
@@ -859,10 +906,12 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         plan["validated_intent_study"] = intent_provenance
     if key_spec_sha is not None:
         plan["key_questions"] = {"sha256": key_spec_sha, "cases": key_cases}
+        if key_evidence.get("review_status"):
+            plan["key_questions"]["review_status"] = key_evidence["review_status"]
     if integrated_source is not None:
         predecessor, admission = integrated_source
-        if (set(by_id) != set(PILOT) or any(predecessor.get(key) != plan.get(key)
-                                           for key in ("scenes", "arms", "cases_source", "key_questions"))):
+        if not integrated_full and (set(by_id) != set(PILOT) or any(predecessor.get(key) != plan.get(key)
+                                                                    for key in ("scenes", "arms", "cases_source", "key_questions"))):
             raise ValueError("集成试跑须复用原四病例清单、开场、组别、运行顺序和独立关键问题。")
         plan["validated_integrated_repairs"] = admission
         plan["coverage_recovery"] = {"method": "attribute_bound_v1", "max_model_calls_per_scene": ATTRIBUTE_RECOVERY_LIMIT,
@@ -873,9 +922,21 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                                             "weighted-components-and-independent-repeat/v4" if mechanism == MECHANISM_REVISION
                                             else "weighted-components-and-observed-prefix/v3"))
     if phase == "full":
-        if args.accepted_pilot is None:
+        if args.accepted_pilot is None and independent_reason is None:
             raise ValueError("完整实验需要 --accepted-pilot。")
-        plan["accepted_pilot_sha256"] = _check_pilot(args.accepted_pilot, plan)
+        if independent_reason is not None:
+            plan["independent_cohort_reason"] = independent_reason.strip()
+            plan["cohorts"] = {"pilot_cases_new_dialogues": sorted(PILOT), "new_prospective": sorted(set(by_id) - set(PILOT))}
+        elif bundle is None:
+            plan["accepted_pilot_sha256"] = _check_pilot(args.accepted_pilot, plan)
+        else:
+            plan["accepted_pilot_sha256"] = bundle["report_sha256"]
+            plan["reused_core_sha256"] = bundle["core_sha256"]
+            plan["source_pilot_reference_ledger_sha256"] = bundle["ledger_sha256"]
+            plan["cohorts"] = {"pilot_retrospective": sorted(PILOT), "new_prospective": sorted(set(by_id) - set(PILOT))}
+            plan["reused_scenes"] = {":".join((case, arm, str(repeat))): {name: entry[name] for name in
+                                      ("review_sha256", "evaluation_sha256", "auxiliary_sha256") if name in entry}
+                                     for (case, arm, repeat), entry in prior_scenes.items()}
     atomic_catalog = build_frozen_field_catalog(source, provenance)
     rows, processed = [], {}
     planfile = out / "experiment_plan.json"
@@ -909,13 +970,18 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                 shared, opening_sha = _checkpoint(out / "openings" / f"{prefix}.json",
                                                     {"plan_sha256": plan_sha, "case_id": case_id, "seed": seed}, generate_opening)
                 shared_openings.append({"case_id": case_id, "opening_sha256": opening_sha, "calls": shared["calls"],
+                                        **({"origin": "reused_pilot" if (case_id, scene["repeat"]) in reused_openings
+                                            else "new_shared"} if integrated_full else {}),
                                         "source_opening_sha256": shared.get("source_opening_sha256")})
             for arm in scene["order"]:
                 key = f"{prefix}-{arm}"
+                prior = prior_scenes.get((case_id, arm, scene["repeat"]))
                 if historical:
                     record, source_sha = checkpoints[key]
                 else:
                     def generate_scene():
+                        if prior is not None:
+                            return prior["record"]
                         if "opening" in shared:
                             return _build_scene(by_id[case_id], arm, shared["opening"], mapping, labels,
                                                 Calls(setup, seed), frozen["targets"], atomic_catalog,
@@ -930,10 +996,16 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                 evaluation, _ = _checkpoint(
                     out / "evaluation" / f"{key}.json",
                     {"source_sha256": source_sha, "plan_sha256": plan_sha, "target_sha256": frozen["target_sha256"]},
-                    lambda: _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
+                    lambda: prior["evaluation"] if prior is not None else
+                    _evaluate_scene(record, frozen, atomic_catalog, Calls(setup, seed), reused.get(key)),
                 )
                 row = _shape_row(record, scene, arm, key, frozen, evaluation, key_cases.get(case_id))
                 row["execution_summary"] = _execution_summary(record, mapping, evaluation)
+                if integrated_full:
+                    row["cohort"] = ("pilot_retrospective" if prior is not None else "pilot_cases_new_dialogues"
+                                     if independent_reason is not None and case_id in PILOT else "new_prospective")
+                    if prior is not None and "auxiliary_diagnostics" in prior:
+                        row["auxiliary_diagnostics"] = prior["auxiliary_diagnostics"]
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
                 rows.append(row)
                 detail = ""
@@ -967,6 +1039,8 @@ def main() -> None:
     replay.add_argument("--reuse-evaluation", type=Path, help="复用已核对的患者和行为诊断，重评全部历史 CQCR。")
     run.add_argument("--phase", choices=("pilot", "full"), required=True)
     run.add_argument("--accepted-pilot", type=Path)
+    run.add_argument("--pilot-auxiliary", type=Path, help="只读的原24场辅助复评副本。")
+    run.add_argument("--independent-cohort-reason", help="原24场不可兼容时登记原因，独立生成66场。")
     run.add_argument("--expression-study", type=Path, help="已通过表达筛选及 M1 端到端验收的目录。")
     run.add_argument("--intent-study", type=Path, help="已通过冻结前缀开发验收的单次意图规划对照目录。")
     run.add_argument("--protocol-source", type=Path, help="集成版原 controlled-v2.6-intent 四病例试跑目录。")

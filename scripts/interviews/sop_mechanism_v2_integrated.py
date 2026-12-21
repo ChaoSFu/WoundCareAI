@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Admit and run the four-case integrated pilot from immutable v2.6 evidence."""
+"""Run the integrated pilot or its verified 11-case extension."""
 
 from __future__ import annotations
 
@@ -147,8 +147,10 @@ def main() -> None:
     for name in ("project-root", "comparison-dir", "original-run-dir", "protocol-source", "intent-study",
                  "protocol-regression", "attribute-regression", "out"):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    for name in ("case-packet", "key-questions", "reuse-openings"):
+    for name in ("case-packet", "key-questions", "reuse-openings", "accepted-pilot", "pilot-auxiliary"):
         parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--phase", choices=("pilot", "full"), default="pilot")
+    parser.add_argument("--independent-cohort-reason")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     try:
@@ -157,7 +159,7 @@ def main() -> None:
         endpoints = set(setup["endpoints"].values())
         if len(endpoints) != 1:
             raise ValueError("原试跑应使用同一个本机模型服务。")
-        args.command, args.phase, args.mechanism_revision = "run", "pilot", INTEGRATED_REVISION
+        args.command, args.mechanism_revision = "run", INTEGRATED_REVISION
         args.model_revision, args.timeout = setup["model_revision"], setup["timeout_seconds"]
         args.max_questions, args.llm_base_url = setup["max_questions"], next(iter(endpoints))
         for role in ("doctor", "patient", "judge"):
@@ -170,7 +172,7 @@ def main() -> None:
         execute(args, source, mapping, provenance, labels)
         print(args.out / "report.md")
     except PHASE_ERRORS as exc:
-        parser.exit(1, f"集成四病例六组试跑失败 · {exc}\n")
+        parser.exit(1, f"集成六组开发试跑失败 · {exc}\n")
 
 
 if __name__ == "__main__":

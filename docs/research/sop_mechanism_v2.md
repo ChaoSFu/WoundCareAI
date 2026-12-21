@@ -197,6 +197,41 @@ bash /data/code/WoundCareAI-v261-integrated/scripts/interviews/launch_sop_integr
 输出目录为 `data/processed/interviews/sop_evaluation/controlled-v2.6.1-integrated/pilot-4x6`。24 场处理完成后，`report.md` 和 `report.json` 提供六组对比、逐病例结果、统计分母及剩余失败。研判明细和失败记录随逐场检查点落盘，患者对话及原始模型请求保存在受控服务器。
 
 
+## 集成版扩展到11病例六组
+
+沿用 `controlled-v2.6.1-integrated` 和 `doctor-question-coverage/attribute-union-v6`。原 24 场必须有通过哈希校验的计划、开场、参照、问诊和评分，并且 24 场 CQCR 均有分。完整试跑比较冻结设置、注册病例、源定点回归证据和核心代码指纹。报告、启动器及辅助复评代码分别记录。辅助诊断的 partial 状态和缺分单列。
+
+P0 使用原冻结问诊。失败终稿只重新生成并评审该终稿。M1 患者诊断只补评失败回复，必要追问保留已验证的触发与履行并仅补评失败条目。原批次未保存终稿生成的原始模型输出时标明缺失，重试解析输出保存在私有检查点。M2-P 进度诊断、M3 条件可观察性及低合理结束率报告为原轨迹或诊断现象，保留对应的失败码。
+
+评分目录先冻结再启动新增问诊。按冻结病例适用目标选择至多两个不同临床主题，每个案例记录对象、时间范围、评分属性和临床依据。独立依据见 Wound Bed Preparation 2021、Queensland Health 慢性伤口评估路径及 Open RN《Wound Care》。候选表 `key_question_clinical_review.csv` 供医护审核。原四病例为回顾性评价，新增七病例为开跑前冻结的探索性评价。
+
+### P0 复评、后台运行和续跑
+
+```bash
+repo=/data/code/WoundCareAI
+code=/data/code/WoundCareAI-v261-extension
+git -C "$repo" fetch origin codex/wound-sop-research-v2
+git -C "$repo" worktree add --detach "$code" FETCH_HEAD
+
+# 只运行 P0
+bash "$code/scripts/interviews/launch_sop_integrated_full.sh" p0 "$repo"
+
+# 直接运行完整流程时，start 会先补齐 P0 检查点，再启动新增42场
+bash "$code/scripts/interviews/launch_sop_integrated_full.sh" start "$repo"
+```
+
+`status` 查看检查点和日志。用同一工作树和 `resume` 恢复中断的后台任务。
+
+```bash
+bash /data/code/WoundCareAI-v261-extension/scripts/interviews/launch_sop_integrated_full.sh status /data/code/WoundCareAI
+bash /data/code/WoundCareAI-v261-extension/scripts/interviews/launch_sop_integrated_full.sh resume /data/code/WoundCareAI
+```
+
+目录 `controlled-v2.6.1-integrated-extension` 保存冻结目录、`pilot-auxiliary-review/report.md`、`full-11x6/report.md`、`job.log` 和逐场检查点。若核心校验失败，日志会给出原因。可使用启动器的 `independent` 模式并把具体原因作为第三个参数，在 `independent-11x6` 独立运行66场；仍使用同一原计划、冻结病例、开场、模型设置和定点回归证据。
+
+CQCR 先计算每个目标内部属性加权比例，再对病例目标平均。宏平均给每个病例相同权重，微平均保留真实有效分母。例如两个病例分别覆盖 1/2 和 1/4 个目标分，宏平均 37.5%，微平均 2/6 即 33.3%。必要追问分母为已核实机会，另列待核机会。终稿正确留存以正确采集事实为分母。提前正常结束的等预算曲线延用已观测终点。逐指标有效病例、缺失、待核、分子、分母和配对胜平负写入 CSV。
+
+
 ## controlled-v2.4 自主问诊试跑
 
 六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。
