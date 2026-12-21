@@ -53,7 +53,9 @@ REVIEW_GATED_REVISION = "controlled-v2.3"
 MECHANISM_REVISION = "controlled-v2.4"
 P0_REVISION = "controlled-v2.5-p0"
 INTENT_REVISION = "controlled-v2.6-intent"
-ATTRIBUTE_UNION_REVISIONS = (P0_REVISION, INTENT_REVISION)
+INTEGRATED_REVISION = "controlled-v2.6.1-integrated"
+INTENT_REVISIONS = (INTENT_REVISION, INTEGRATED_REVISION)
+ATTRIBUTE_UNION_REVISIONS = (P0_REVISION, *INTENT_REVISIONS)
 AUTONOMOUS_REVISIONS = (MECHANISM_REVISION, *ATTRIBUTE_UNION_REVISIONS)
 CONTROLLED_REVISIONS = (REVIEW_GATED_REVISION, *AUTONOMOUS_REVISIONS)
 DEFAULT_QUESTION_BUDGET = 32
@@ -147,9 +149,12 @@ def grounded_intent(raw: dict, text: str, action: str) -> tuple[str | None, str]
     return intent, "literal_question_span"
 
 
-def project_intent_doctor_action(raw: dict, diagnostic: dict) -> dict:
+def project_intent_doctor_action(raw: dict, diagnostic: dict, *, progress_metadata: bool = False) -> dict:
     """Keep optional model metadata outside the patient-facing action validator."""
-    diagnostic["ignored_doctor_metadata_count"] = len(raw.keys() - {"action", "text", "intent"})
+    expected = {"action", "text", "intent"}
+    if progress_metadata:
+        expected.update(("action_id", "finish_reason", "dispositions"))
+    diagnostic["ignored_doctor_metadata_count"] = len(raw.keys() - expected)
     return {key: raw[key] for key in ("action", "text") if key in raw}
 
 
@@ -440,7 +445,8 @@ def run_policy(arm: str, fields: dict, knowledge: dict, chart: list[dict], openi
         return run_autonomous(arm, fields, knowledge, chart, opening, doctor, patient, max_questions=max_questions,
                               corrections=corrections, progress_judge=progress_judge,
                               normalize_finish=mechanism_revision in ATTRIBUTE_UNION_REVISIONS,
-                              intent_planning=mechanism_revision == INTENT_REVISION, doctor_guidance=doctor_guidance)
+                              intent_planning=mechanism_revision in INTENT_REVISIONS, doctor_guidance=doctor_guidance,
+                              project_intent_action=mechanism_revision == INTEGRATED_REVISION)
     controlled = mechanism_revision == REVIEW_GATED_REVISION
     progress = (ActionProgress(knowledge) if controlled else StepProgress(knowledge)) if arm == "M2-P" else None
     guard = RepeatGuard(repeat_judge)
@@ -698,12 +704,12 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
             try:
                 raw = doctor(_messages(system, payload))
                 candidate = raw
-                if progress is not None and isinstance(raw, dict):
-                    candidate = {name: raw.get(name) for name in ("action", "text")}
-                elif intent_planning and isinstance(raw, dict):
-                    if project_intent_action:
-                        candidate = project_intent_doctor_action(raw, outcome)
-                    else:
+                if isinstance(raw, dict):
+                    if intent_planning and project_intent_action:
+                        candidate = project_intent_doctor_action(raw, outcome, progress_metadata=progress is not None)
+                    elif progress is not None:
+                        candidate = {name: raw.get(name) for name in ("action", "text")}
+                    elif intent_planning:
                         candidate = {key: value for key, value in raw.items() if key != "intent"}
                 action, text = (normalize_doctor_action(candidate, outcome) if normalize_finish else
                                 _doctor_action(candidate, []))

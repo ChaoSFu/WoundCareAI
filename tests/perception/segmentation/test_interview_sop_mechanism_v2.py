@@ -1,6 +1,7 @@
 """Synthetic checks for the six-arm run, independent CQCR and state replay."""
 
 import json
+import random
 import tempfile
 import unittest
 from argparse import Namespace
@@ -865,6 +866,226 @@ class MechanismV2Test(unittest.TestCase):
             args.max_questions = 0
             with self.assertRaisesRegex(ValueError, "提问预算"):
                 study._setup(args)
+
+    def test_integrated_pilot_verified_admission_runs_all_arms_and_resumes(self):
+        from scripts.interviews import sop_mechanism_v2_integrated as integrated
+        from scripts.interviews import sop_mechanism_intent_study as intent_study
+        from scripts.interviews.sop_core_study import _digest
+        from scripts.interviews.sop_mechanism_v2_coverage import ATTRIBUTE_UNION_PROTOCOL, SINGLE_ATTRIBUTE_REVIEW
+        from scripts.interviews.sop_mechanism_v2_policy import INTENT_REVISION, INTEGRATED_REVISION
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "data/processed/interviews/sop_evaluation"
+            baseline, parent, study_dir, doctor, attribute = [base / name for name in
+                ("baseline", "v26", "intent", "protocol-regression", "attribute-regression")]
+            target_file = parent / "case_evaluation_targets.json"
+            cases = [case_for(case_id) for case_id in study.PILOT]
+            frozen = freeze_reference(cases, CATALOG, set(LABELS)) | PROVENANCE | CASE_SOURCE
+            write_json(target_file, frozen)
+            target_sha = study.digest_file(target_file)
+            args = Namespace(project_root=root, command="run", phase="pilot", out=base / "integrated",
+                             mechanism_revision=INTEGRATED_REVISION, model_revision="fixture", llm_base_url="http://127.0.0.1:8001/v1",
+                             doctor_model="doctor", patient_model="patient", judge_model="judge", timeout=5, targets=target_file,
+                             case_packet=None, original_run_dir=None, resume=False, reuse_openings=baseline, intent_study=study_dir,
+                             protocol_source=parent, protocol_regression=doctor, attribute_regression=attribute)
+            setup = study._setup(args)
+            scenes = [{"case": i, "case_id": case["case_id"], "repeat": 1, "group": case["case_id"],
+                       "order": study._order(setup["seed"], i, 1, ARMS),
+                       "seed": random.Random(f"{setup['seed']}:{case['case_id']}:1").randrange(2**31)}
+                      for i, case in enumerate(cases, 1)]
+            source_setup = {**setup, "mechanism_revision": INTENT_REVISION}
+            baseline_plan = {"schema": study.SCHEMA, "scenes": scenes, "setup": source_setup, "targets_sha256": target_sha}
+            write_json(baseline / "experiment_plan.json", baseline_plan)
+            write_json(baseline / "report.json", {"fixture": "development"})
+            baseline_sha = study.digest_file(baseline / "experiment_plan.json")
+            opening_hashes = {}
+            for i, scene in enumerate(scenes, 1):
+                _, digest = study._checkpoint(
+                    baseline / "openings" / f"{i:04d}-01.json",
+                    {"plan_sha256": baseline_sha, "case_id": scene["case_id"], "seed": scene["seed"]},
+                    lambda: {"opening": {**OPENING, "text": scene["case_id"]}, "calls": []},
+                )
+                opening_hashes[f"{scene['case_id']}:1"] = digest
+            runs = [
+                {"case_id": case_id, "prefix": prefix, "repeat": repeat, "condition": condition, "actual_questions": 2,
+                 "target_count": 1, "curve": [{"cqcr": point, "bounds": [point, point]} for point in
+                                              (0, 0, 0.5 if condition == "intent" else 0)],
+                 "status": "completed", "stop_reason": "short_replay_budget"}
+                for case_id in intent_study.CASES for prefix in intent_study.PREFIXES
+                for repeat in intent_study.REPEATS for condition in intent_study.CONDITIONS]
+            pairing = intent_study.paired_results(runs)
+            write_json(study_dir / "intent-study.json", {
+                "schema": intent_study.SCHEMA, "mechanism": INTENT_REVISION,
+                "doctor_blocks": {"primary": {"runs": runs, "pairing": pairing}}, "targets_sha256": target_sha,
+                "source_sop_sha256": PROVENANCE["source_sop_sha256"],
+                "shared_knowledge_sha256": PROVENANCE["m2_m3_shared_knowledge_sha256"],
+                "pilot_report_sha256": study.digest_file(baseline / "report.json"), "setup": source_setup,
+                "policy_code_sha256": integrated.INTENT_POLICY_SHA, "study_code_sha256": integrated.INTENT_STUDY_SHA,
+            })
+            parent_plan = {**baseline_plan, "phase": "pilot", "arms": list(ARMS), "coverage_protocol": ATTRIBUTE_UNION_PROTOCOL,
+                           "cases_source": {**CASE_SOURCE, "source_opening_sha256_by_case": opening_hashes},
+                           "provenance": {**PROVENANCE, "git_commit": integrated.INTENT_COMMIT, "working_tree_dirty": False,
+                                          "code_sha256": {"sop_mechanism_v2_policy.py": integrated.INTENT_POLICY_SHA}},
+                           "validated_intent_study": {"intent_study_sha256": study.digest_file(study_dir / "intent-study.json"),
+                                                      "qualifying_cases": pairing["qualifying_cases"]}}
+            write_json(parent / "experiment_plan.json", parent_plan)
+            parent_sha = study.digest_file(parent / "experiment_plan.json")
+            proofs = {}
+            for attribute_only, path in ((False, doctor), (True, attribute)):
+                commit, script_sha, file, code_sha = integrated.PROOFS[attribute_only]
+                proof = {"schema": integrated.REGRESSION_SCHEMA, "source_plan_sha256": parent_sha, "targets_sha256": target_sha,
+                         "regression_code_sha256": script_sha, "code": {"git_commit": commit, "working_tree_dirty": False,
+                                                                      "code_sha256": {file: code_sha}}}
+                if attribute_only:
+                    proof["attribute_recheck_only"] = True
+                proofs[path] = proof
+                write_json(path / "regression-plan.json", proof)
+            doctor_summaries = []
+            for index, case in enumerate(cases, 1):
+                case_id = case["case_id"]
+                if case_id not in integrated.DOCTOR_CASES:
+                    continue
+                key = f"{index:04d}-01-M2-R"
+                visible_open = {"turn_id": "T001", "role": "patient", "action": "opening", "text": case_id, "disclosures": []}
+                action = {"action": "ask", "text": "疼吗？", "intent": "疼", "metadata": "fixture"}
+                request_path = parent / f"request-fixture-{index}.json"
+                write_json(request_path, {"fixture": True})
+                request = request_path.read_text()
+                trace = {"request_body": request, "wire": {"request_sha256": study.digest_file(request_path)}, "parsed_output": action}
+                original = {"case_id": case_id, "arm": "M2-R", "reference_facts": case["facts"],
+                            "dialogue": {"turns": [visible_open], "stop_reason": "doctor_output_unavailable", "doctor_questions": 0,
+                                         "doctor_diagnostics": [{"questions_sent": 0, "reason": "doctor_response_shape",
+                                                                 "model_output": action, "attempt": attempt} for attempt in (0, 1)]},
+                            "runtime_metrics": {"model_calls_detail": [{"role": "doctor", "private_transport": trace}] * 2}}
+                _, source_sha = study._checkpoint(parent / "review" / f"{key}.json",
+                                                  {"scene_key": key, "plan_sha256": parent_sha}, lambda: original)
+                summary = {"case_id": case_id, "passed": True, "checks": dict.fromkeys(integrated.DOCTOR_CHECKS, True)}
+                doctor_summaries.append(summary)
+                recovered = {"summary": summary, "patient_calls": [{"role": "patient", "status": "returned"}],
+                             "dialogue": {"turns": [visible_open, {"role": "doctor", "action": "ask", "text": "疼吗？"},
+                                                    {"role": "patient", "action": "reply", "text": "不知道。"}]}}
+                study._checkpoint(doctor / "private" / f"{case_id}-M2-R.json",
+                                  {**proofs[doctor], "source_review_sha256": source_sha}, lambda: recovered)
+            write_json(doctor / "report.json", {**proofs[doctor], "doctor_first_question": doctor_summaries})
+
+            index = study.PILOT.index(integrated.SCORING_CASE) + 1
+            key = f"{index:04d}-01-M2-P"
+            target = frozen["cases"][integrated.SCORING_CASE]
+            _, scene_sha = study._checkpoint(parent / "review" / f"{key}.json", {"scene_key": key, "plan_sha256": parent_sha},
+                                              lambda: {"case_id": integrated.SCORING_CASE, "arm": "M2-P",
+                                                       "reference_facts": cases[index - 1]["facts"]})
+            score = {"coverage": {"attempt_errors_by_turn": {"T018": ["unknown_component"]},
+                                  "coverage_bounds": [2 / 3, 1.0], "target_count": 1}}
+            _, score_sha = study._checkpoint(parent / "evaluation" / f"{key}.json",
+                                              {"source_sha256": scene_sha, "plan_sha256": parent_sha,
+                                               "target_sha256": target["target_sha256"]}, lambda: score)
+            summary = {"case_id": integrated.SCORING_CASE, "arm": "M2-P", "turn_id": "T018", "review_method": "attribute_bound_v1",
+                       "old_bounds": [2 / 3, 1.0], "new_cqcr": 2 / 3}
+            study._checkpoint(attribute / "private" / f"{key}-coverage.json",
+                              {**proofs[attribute], "source_evaluation_sha256": score_sha},
+                              lambda: {"summary": summary, "coverage": {"protocol": ATTRIBUTE_UNION_PROTOCOL, "cqcr": 2 / 3,
+                                      "coverage_bounds": [2 / 3, 2 / 3], "target_count": 1,
+                                      "scoring_failed_turns": [], "unknown_components": []}})
+            write_json(attribute / "report.json", {**proofs[attribute], "coverage_recheck": summary})
+
+            systems = {prompt_for(arm, arm == "M2-P", advisory=True, intent_planning=True): arm for arm in study.PROMPT_ARMS}
+            case_by_seed = {scene["seed"]: scene["case_id"] for scene in scenes}
+
+            def model(url, name, messages, timeout, max_tokens, *, usage_observer, seed, **trace_callbacks):
+                system, data = messages[0]["content"], payload(messages)
+                if system in systems:
+                    arm = systems[system]
+                    self.assertEqual("fields" in data, arm != "M0")
+                    self.assertEqual("sop" in data, arm in ("M2-R", "M2-P"))
+                    self.assertEqual("sop_progress" in data, arm == "M2-P")
+                    self.assertNotIn(PRIVATE_VALUE, messages[1]["content"])
+                    self.assertFalse({"targets", "reference_facts"} & data.keys())
+                    self.assertEqual(data["dialogue"][0]["text"], case_by_seed[seed])
+                    trace_callbacks["wire_observer"](json.dumps({"messages": messages}).encode())
+                    trace_callbacks["request_observer"]({"status": "success"})
+                    usage_observer({"total_tokens": 10})
+                    limit = 9 if arm == "M2-P" else 32 if arm == "M0" else 1
+                    count = len(data["sent_question_intents"])
+                    if count >= limit:
+                        return {"action": "finish", "text": "谢谢。", "intent": None, "extra": True}
+                    return {"action": "ask", "text": "疼吗？" if count != 8 else "疼的时候在做什么？",
+                            "intent": "问现在太阳位置", "extra": {"unused": True}}
+                if system == CONTEXT_QUESTION_JUDGE:
+                    current = data["question"]
+                    if current["turn_id"] == "T018" or current["turn_id"] == "T002":
+                        return {"matches": [{"component": "A999", "clause": "Q1", "scope": "matched"}]}
+                    return {"matches": []}
+                if system == SINGLE_ATTRIBUTE_REVIEW:
+                    self.assertNotIn("options", data)
+                    attr = data["attribute"]["attribute"]
+                    if data["question"]["turn_id"] == "T018" and case_by_seed[seed] == study.PILOT[-1] and attr == "trigger":
+                        return {"scope": "uncertain", "clause": None}
+                    if attr in {"presence", "intensity"} and data["question"]["turn_id"] == "T002":
+                        return {"scope": "matched", "clause": "Q1"}
+                    return {"scope": "no_match", "clause": None}
+                return self._synthetic_model(url, name, messages, timeout, max_tokens, usage_observer=usage_observer, seed=seed)
+
+            with (patch.object(study, "select_cases", return_value=(cases, CASE_SOURCE)),
+                  patch.object(study, "local_chat", side_effect=model) as provider,
+                  patch.object(study, "score_capture", return_value={"capture_rate": 0, "correct_capture": 0}),
+                  patch.object(study, "generate_terminal_record", return_value=({"entries": []}, [])),
+                  patch.object(study, "score_record", return_value={"record_rate": 0, "correct_record": 0})):
+                # The first review checkpoint is already written when evaluation stops.
+                with patch.object(study, "_evaluate_scene", side_effect=OSError("interrupted fixture")):
+                    with self.assertRaisesRegex(OSError, "interrupted fixture"):
+                        study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                first_review, = (args.out / "review").glob("*.json")
+                saved_sha = study.digest_file(first_review)
+                self.assertFalse((args.out / "report.json").exists())
+                args.resume = True
+                report = study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertEqual(study.digest_file(first_review), saved_sha)
+                self.assertEqual(len(report["runs"]), 24)
+                self.assertEqual(len(list((args.out / "review").glob("*.json"))), 24)
+                by_key = {(row["case_id"], row["arm"]): row for row in report["runs"]}
+                for case_id in integrated.DOCTOR_CASES:
+                    row = by_key[case_id, "M2-R"]
+                    self.assertEqual(row["stop_reason"], "natural_finish")
+                    self.assertEqual(row["questions"], 1)
+                    saved = json.loads((args.out / "review" / f"{row['scene_key']}.json").read_text())["value"]["dialogue"]
+                    self.assertEqual(saved["doctor_diagnostics"][0]["ignored_doctor_metadata_count"], 1)
+                    self.assertEqual(saved["doctor_intent_ledger"][0]["status"], "intent_not_grounded_in_question")
+                t018 = by_key["demo_004_e001", "M2-P"]
+                self.assertEqual(t018["coverage_recovery"]["initial_errors"]["T018"], ["unknown_component"] * 2)
+                self.assertEqual(t018["coverage_recovery"]["initial_bounds"], [0.0, 1.0])
+                self.assertEqual(t018["cqcr"], 2 / 3)
+                self.assertIsNone(by_key["demo_011_e001", "M2-P"]["cqcr"])
+                self.assertEqual(by_key["demo_011_e001", "M2-P"]["coverage_attempt_errors"]["T018"], ["attribute_review_uncertain"])
+                for arm in ARMS:
+                    self.assertTrue(any(row["arm"] == arm and row["coverage_recovery"]["model_calls"] for row in report["runs"]))
+                self.assertEqual(by_key["demo_004_e001", "M0"]["stop_reason"], "budget_exhaustion")
+                self.assertEqual(by_key["demo_004_e001", "M0"]["questions"], 32)
+                self.assertIn("逐场结果与剩余异常", (args.out / "report.md").read_text())
+                opening_rows = json.loads((args.out / "evaluation_manifest.json").read_text())["shared_openings"]
+                self.assertTrue(all(row["source_opening_sha256"] and not row["calls"] for row in opening_rows))
+                completed_calls = provider.call_count
+                self.assertEqual(study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS), report)
+                self.assertEqual(provider.call_count, completed_calls)
+                args.judge_model = "wrong"
+                with self.assertRaisesRegex(ValueError, "配置"):
+                    study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                args.judge_model = "judge"
+                tampered = {**proofs[attribute], "coverage_recheck": {**summary, "new_cqcr": 1}}
+                write_json(attribute / "report.json", tampered)
+                with self.assertRaisesRegex(ValueError, "T018"):
+                    study.execute(args, SOURCE, self.mapping, PROVENANCE, LABELS)
+                self.assertEqual(provider.call_count, completed_calls)
+
+                first = by_key["demo_004_e001", "M2-R"]
+                record = json.loads((args.out / "review" / f"{first['scene_key']}.json").read_text())["value"]
+                catalog = build_frozen_field_catalog(SOURCE, PROVENANCE)
+                with patch.object(study, "ATTRIBUTE_RECOVERY_LIMIT", 1):
+                    limited = study._evaluate_scene(record, target, catalog, study.Calls(setup, scenes[1]["seed"]))
+                self.assertIsNone(limited["coverage"]["cqcr"])
+                self.assertEqual(limited["coverage_recovery"]["model_calls"], 1)
+                self.assertEqual(limited["coverage"]["attempt_errors_by_turn"]["T002"],
+                                 ["attribute_recheck_budget_exhausted"] * 2)
 
     def test_replays_historical_checkpoints_without_changing_source_or_resimulating(self):
         with tempfile.TemporaryDirectory() as directory:

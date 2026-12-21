@@ -429,6 +429,13 @@ def write_reports(out: Path, report: dict) -> None:
 
 
 def validate_promotion(directory: Path, pilot: Path, setup: dict, targets_sha: str, provenance: dict) -> dict:
+    return _validate_promotion(directory, pilot, setup, targets_sha, provenance,
+                               policy_sha=digest_file(Path(__file__).with_name("sop_mechanism_v2_policy.py")),
+                               study_code_sha=digest_file(Path(__file__)))
+
+
+def _validate_promotion(directory: Path, pilot: Path, setup: dict, targets_sha: str, provenance: dict, *,
+                        policy_sha: str, study_code_sha: str) -> dict:
     report, sha = read_frozen(directory / "intent-study.json")
     block = report["doctor_blocks"]["primary"]
     recomputed = paired_results(block["runs"])
@@ -438,8 +445,7 @@ def validate_promotion(directory: Path, pilot: Path, setup: dict, targets_sha: s
             or report["shared_knowledge_sha256"] != provenance["m2_m3_shared_knowledge_sha256"]
             or report["pilot_report_sha256"] != digest_file(pilot / "report.json")
             or any(report["setup"][key] != setup[key] for key in SHARED_SETUP)
-            or report["policy_code_sha256"] != digest_file(Path(__file__).with_name("sop_mechanism_v2_policy.py"))
-            or report["study_code_sha256"] != digest_file(Path(__file__))):
+            or report["policy_code_sha256"] != policy_sha or report["study_code_sha256"] != study_code_sha):
         raise ValueError("冻结前缀晋级条件未通过，或评价目标、模型配置、源 SOP、开场来源或代码与开发对照不符。")
     return {"intent_study_sha256": sha, "qualifying_cases": recomputed["qualifying_cases"]}
 

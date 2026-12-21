@@ -401,7 +401,8 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
              "覆盖率以预冻结的病例适用目标为分母。各字段内部属性权重归一。",
              ("医生问句评分允许此前可见患者话轮用于指代消歧，患者披露另行审核。缺分保留为空。"
               if plan["setup"].get("mechanism_revision") in {
-                  "controlled-v2.1", "controlled-v2.2", "controlled-v2.3", "controlled-v2.4", "controlled-v2.5-p0"}
+                  "controlled-v2.1", "controlled-v2.2", "controlled-v2.3", "controlled-v2.4", "controlled-v2.5-p0",
+                  "controlled-v2.6-intent", "controlled-v2.6.1-integrated"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              ""]
     metrics = (
@@ -457,6 +458,28 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
                  "未通过校验的问题在逐问表中附诊断码。")
     for reason, count in sorted(failed.items()):
         lines.append(f"- {reason} · {count} 问")
+    if "validated_integrated_repairs" in plan:
+        lines.extend(["", "## 逐场结果与剩余异常", "",
+                      "| 病例 | 组别 | 终止原因 | 问句 | CQCR | 前缀或待核区间 | 单属性复评调用 | 剩余异常 |",
+                      "| --- | --- | --- | ---: | ---: | --- | ---: | --- |"])
+        for row in rows:
+            reasons = [f"{turn} / {'、'.join(row['coverage_attempt_errors'][turn])}"
+                       for turn in row["scoring_failed_turns"]]
+            reasons.extend(f"{phase} / {error}" for phase, error in sorted(row["phase_errors"].items()))
+            if row["status"] == "failed":
+                record = checkpoints[row["scene_key"]]
+                dialogue = record["dialogue"]
+                codes = [item["reason"] for item in dialogue.get("doctor_diagnostics", [])
+                         if item["questions_sent"] == dialogue["doctor_questions"] and item["status"] != "accepted"]
+                reasons.append(" / ".join([row["failure_stage"] or "未知阶段", *codes]))
+            estimate = "—" if row["cqcr"] is None else f"{row['cqcr']:.1%}"
+            bounds = "—"
+            if row["cqcr"] is None and row["prefix_cqcr_bounds"] is not None:
+                bounds = " 至 ".join(f"{point:.1%}" for point in row["prefix_cqcr_bounds"])
+            recovery = row["coverage_recovery"] or {}
+            lines.append(f"| {row['case_id']} | {row['arm']} | {row['stop_reason']} | "
+                         f"{row['questions'] if row['questions'] is not None else '—'} | {estimate} | {bounds} | "
+                         f"{recovery.get('model_calls', 0)} | {'、'.join(reasons) or '—'} |")
     lines.extend(["", "## 阶段成本与重复判定", "",
                   "| 组别 | 问诊调用 / token / 秒 | 终稿生成调用 / token / 秒 | 终点评审调用 / token / 秒 | 独立评价调用 / token / 秒 | 问诊墙钟秒 / 独立评价墙钟秒 |",
                   "| --- | --- | --- | --- | --- | --- |"])

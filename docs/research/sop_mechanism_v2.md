@@ -163,6 +163,40 @@ cat "$out/report.md"
 两场首问定点回归通过后，可在同一命令加上 `--attribute-recheck-only` 并指定新输出目录，单独复评 T018。原批量重试仍留有待核属性时，每次只评一个属性，由程序绑定属性编号。有效的问句片段继续按原 v5 规则计分。明确未问该属性记为未覆盖，证据引用异常或判断不确定的属性继续保留在 CQCR 区间里。该模式只调用评审模型。
 
 
+## controlled-v2.6.1-integrated 四病例六组试跑
+
+集成版沿用已登记的四个病例、六组、种子、开场、Qwen SOP、模型服务和 32 问预算。启动时核对原 v2.6 计划、意图对照、两场首问回归、T018 单属性复评及各自检查点的来源哈希。旧计划或本次续跑的配置不一致时停止启动。
+
+M0、M1、M2-R、M2-P 共用动作投影。只把 `action` 和 `text` 交给患者可见动作的校验与规范化，`intent` 继续独立核对，M2-P 处置沿用原验证。六组常规覆盖评审遇到可恢复的编号、证据片段或范围引用错误时，仅对受影响的属性补做独立评审。每场最多 32 次额外调用，每属性最多一次，继续用 v5 属性并集评分。无法评审的属性保留区间和错误码。
+
+### 在服务器后台执行
+
+先从已提交版本建立固定工作树。保留此路径供后台进程和之后的续跑共同使用。
+
+```bash
+repo=/data/code/WoundCareAI
+code=/data/code/WoundCareAI-v261-integrated
+git -C "$repo" fetch origin codex/wound-sop-research-v2
+git -C "$repo" worktree add --detach "$code" FETCH_HEAD
+bash "$code/scripts/interviews/launch_sop_integrated_pilot.sh" start "$repo"
+```
+
+启动脚本用 `nohup` 在后台运行，输入从 `/dev/null` 读取。计划、逐场问诊和评分各自写入固定路径的原子检查点。SSH 断开后可重新登录查看状态。进程因服务或主机问题停止时，从已保存的检查点续跑。
+
+```bash
+repo=/data/code/WoundCareAI
+code=/data/code/WoundCareAI-v261-integrated
+bash "$code/scripts/interviews/launch_sop_integrated_pilot.sh" status "$repo"
+tail -f "$repo/data/processed/interviews/sop_evaluation/controlled-v2.6.1-integrated/pilot.log"
+```
+
+```bash
+bash /data/code/WoundCareAI-v261-integrated/scripts/interviews/launch_sop_integrated_pilot.sh resume /data/code/WoundCareAI
+```
+
+输出目录为 `data/processed/interviews/sop_evaluation/controlled-v2.6.1-integrated/pilot-4x6`。24 场处理完成后，`report.md` 和 `report.json` 提供六组对比、逐病例结果、统计分母及剩余失败。研判明细和失败记录随逐场检查点落盘，患者对话及原始模型请求保存在受控服务器。
+
+
 ## controlled-v2.4 自主问诊试跑
 
 六组每场默认最多发出 32 个提问动作，通过 `--max-questions` 统一设置。医生模型可提前主动结束。重复问句、核对问句和冻结 SOP 中的收尾问句按实际发出的提问动作计数。固定调度完成、预算耗尽、主动结束和技术失败分别统计。前三类场次均可参与整场 CQCR，临床合理结束另外评价。

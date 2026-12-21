@@ -32,12 +32,13 @@ from scripts.interviews.sop_independent_scoring import score_capture, score_reco
 from scripts.interviews.sop_mechanism_v2_audit import audit_behavior, audit_patient, recalculate_behavior, replay_observed
 from scripts.interviews.sop_mechanism_v2_coverage import (
     ATTRIBUTE_UNION_PROTOCOL, CONTEXT_COVERAGE_PROTOCOL, COVERAGE_PROTOCOL, REFERENCE_SCHEMA, REPEAT_AUDITED_PROTOCOL,
+    CoverageOutputError,
     freeze_reference, score_key_questions, score_questions, validate_key_questions,
 )
 from scripts.interviews.sop_mechanism_v2_ledger import BRANCH_RISK_CODES, LiveAssessment, UNAVAILABLE_REPLY, evidence_dialogue
 from scripts.interviews.sop_mechanism_v2_policy import (
     ALTERNATE_RECOVERY, ARMS, AUTONOMOUS_REVISIONS, CONTROLLED_REVISIONS, DEFAULT_QUESTION_BUDGET, EARLY_RECOVERY,
-    ATTRIBUTE_UNION_REVISIONS, INTENT_REVISION, MECHANISM_REVISION, P0_REVISION, PROMPT_ARMS,
+    ATTRIBUTE_UNION_REVISIONS, INTEGRATED_REVISION, INTENT_REVISION, INTENT_REVISIONS, MECHANISM_REVISION, P0_REVISION, PROMPT_ARMS,
     REVIEW_GATED_REVISION, prompt_for, run_policy,
 )
 from scripts.interviews.sop_mechanism_v2_review import (
@@ -52,6 +53,8 @@ from src.perception.segmentation.interview_simulation_state import session_write
 SCHEMA = "wound-sop-mechanism-study/v2"
 PILOT = ("demo_002_e001", "demo_004_e001", "demo_010_e001", "demo_011_e001")
 CATALOG = ROOT / "configs/interview_evaluation_catalog_v2_candidate.json"
+ATTRIBUTE_RECOVERY_LIMIT = 32
+RECOVERABLE_COVERAGE_REFERENCES = frozenset({"unknown_component", "unknown_clause", "unknown_scope", "conflicting_scope"})
 ROLES = {
     "opening": ("patient", 900), "patient": ("patient", 900), "doctor": ("doctor", 1800),
     "extractor": ("doctor", 3000), "record": ("doctor", 1800),
@@ -308,9 +311,33 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
     if mechanism in AUTONOMOUS_REVISIONS:
         question_review = review_question_behavior(dialogue, behavior_judge)
         repeats = {key for key, item in question_review[0].items() if item["grade"] == "semantic_repeat"}
+    coverage_judge = calls.chat("coverage_judge")
     coverage = live["coverage"] if live else score_questions(
-        dialogue["turns"], targets, calls.chat("coverage_judge"), use_prior_context=controlled, repeat_turn_ids=repeats,
+        dialogue["turns"], targets, coverage_judge, use_prior_context=controlled, repeat_turn_ids=repeats,
         suppress_semantic_repeats=mechanism not in ATTRIBUTE_UNION_REVISIONS)
+    coverage_recovery = None
+    if mechanism == INTEGRATED_REVISION:
+        attempts = coverage["attempt_errors_by_turn"]
+        candidates = [turn for turn in coverage["scoring_failed_turns"]
+                      if attempts[turn][-1] in RECOVERABLE_COVERAGE_REFERENCES]
+        initial = coverage
+        review_calls = 0
+
+        def bounded_attribute_review(messages):
+            nonlocal review_calls
+            if review_calls >= ATTRIBUTE_RECOVERY_LIMIT:
+                raise CoverageOutputError("attribute_recheck_budget_exhausted")
+            review_calls += 1
+            return coverage_judge(messages)
+
+        if candidates:
+            coverage = score_questions(dialogue["turns"], targets, bounded_attribute_review,
+                                       use_prior_context=True, repeat_turn_ids=repeats, suppress_semantic_repeats=False,
+                                       archived_coverage=initial, recheck_turn_ids=set(candidates), recheck_individual_attributes=True)
+        coverage_recovery = {"method": "attribute_bound_v1", "turn_ids": candidates, "model_calls": review_calls,
+                             "max_model_calls": ATTRIBUTE_RECOVERY_LIMIT, "initial_bounds": initial["coverage_bounds"],
+                             "initial_errors": {turn: attempts[turn] for turn in candidates},
+                             "remaining_failed_turn_ids": coverage["scoring_failed_turns"]}
     if reused is not None:
         prior, revision = reused
         return {**prior, "coverage": coverage,
@@ -336,6 +363,7 @@ def _evaluate_scene(record: dict, case_targets: dict, atomic_catalog: dict, call
         patient["planned_turns"] += len(unavailable)
         patient["status"] = "partial_candidate"
     return {"coverage": coverage, "behavior": behavior, "patient": patient, "observed": observed,
+            **({"coverage_recovery": coverage_recovery} if coverage_recovery is not None else {}),
             "observed_error": observed_error, "elapsed_seconds": round(monotonic() - started, 3),
             "calls": [*(live["calls"] if live else []), *calls.rows]}
 
@@ -526,6 +554,8 @@ def _shape_row(record: dict, scene: dict, arm: str, key: str, case_targets: dict
         "behavior_status": evaluation["behavior"]["status"], "patient_diagnostics_status": evaluation["patient"]["status"],
         "observed_replay_error": evaluation["observed_error"],
         "coverage_protocol": coverage["protocol"], "coverage_attempt_errors": coverage["attempt_errors_by_turn"],
+        "coverage_recovery": evaluation.get("coverage_recovery"),
+        "phase_errors": record.get("phase_errors", {}),
         "patient_response_unavailable": len(dialogue.get("patient_response_errors", [])),
         "state_extraction_review_errors": len(dialogue.get("state_extraction_errors", [])),
         "prior_cqcr": evaluation.get("prior_cqcr"),
@@ -637,7 +667,7 @@ def _load_or_start(out: Path, plan: dict, frozen: dict, *, resume: bool) -> str:
             prompt = out / f"doctor_prompt_{arm}.txt"
             mechanism = plan["setup"].get("mechanism_revision")
             system = prompt_for(arm, mechanism in CONTROLLED_REVISIONS, advisory=mechanism in AUTONOMOUS_REVISIONS,
-                                intent_planning=mechanism == INTENT_REVISION) + "\n"
+                                intent_planning=mechanism in INTENT_REVISIONS) + "\n"
             if prompt.is_file():
                 if prompt.read_text(encoding="utf-8") != system:
                     raise ValueError("保存的医生提示词与运行计划实现不符。")
@@ -755,16 +785,27 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         key_cases = validate_key_questions(spec, targets, targets_sha)
     out = _destination(args.out, getattr(args, "source", None), args.project_root)
     historical = args.command == "replay"
-    doctor_guidance, expression_provenance, intent_provenance = None, None, None
+    doctor_guidance, expression_provenance, intent_provenance, integrated_source = None, None, None, None
     intent_study = getattr(args, "intent_study", None)
+    integrated_evidence = [getattr(args, name, None) for name in
+                           ("protocol_source", "protocol_regression", "attribute_regression")]
+    if mechanism == INTEGRATED_REVISION:
+        if historical or args.phase != "pilot" or intent_study is None or args.reuse_openings is None or None in integrated_evidence:
+            raise ValueError("集成版须提供原试跑、两个定点回归、意图对照及冻结开场，只支持四病例试跑。")
+        from scripts.interviews.sop_mechanism_v2_integrated import validate_integrated_promotion
+        for origin in (intent_study, args.reuse_openings, *integrated_evidence):
+            _destination(out, origin, args.project_root)
+        integrated_source, intent_provenance = validate_integrated_promotion(args, setup, targets, targets_sha, provenance)
+    elif any(integrated_evidence):
+        raise ValueError("定点回归证据参数仅适用于集成版试跑。")
     if mechanism == INTENT_REVISION:
         if historical or args.phase != "pilot" or intent_study is None or args.reuse_openings is None:
             raise ValueError("controlled-v2.6-intent 仅用于通过冻结前缀验收并复用原开场的四病例试跑。")
         from scripts.interviews.sop_mechanism_intent_study import validate_promotion
         _destination(out, intent_study, args.project_root)
         intent_provenance = validate_promotion(intent_study, args.reuse_openings, setup, targets_sha, provenance)
-    elif intent_study is not None:
-        raise ValueError("--intent-study 仅用于 controlled-v2.6-intent。")
+    elif mechanism != INTEGRATED_REVISION and intent_study is not None:
+        raise ValueError("--intent-study 仅用于意图规划版本。")
     if getattr(args, "expression_study", None) is not None:
         if historical or args.phase != "pilot" or mechanism != P0_REVISION:
             raise ValueError("已验证表达只用于 controlled-v2.5-p0 的四病例配对。")
@@ -818,6 +859,14 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
         plan["validated_intent_study"] = intent_provenance
     if key_spec_sha is not None:
         plan["key_questions"] = {"sha256": key_spec_sha, "cases": key_cases}
+    if integrated_source is not None:
+        predecessor, admission = integrated_source
+        if (set(by_id) != set(PILOT) or any(predecessor.get(key) != plan.get(key)
+                                           for key in ("scenes", "arms", "cases_source", "key_questions"))):
+            raise ValueError("集成试跑须复用原四病例清单、开场、组别、运行顺序和独立关键问题。")
+        plan["validated_integrated_repairs"] = admission
+        plan["coverage_recovery"] = {"method": "attribute_bound_v1", "max_model_calls_per_scene": ATTRIBUTE_RECOVERY_LIMIT,
+                                     "error_codes": sorted(RECOVERABLE_COVERAGE_REFERENCES)}
     if controlled:
         plan.update(behavior_protocol=BEHAVIOR_PROTOCOL, patient_protocol=PATIENT_PROTOCOL,
                     metric_formula_version=("weighted-attribute-union/v5" if mechanism in ATTRIBUTE_UNION_REVISIONS else
@@ -887,7 +936,11 @@ def execute(args, source: dict, mapping: dict, provenance: dict, labels: dict) -
                 row["execution_summary"] = _execution_summary(record, mapping, evaluation)
                 processed[key] = {**record, "evaluation": evaluation, "targets": frozen["targets"]}
                 rows.append(row)
-                print(f"{case_id} · {arm} · {row['status']} · CQCR {row['cqcr']}", flush=True)
+                detail = ""
+                if mechanism == INTEGRATED_REVISION:
+                    total = sum(len(item["order"]) for item in scenes)
+                    detail = f"{len(rows)}/{total} · "
+                print(f"{detail}{case_id} · {arm} · {row['status']} · CQCR {row['cqcr']}", flush=True)
         write_json(out / "evaluation_manifest.json", {
             "schema": SCHEMA, "experiment_plan_sha256": plan_sha, "frozen_targets_sha256": targets_sha,
             "reference_fact_ledger_sha256": reference_ledger_sha,
@@ -916,6 +969,9 @@ def main() -> None:
     run.add_argument("--accepted-pilot", type=Path)
     run.add_argument("--expression-study", type=Path, help="已通过表达筛选及 M1 端到端验收的目录。")
     run.add_argument("--intent-study", type=Path, help="已通过冻结前缀开发验收的单次意图规划对照目录。")
+    run.add_argument("--protocol-source", type=Path, help="集成版原 controlled-v2.6-intent 四病例试跑目录。")
+    run.add_argument("--protocol-regression", type=Path, help="集成版已通过的两场首问定点回归目录。")
+    run.add_argument("--attribute-regression", type=Path, help="集成版已通过的单属性评分定点复评目录。")
     run.add_argument("--max-questions", type=int, help="六组共用每场实际提问预算，controlled-v2.4 默认 32。")
     run.add_argument("--reuse-openings", type=Path, help="复用前一轮六组试跑的同病例开场。")
     run.add_argument("--repeat-recovery", choices=(ALTERNATE_RECOVERY, EARLY_RECOVERY),
