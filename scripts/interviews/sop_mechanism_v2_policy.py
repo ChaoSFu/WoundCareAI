@@ -147,6 +147,12 @@ def grounded_intent(raw: dict, text: str, action: str) -> tuple[str | None, str]
     return intent, "literal_question_span"
 
 
+def project_intent_doctor_action(raw: dict, diagnostic: dict) -> dict:
+    """Keep optional model metadata outside the patient-facing action validator."""
+    diagnostic["ignored_doctor_metadata_count"] = len(raw.keys() - {"action", "text", "intent"})
+    return {key: raw[key] for key in ("action", "text") if key in raw}
+
+
 class StepProgress:
     """Track decisions using SOP step IDs, without extracting a clinical state."""
 
@@ -647,7 +653,7 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
                    doctor, patient, *, max_questions: int, corrections: int, progress_judge=None,
                    normalize_finish: bool = False, resume_turns: list[dict] | None = None,
                    doctor_guidance: dict | str | None = None, intent_planning: bool = False,
-                   replay_question_limit: int | None = None) -> dict:
+                   replay_question_limit: int | None = None, project_intent_action: bool = False) -> dict:
     """Send each legal doctor action once. Optional M2-P metadata never controls the dialogue."""
     progress = ActionProgress(knowledge) if arm == "M2-P" else None
     system = prompt_for(arm, bool(progress), advisory=True, intent_planning=intent_planning)
@@ -695,7 +701,10 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
                 if progress is not None and isinstance(raw, dict):
                     candidate = {name: raw.get(name) for name in ("action", "text")}
                 elif intent_planning and isinstance(raw, dict):
-                    candidate = {key: value for key, value in raw.items() if key != "intent"}
+                    if project_intent_action:
+                        candidate = project_intent_doctor_action(raw, outcome)
+                    else:
+                        candidate = {key: value for key, value in raw.items() if key != "intent"}
                 action, text = (normalize_doctor_action(candidate, outcome) if normalize_finish else
                                 _doctor_action(candidate, []))
                 if intent_planning:
@@ -711,6 +720,8 @@ def run_autonomous(arm: str, fields: dict, knowledge: dict, chart: list[dict], o
                 instruction = ("需要患者回答时提交 ask。结束时使用无需患者回答的 finish。"
                                if normalize_finish and reason == "doctor_finish_intent_ambiguous"
                                else "按本组协议提供有效的 ask 或 finish。")
+                if project_intent_action and reason in {"doctor_response_shape", "doctor_action_shape"}:
+                    instruction = "请返回 action、intent 和非空字符串 text。患者可见问句或结束陈述必须写在 text。"
                 payload["response_correction"] = {"reason": reason, "instruction": instruction}
             else:
                 diagnostics.append({"questions_sent": questions, "attempt": attempt, "status": "accepted",

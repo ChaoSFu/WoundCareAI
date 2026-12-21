@@ -147,6 +147,26 @@ class MechanismV2Test(unittest.TestCase):
             self.assertEqual(score["questions"][-1]["validated_partial_matches"][0]["scope"], "wrong_time")
             self.assertEqual(score["failure_details_by_turn"]["T004"]["affected"], [["E001", "intensity"]])
 
+    def test_targeted_union_recheck_reuses_other_turns_and_retains_valid_credit(self):
+        turns = [patient("T001", "脚上的伤口。"), doctor("T002", "这处伤口疼吗？"),
+                 patient("T003", "走路时疼。"), doctor("T004", "多疼？")]
+        earlier = {"matches": [{"component": "A001", "clause": "Q1", "scope": "matched"}]}
+        faulty = {"matches": [{"component": "A002", "clause": "Q1", "scope": "wrong_time"},
+                              {"component": "A999", "clause": "Q1", "scope": "matched"}]}
+        frozen = score_questions(turns, self.targets, Mock(side_effect=[earlier, faulty, faulty]),
+                                 use_prior_context=True, suppress_semantic_repeats=False)
+        self.assertIsNone(frozen["cqcr"])
+        self.assertEqual(frozen["scoring_failed_turns"], ["T004"])
+        assess = Mock(return_value={"matches": [{"component": "A003", "clause": "Q1", "scope": "matched"}]})
+        updated = score_questions(turns, self.targets, assess, use_prior_context=True, suppress_semantic_repeats=False,
+                                  archived_coverage=frozen, recheck_turn_ids={"T004"})
+        assess.assert_called_once()
+        self.assertEqual(payload(assess.call_args.args[0])["question"]["turn_id"], "T004")
+        self.assertEqual(set(payload(assess.call_args.args[0])["options"]), {"A001", "A003"})
+        self.assertEqual(updated["questions"][0], frozen["questions"][0])
+        self.assertEqual(updated["questions"][1]["matches"][0]["scope"], "wrong_time")
+        self.assertEqual(updated["cqcr"], 2 / 3)
+
     def test_action_progress_slots_require_reasons_and_stop_after_clarification(self):
         knowledge = {"steps": [
             {"id": "s1", "kind": "collect", "prompts": {"wound.pain": "x", "wound.location": "y"}},

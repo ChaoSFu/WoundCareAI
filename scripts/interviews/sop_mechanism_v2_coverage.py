@@ -217,14 +217,46 @@ def _score_question(question: dict, previous: list[dict], options: dict, judge,
     return None, issues, partial, affected, clauses
 
 
+def _reuse_question_score(saved: dict, archived: dict, options: dict, recheck) -> tuple:
+    turn = saved["turn_id"]
+    codes = archived["attempt_errors_by_turn"].get(turn, [])
+    failure = archived["failure_details_by_turn"].get(turn, {})
+    clauses = failure.get("evidence_clauses", {})
+    matches = saved["matches"]
+    partial = saved["validated_partial_matches"]
+    affected_pairs = {tuple(pair) for pair in failure.get("affected", [])}
+    partial_pairs = {(item["target_id"], item["component_id"]) for item in partial}
+    affected = {key for key, item in options.items() if (item["target_id"], item["component_id"]) in affected_pairs}
+    if recheck is None:
+        return matches, codes, partial, affected, clauses
+    scope = {key: options[key] for key in sorted(affected)
+             if (options[key]["target_id"], options[key]["component_id"]) not in partial_pairs}
+    if not scope:
+        return partial, [], [], set(), clauses
+    updated, new_codes, new_partial, remaining, new_clauses = recheck(scope)
+    if updated is not None:
+        return [*partial, *updated], new_codes, [], set(), new_clauses
+    return None, new_codes, [*partial, *new_partial], remaining, new_clauses
+
+
 def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_context: bool = False,
                     cache: dict | None = None, repeat_turn_ids: set[str] | None = None,
-                    suppress_semantic_repeats: bool = True) -> dict:
+                    suppress_semantic_repeats: bool = True, archived_coverage: dict | None = None,
+                    recheck_turn_ids: set[str] | None = None) -> dict:
     # Only prior visible context can disambiguate an observed question.
     questions = [{"turn_id": turn["turn_id"], "text": turn["text"]} for turn in turns
                  if turn["role"] == "doctor" and turn.get("action") == "ask"]
     weights = {target["target_id"]: {item["id"]: item["weight"] for item in target["components"]} for target in targets}
     options = _options(targets)
+    archived = {}
+    if archived_coverage is not None:
+        archived = {row["turn_id"]: row for row in archived_coverage["questions"]}
+        if (not use_prior_context or suppress_semantic_repeats or cache is not None
+                or archived_coverage["protocol"] != ATTRIBUTE_UNION_PROTOCOL
+                or archived_coverage["target_count"] != len(targets)
+                or list(archived) != [question["turn_id"] for question in questions]
+                or not recheck_turn_ids or not recheck_turn_ids <= set(archived_coverage["scoring_failed_turns"])):
+            raise ValueError("定点评分须使用同一对话、评价目标及原来缺分的话轮。")
     matched = {}
     errors = []
     issues = {}
@@ -243,7 +275,13 @@ def score_questions(turns: list[dict], targets: list[dict], judge, *, use_prior_
             turn = question["turn_id"]
             context = contexts.get(turn) if use_prior_context else None
             evidence = (question, questions[:index], context)
-            if cache is not None and turn in cache and cache[turn][0] == evidence:
+            if archived:
+                recheck = None
+                if turn in recheck_turn_ids:
+                    def recheck(scope):
+                        return _score_question(question, questions[:index], scope, judge, context)
+                outcome = _reuse_question_score(archived[turn], archived_coverage, options, recheck)
+            elif cache is not None and turn in cache and cache[turn][0] == evidence:
                 outcome = cache[turn][1]
             else:
                 outcome = _score_question(question, questions[:index], options, judge, context)

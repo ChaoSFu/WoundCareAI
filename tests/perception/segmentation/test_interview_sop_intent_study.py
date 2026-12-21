@@ -1,6 +1,7 @@
 """Regression coverage for grounded intents and paired frozen-prefix validation."""
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,11 +9,12 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from scripts.interviews import sop_mechanism_intent_study as study
+from scripts.interviews import sop_mechanism_intent_regression as regression
 from scripts.interviews.offline_sop_pipeline import LLMOutputError, PipelineError, write_json
 from scripts.interviews.sop_core_dialogue import doctor_decision_payload
 from scripts.interviews.sop_dialogue_runtime import _messages
 from scripts.interviews.sop_mechanism_v2 import ROLES
-from scripts.interviews.sop_mechanism_v2_policy import INTENT_REVISION, grounded_intent, prompt_for, run_policy
+from scripts.interviews.sop_mechanism_v2_policy import INTENT_REVISION, grounded_intent, prompt_for, run_autonomous, run_policy
 
 
 FIELDS = {"visit.purpose": "就诊目的", "wound.location": "伤口部位"}
@@ -45,6 +47,51 @@ def planned_rows():
 
 
 class IntentStudyTest(TestCase):
+    def test_protocol_projection_keeps_action_validation_and_ignores_advisory_metadata(self):
+        valid = {"action": "ask", "intent": "哪个部位", "text": "伤口在哪个部位？", "metadata": {"private": "unused"}}
+        for implementation, status in ((False, "failed"), (True, "completed")):
+            patient = Mock(return_value={"text": "不知道。"})
+            result = run_autonomous("M2-R", FIELDS, SOP, [], OPENING, Mock(return_value=valid), patient,
+                                    max_questions=32, corrections=0, normalize_finish=True, intent_planning=True,
+                                    project_intent_action=implementation, replay_question_limit=1)
+            self.assertEqual(result["status"], status)
+            self.assertEqual(patient.call_count, int(implementation))
+            if implementation:
+                self.assertEqual(result["doctor_diagnostics"][0]["ignored_doctor_metadata_count"], 1)
+                self.assertEqual(result["turns"][1]["text"], valid["text"])
+                self.assertNotIn("private", json.dumps(result["turns"]))
+        for raw in ({"action": "ask", "intent": "调查内容", "metadata": "ignored"},
+                    {**valid, "text": ""}, {**valid, "action": "unknown"}):
+            patient = Mock()
+            result = run_autonomous("M2-R", FIELDS, SOP, [], OPENING, Mock(return_value=raw), patient,
+                                    max_questions=32, corrections=0, normalize_finish=True, intent_planning=True,
+                                    project_intent_action=True, replay_question_limit=1)
+            self.assertEqual(result["stop_reason"], "doctor_output_unavailable")
+            patient.assert_not_called()
+
+    def test_real_reply_probe_uses_the_archived_first_action_and_original_prompt(self):
+        opening = HISTORY[0]
+        body = original_body()
+        payload = doctor_decision_payload("M2", FIELDS, SOP, [], [opening], 32)
+        payload["sent_question_intents"] = []
+        body["messages"] = _messages(prompt_for("M2-R", advisory=True, intent_planning=True), payload)
+        raw = {"action": "ask", "intent": "哪个部位", "text": "伤口在哪个部位？", "metadata": {}}
+        wire = json.dumps(body)
+        trace = {"request_body": wire, "parsed_output": raw, "wire": {"request_sha256": sha256(wire.encode()).hexdigest()}}
+        record = {"case_id": "case", "reference_facts": [],
+                  "runtime_metrics": {"model_calls_detail": [{"role": "doctor", "private_transport": trace} for _ in range(2)]},
+                  "dialogue": {"doctor_questions": 0, "stop_reason": "doctor_output_unavailable", "turns": [opening],
+                               "initial_chart": [], "doctor_diagnostics": [
+                                   {"questions_sent": 0, "attempt": attempt, "reason": "doctor_response_shape", "model_output": raw}
+                                   for attempt in range(2)]}}
+        actor = Mock(reply=Mock(return_value={"text": "脚踝。", "disclosures": []}))
+        with patch.object(regression, "prepare_patient", return_value=actor):
+            result = regression.doctor_regression(record, {}, 9, FIELDS, SOP)
+        self.assertTrue(result["summary"]["passed"])
+        self.assertEqual([row["new"] for row in result["summary"]["candidates"]], ["ask", "ask"])
+        actor.reply.assert_called_once()
+        self.assertEqual(result["dialogue"]["turns"][-1]["text"], "脚踝。")
+
     def test_policy_keeps_group_boundaries_and_valid_actions(self):
         for arm in ("M0", "M1", "M2-R", "M2-P"):
             with self.subTest(arm=arm):

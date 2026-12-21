@@ -135,6 +135,31 @@ cat "$out/report.md"
 
 同一版本和配置重启时使用原 `--out` 路径，已保存的检查点按哈希复用。若 P0 对应的试跑目录迁移，可通过 `--pilot` 指定其位置。第二医生模型已在授权服务器的回环 API 部署时，同时传入 `--second-doctor-model`、`--second-doctor-endpoint` 和 `--second-doctor-revision`。患者模型、评分配置和冻结前缀沿用原设置。晋级后才会生成独立的 `six-arm-pilot-command.sh`，开发命令不会启动六组回归。
 
+### 六组试跑中的首问协议和 CQCR 定点复评
+
+原试跑中，004 和 010 的 M2-R 首问及纠错输出都包含 `action`、字符串 `text` 和一个额外字段。定点回归沿用两场原始开场及医生响应，在患者可见动作校验前提取 `action` 和 `text`。其他元数据保留在受控记录，校验器仍检查动作、非空文本和结束意图。仅向原患者模拟模型实际发送已保存的首问，验证能否收到答复。原试跑与六组启动脚本沿用各自固定的代码版本。
+
+004 的 M2-P 使用原冻结对话，仅复评出现 `unknown_component` 的 T018。只把该问尚待核的属性交给复评器，保留原有有效判定和其他问句评分，再按原 v5 属性并集计算 CQCR 及区间。
+
+```bash
+(
+set -e
+repo=/data/code/WoundCareAI
+cd "$repo"
+git fetch origin codex/wound-sop-research-v2
+code="$(mktemp -d /tmp/woundcare-intent-regression.XXXXXX)"
+git worktree add --detach "$code" FETCH_HEAD
+base="$repo/data/processed/interviews/sop_evaluation"
+out="$base/intent-protocol-regression-$(date +%Y%m%d-%H%M%S)"
+/data/conda_envs/envs/wound-asr/bin/python "$code/scripts/interviews/sop_mechanism_intent_regression.py" \
+  --project-root "$repo" \
+  --pilot "$base/controlled-v2.6-intent-20261220-222026/pilot-4x6" \
+  --comparison-dir "$repo/data/processed/interviews/demo_2026_11_17_all/review/sop_comparisons/2026-12-10-03819e4a" \
+  --out "$out"
+cat "$out/report.md"
+)
+```
+
 
 ## controlled-v2.4 自主问诊试跑
 
