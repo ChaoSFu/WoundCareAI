@@ -167,6 +167,36 @@ class MechanismV2Test(unittest.TestCase):
         self.assertEqual(updated["questions"][1]["matches"][0]["scope"], "wrong_time")
         self.assertEqual(updated["cqcr"], 2 / 3)
 
+    def test_single_attribute_recheck_locks_identifiers_and_preserves_unresolved_bounds(self):
+        turns = [patient("T001", "脚上的伤口。"), doctor("T002", "这处伤口疼吗？"),
+                 patient("T003", "走路时疼。"), doctor("T004", "多疼？")]
+        earlier = {"matches": [{"component": "A001", "clause": "Q1", "scope": "matched"}]}
+        invalid = {"matches": [{"component": "A999", "clause": "Q1", "scope": "matched"}]}
+        frozen = score_questions(turns, self.targets, Mock(side_effect=[earlier, invalid, invalid]),
+                                 use_prior_context=True, suppress_semantic_repeats=False)
+        for unresolved_reply, error in (
+                ({"scope": "uncertain", "clause": None}, "attribute_review_uncertain"),
+                ({"scope": "matched", "clause": "Q9"}, "unknown_clause"),
+                ({"scope": "matched", "clause": "Q1", "component": "A999"}, "attribute_response_shape")):
+            with self.subTest(error=error):
+                review = Mock(side_effect=[{"scope": "no_match", "clause": None}, unresolved_reply,
+                                           {"scope": "matched", "clause": "Q1"}])
+                updated = score_questions(turns, self.targets, review, use_prior_context=True,
+                                          suppress_semantic_repeats=False, archived_coverage=frozen,
+                                          recheck_turn_ids={"T004"}, recheck_individual_attributes=True)
+                self.assertEqual(review.call_count, 3)
+                for call in review.call_args_list:
+                    request = payload(call.args[0])
+                    self.assertEqual(request["question"]["turn_id"], "T004")
+                    self.assertNotIn("options", request)
+                    self.assertNotIn("component_id", request["attribute"])
+                self.assertEqual(updated["questions"][0], frozen["questions"][0])
+                self.assertEqual(updated["coverage_bounds"], [2 / 3, 1.0])
+                self.assertIsNone(updated["cqcr"])
+                self.assertEqual(updated["unknown_components"], [["E001", "trigger"]])
+                self.assertEqual(updated["attempt_errors_by_turn"]["T004"], [error])
+                self.assertEqual(updated["components"]["E001"]["intensity"], ["T004"])
+
     def test_action_progress_slots_require_reasons_and_stop_after_clarification(self):
         knowledge = {"steps": [
             {"id": "s1", "kind": "collect", "prompts": {"wound.pain": "x", "wound.location": "y"}},

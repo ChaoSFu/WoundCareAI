@@ -110,7 +110,8 @@ def doctor_regression(record: dict, setup: dict, seed: int, labels: dict, knowle
             "dialogue": dialogue, "patient_calls": actor_calls.rows}
 
 
-def recheck_coverage(record: dict, original: dict, targets: list[dict], calls: Calls) -> dict:
+def recheck_coverage(record: dict, original: dict, targets: list[dict], calls: Calls,
+                     *, individual_attributes: bool = False) -> dict:
     previous = original["failure_details_by_turn"].get(SCORING_TURN, {})
     if record["dialogue"]["status"] != "completed" or "unknown_component" not in previous.get("error_codes", []):
         raise ValueError("源场次不包含登记的覆盖评分失败。")
@@ -122,15 +123,19 @@ def recheck_coverage(record: dict, original: dict, targets: list[dict], calls: C
                        "只有当前问题明确覆盖的属性才加入 matches。"}, *messages[1:]]
         return review(messages)
 
-    coverage = score_questions(evidence_dialogue(record["dialogue"])["turns"], targets, anchored_review,
+    coverage = score_questions(evidence_dialogue(record["dialogue"])["turns"], targets,
+                               review if individual_attributes else anchored_review,
                                use_prior_context=True, suppress_semantic_repeats=False,
                                repeat_turn_ids={row["turn_id"] for row in original["questions"] if row["audited_semantic_repeat"]},
-                               archived_coverage=original, recheck_turn_ids={SCORING_TURN})
+                               archived_coverage=original, recheck_turn_ids={SCORING_TURN},
+                               recheck_individual_attributes=individual_attributes)
     return {"summary": {"case_id": record["case_id"], "arm": record["arm"], "turn_id": SCORING_TURN,
                         "old_cqcr": original["cqcr"], "old_bounds": original["coverage_bounds"],
                         "new_cqcr": coverage["cqcr"], "new_bounds": coverage["coverage_bounds"],
                         "remaining_unknown_attributes": len(coverage["unknown_components"]),
                         "remaining_errors": coverage["scoring_failed_turns"],
+                        "review_error_codes": coverage["attempt_errors_by_turn"].get(SCORING_TURN, []),
+                        "review_method": "attribute_bound_v1" if individual_attributes else "question_options_v1",
                         "calls": len(calls.rows)}, "coverage": coverage, "calls": calls.rows}
 
 
@@ -140,6 +145,8 @@ def main() -> None:
     parser.add_argument("--pilot", type=Path, required=True)
     parser.add_argument("--comparison-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--attribute-recheck-only", action="store_true",
+                        help="只对 T018 按属性复评，跳过已完成的两场首问回归。")
     args = parser.parse_args()
     try:
         pilot = _destination(args.pilot, None, args.project_root)
@@ -155,9 +162,10 @@ def main() -> None:
         if targets_sha != plan["targets_sha256"]:
             raise ValueError("冻结评价目标校验失败。")
         setup = plan["setup"]
-        for role in ("patient", "judge"):
+        for role in (("judge",) if args.attribute_recheck_only else ("patient", "judge")):
             _loopback_llm(setup["endpoints"][role])
         identity = {"schema": SCHEMA, "source_plan_sha256": plan_sha, "targets_sha256": targets_sha,
+                    "attribute_recheck_only": args.attribute_recheck_only,
                     "regression_code_sha256": digest_file(Path(__file__)), "code": _provenance()}
         labels = {field["id"]: field["label"] for field in source["fields"]}
         rows = []
@@ -169,7 +177,7 @@ def main() -> None:
                 if any(path != planfile.with_suffix(".lock") for path in out.iterdir()):
                     raise ValueError("请选择新的回归输出目录。")
                 write_json(planfile, identity)
-            for case in DOCTOR_CASES:
+            for case in (() if args.attribute_recheck_only else DOCTOR_CASES):
                 _, record, revision, seed = source_scene(pilot, plan, plan_sha, case, "M2-R")
                 result, _ = _checkpoint(out / "private" / f"{case}-M2-R.json",
                                         {**identity, "source_review_sha256": revision},
@@ -183,14 +191,17 @@ def main() -> None:
                 raise ValueError("原覆盖评分与冻结对话或目标不一致。")
             result, _ = _checkpoint(out / "private" / f"{key}-coverage.json",
                                     {**identity, "source_evaluation_sha256": score_sha},
-                                    lambda: recheck_coverage(record, original["coverage"], target["targets"], Calls(setup, seed)))
+                                    lambda: recheck_coverage(record, original["coverage"], target["targets"], Calls(setup, seed),
+                                                             individual_attributes=args.attribute_recheck_only))
             report = {"doctor_first_question": rows, "coverage_recheck": result["summary"]}
             write_json(out / "report.json", {**identity, **report})
             secure_write(out / "report.md", "# 意图规划协议定点回归\n\n"
                          + "\n".join(f"- {row['case_id']} M2-R 首问及患者应答通过 {row['passed']}。 {row.get('checks', {})}"
                                      for row in rows)
                          + f"\n- {SCORING_CASE} M2-P {SCORING_TURN} 评分复评 {result['summary']}\n"
-                         + "\n沿用原医生响应，仅发送一问。原试跑仅用于读取。\n")
+                         + ("\n本轮仅复评冻结问句的属性。\n" if args.attribute_recheck_only
+                            else "\n两场分别沿用原医生响应，各发送一问。\n")
+                         + "原试跑仅用于读取。\n")
         print(out / "report.md")
     except PHASE_ERRORS as exc:
         parser.exit(1, f"问诊定点回归失败 · {exc}\n")
