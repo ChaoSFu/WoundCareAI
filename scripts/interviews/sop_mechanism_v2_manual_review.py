@@ -299,7 +299,7 @@ def main():
                 _destination(out, path, args.project_root)
                 if out in path.resolve().parents:
                     raise ValueError("新输出目录不能包含原报告或签核文件。")
-        _, original, origin = load_bundle(args.source, args.key_questions, args.comparison_dir)
+        _, _, original, origin = load_bundle(args.source, args.key_questions, args.comparison_dir)
         items, restored = load_repaired(args.repair, original, origin)
         v1, _, score, pending, lineage = read_v1(args.final_v1, items, origin, restored)
         pending_sha = lineage["pending_claim_evidence_sha256"]

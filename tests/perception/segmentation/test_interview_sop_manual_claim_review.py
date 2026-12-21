@@ -80,7 +80,7 @@ class ManualClaimReviewTest(unittest.TestCase):
 
     def test_handoff_from_v1_to_v2_verifies_all_scenes_and_preserves_na(self):
         pending, score, summary, review, _ = fixture()
-        updated, delta = manual.merge_reviews(summary, review, pending, "pending-sha", score)
+        updated, _ = manual.merge_reviews(summary, review, pending, "pending-sha", score)
         evidence = {"turns": pending["patient_dialogue"]}
         dialogue_sha = _digest(evidence)
         scene_items, archived_rows = [], []
@@ -107,9 +107,11 @@ class ManualClaimReviewTest(unittest.TestCase):
         identity = {"schema": manual.V1_SCHEMA, "source_report_sha256": "frozen", "repair_report_sha256": "repaired"}
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            v1 = root / "v1"
+            base = root / "data/processed/interviews/sop_evaluation"
+            v1, v2 = base / "v1", base / "v2"
             write_json(v1 / "finalization_plan.json", identity)
-            write_json(v1 / "private/pending_claim_review.json", pending)
+            evidence_path = v1 / "private/pending_claim_review.json"
+            write_json(evidence_path, pending)
             _, audit_sha = _checkpoint(v1 / "private/demo_006_M0_claim_review.json",
                 {"finalization_plan_sha256": _digest(identity), "record_score_sha256": _digest(score)},
                 lambda: {"calls": [], "status": "pending_human_review", "score": score,
@@ -119,12 +121,27 @@ class ManualClaimReviewTest(unittest.TestCase):
                 "scoped_review_sha256": audit_sha, "status": "pending_human_review",
                 "case_id": manual.TARGET[0], "arm": manual.TARGET[1], "repeat": manual.TARGET[2]}}})
             old_report_sha = digest_file(v1 / "report.json")
-            report, _, old, _, stamp = manual.read_v1(v1, scene_items, {"source_report_sha256": "frozen"},
-                                                        {"repair_report_sha256": "repaired"})
-            with patch.object(manual, "write_report", return_value={"cohort_analysis": {
-                    "overall": {"unsupported_record": {"valid": 66}}, "core_evaluation": {"completed_scenes": 66}}}) as writer:
-                manual.publish(root / "v2", report, scene_items, old, updated, delta, stamp)
-            acceptance, _ = read_frozen(root / "v2/acceptance.json")
+            entries, signed_summary = base / "entries.json", v1 / "private/summary.json"
+            args = ["manual_review", "--project-root", str(root), "--source", str(base / "full"),
+                    "--repair", str(base / "repair"), "--final-v1", str(v1), "--comparison-dir", str(root / "sop"),
+                    "--key-questions", str(base / "keys.json"), "--entries", str(entries)]
+            with (patch.object(manual, "load_bundle", return_value=({}, {}, scene_items,
+                                {"source_report_sha256": "frozen"})),
+                  patch.object(manual, "load_repaired", return_value=(scene_items, {"repair_report_sha256": "repaired"})),
+                  patch.object(manual, "write_report", return_value={"cohort_analysis": {
+                      "overall": {"unsupported_record": {"valid": 66}}, "core_evaluation": {"completed_scenes": 66}}}) as writer):
+                with patch("sys.argv", [*args, "prepare"]):
+                    manual.main()
+                template, _ = read_frozen(entries)
+                evidence, _ = read_frozen(base / "entries-evidence.json")
+                self.assertEqual([item["record_id"] for item in evidence["record_entries"]], ["entry_01", "entry_13"])
+                self.assertEqual(template["source_sha256"], digest_file(evidence_path))
+                write_json(entries, {**template, "reviewer": review["reviewer"], "reviewed_at": review["reviewed_at"],
+                                     "decisions": review["decisions"]})
+                write_json(signed_summary, {**summary, "source_sha256": template["source_sha256"]})
+                with patch("sys.argv", [*args, "import", "--summary", str(signed_summary), "--out", str(v2)]):
+                    manual.main()
+            acceptance, _ = read_frozen(v2 / "acceptance.json")
             self.assertEqual(acceptance["scenes_verified"], 66)
             self.assertEqual(acceptance["record_claim_review"]["complete_before"], 65)
             self.assertEqual(acceptance["record_claim_review"]["complete_after"], 66)
