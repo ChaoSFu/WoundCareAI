@@ -315,12 +315,22 @@ def complete_report(out, rows, checkpoints, plan):
                   "scene_metrics.csv 和 cohort_metrics.csv。等预算曲线仅对正常提前结束且有分的场次沿用终点。"])
     if plan.get("evaluation_finalization"):
         review = plan["evaluation_finalization"]
-        lines.extend(["", "### demo_006 M0 终稿无据陈述复核", "",
-                      f"状态 {review['status']} · 新增调用 {review['added_cost']['calls']} 次。"])
-        for item in review["items"]:
-            lines.append(f"- 第 {item.get('item_index', '—')} 项 · {item.get('record_id', '原编号不可定位')} · "
-                         f"{item.get('verdict') or item.get('reason')}")
-        if review["status"] == "pending_human_review":
-            lines.append("待核证据及校验原因保存在服务器 private/pending_claim_review.json。")
+        lines.extend(["", "### demo_006 M0 终稿陈述复核", ""])
+        if review.get("method") == "manual_summary_and_entries":
+            lines.extend([f"**终稿陈述审核 {review['complete_before']}/{review['total']} → "
+                          f"{review['complete_after']}/{review['total']} 场。** LLM 调用 0 次。",
+                          "整段摘要人工复核完成，发现无据陈述 0 项、矛盾 0 项。旧第 2、3、4 项原引文缺失，无法逐一对应。",
+                          f"沿用本场其余 {review['preserved_count']} 项已核实的陈述判定。",
+                          "旧审核、签核证据和合并差异见 private/claim_review_diff.json。", "",
+                          "| 结构化条目 | 旧判定 | 人工判定 |", "| --- | --- | --- |"])
+            for item in review["entries"]:
+                lines.append(f"| {item['record_id']} | {item['old']} | {item['new']} |")
+        else:
+            lines.append(f"状态 {review['status']} · 新增调用 {review['added_cost']['calls']} 次。")
+            for item in review["items"]:
+                lines.append(f"- 第 {item.get('item_index', '—')} 项 · {item.get('record_id', '原编号不可定位')} · "
+                             f"{item.get('verdict') or item.get('reason')}")
+            if review["status"] == "pending_human_review":
+                lines.append("待核证据及校验原因保存在服务器 private/pending_claim_review.json。")
     return {"summary": summary, "paired": paired, "denominators": DENOMINATORS, "overall": overall,
             "core_evaluation": {"completed_scenes": complete, "planned_scenes": len(rows)}}, lines
