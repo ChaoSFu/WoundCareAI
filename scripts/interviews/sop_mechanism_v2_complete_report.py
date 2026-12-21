@@ -317,14 +317,20 @@ def complete_report(out, rows, checkpoints, plan):
         review = plan["evaluation_finalization"]
         lines.extend(["", "### demo_006 M0 终稿陈述复核", ""])
         if review.get("method") == "manual_summary_and_entries":
+            summary = review.get("summary", {"unsupported": 0, "contradiction": 0})
             lines.extend([f"**终稿陈述审核 {review['complete_before']}/{review['total']} → "
                           f"{review['complete_after']}/{review['total']} 场。** LLM 调用 0 次。",
-                          "整段摘要人工复核完成，发现无据陈述 0 项、矛盾 0 项。旧第 2、3、4 项原引文缺失，无法逐一对应。",
+                          f"整段摘要人工复核完成，合并后有无据陈述 {summary['unsupported']} 项、"
+                          f"矛盾 {summary['contradiction']} 项。旧第 2、3、4 项原引文缺失，无法逐一对应。",
                           f"沿用本场其余 {review['preserved_count']} 项已核实的陈述判定。",
                           "旧审核、签核证据和合并差异见 private/claim_review_diff.json。", "",
                           "| 结构化条目 | 旧判定 | 人工判定 |", "| --- | --- | --- |"])
             for item in review["entries"]:
                 lines.append(f"| {item['record_id']} | {item['old']} | {item['new']} |")
+            if review.get("summary_reconciliation"):
+                lines.extend(["", "| 摘要旧有效判定 | 旧判定 | 人工判定 |", "| --- | --- | --- |"])
+                for item in review["summary_reconciliation"]:
+                    lines.append(f"| {item['number']} | {item['old']} | {item['new']} |")
         else:
             lines.append(f"状态 {review['status']} · 新增调用 {review['added_cost']['calls']} 次。")
             for item in review["items"]:

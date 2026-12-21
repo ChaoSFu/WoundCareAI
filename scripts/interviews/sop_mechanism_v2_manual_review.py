@@ -28,6 +28,8 @@ from src.perception.segmentation.interview_simulation_state import session_write
 ENTRY_IDS = ("entry_01", "entry_13")
 SUMMARY_INDICES = {2, 3, 4}
 SCHEMA = "wound-sop-manual-entry-review/v1"
+SUMMARY_RECONCILIATION_SCHEMA = "wound-sop-manual-summary-reconciliation/v1"
+SUMMARY_RECONCILIATION_SCOPE = "摘要旧有效陈述"
 CORE = ("cqcr", *METRICS, "end_to_end_retention", "retention_numerator")
 CLAIM_FIELDS = {"status", "record_claim_issue_status", "unsupported_claims", "verified_unsupported_claims",
                 "record_claim_adjudication", "errors"}
@@ -128,6 +130,14 @@ def _entries(pending, score):
     return entries, result
 
 
+def _summary_issues(score):
+    return [issue for issue in score["verified_unsupported_claims"] if issue["record_id"] == "summary"]
+
+
+def _reconciliation_path(path):
+    return path.with_name(f"{path.stem}-summary-reconciliation.json")
+
+
 def prepare(path, pending, pending_sha, score):
     entries, prior = _entries(pending, score)
     suggestions = [{"record_id": key, "record_quote": issue["quote"], "verdict": "", "sources": [], "reason": ""}
@@ -142,6 +152,18 @@ def prepare(path, pending, pending_sha, score):
     if not path.exists():
         write_json_once(path, template)
     print(f"待签核表 {path}\n引用证据 {evidence_path}")
+    legacy_summary = _summary_issues(score)
+    if legacy_summary:
+        document = _reconciliation_path(path)
+        if not document.exists():
+            write_json_once(document, {
+                "schema": SUMMARY_RECONCILIATION_SCHEMA, "case_id": TARGET[0], "arm": TARGET[1], "repeat": TARGET[2],
+                "scope": SUMMARY_RECONCILIATION_SCOPE, "source_sha256": pending_sha,
+                "source_record_score_sha256": _digest(score), "summary": pending["terminal_record"]["summary"],
+                "reviewer": "", "reviewed_at": "",
+                "decisions": [{"old_issue": issue, "verdict": "", "sources": [], "reason": ""} for issue in legacy_summary],
+            })
+        print(f"摘要旧有效判定签核表 {document}")
 
 
 def _review_summary(review, pending, pending_sha):
@@ -173,7 +195,56 @@ def _review_summary(review, pending, pending_sha):
     return signature
 
 
-def merge_reviews(summary, review, pending, pending_sha, score):
+def _validate_decision(decision, patients, chart, label):
+    verdict = decision.get("verdict")
+    sources = decision.get("sources")
+    if (not isinstance(verdict, str) or verdict not in {"supported", "unsupported", "contradiction"}
+            or not isinstance(decision.get("reason"), str) or not decision["reason"].strip()
+            or not isinstance(sources, list) or len(sources) > 3):
+        raise ValueError(f"审核结论不完整 · {label}")
+    for ref in sources:
+        if isinstance(ref, dict) and set(ref) == {"turn_id", "quote"}:
+            _check_quote(ref, "turn_id", patients)
+        elif isinstance(ref, dict) and set(ref) == {"chart_id", "quote"}:
+            _check_quote(ref, "chart_id", chart)
+        else:
+            raise ValueError(f"证据须为带逐字引文的患者话轮或适用病历 · {label}")
+    if verdict != "unsupported" and not sources:
+        raise ValueError(f"有依据或矛盾结论须附直接来源 · {label}")
+    return verdict
+
+
+def _reconcile_summary(review, pending, pending_sha, score, patients, chart):
+    original = _summary_issues(score)
+    if not original:
+        if review is not None:
+            raise ValueError("当前检查点没有需要逐项签核的旧摘要判定。")
+        return None, []
+    if review is None:
+        raise ValueError("摘要含旧有效判定。请执行 prepare 导出并签核 *-summary-reconciliation.json。")
+    signature = _same_scope(review, pending_sha, SUMMARY_RECONCILIATION_SCOPE)
+    summary = pending["terminal_record"]["summary"]
+    if (review.get("schema") != SUMMARY_RECONCILIATION_SCHEMA
+            or type(review.get("repeat")) is not int or review["repeat"] != TARGET[2]
+            or review.get("source_record_score_sha256") != _digest(score) or review.get("summary") != summary):
+        raise ValueError("旧摘要判定签核未对应冻结摘要和评分检查点。")
+    decisions = review.get("decisions")
+    if not isinstance(decisions, list) or len(decisions) != len(original):
+        raise ValueError("须逐项复核全部旧有效摘要判定。")
+    differences = []
+    for number, (decision, before) in enumerate(zip(decisions, original), 1):
+        label = f"摘要旧判定 {number}"
+        if (not isinstance(decision, dict) or set(decision) != {"old_issue", "verdict", "sources", "reason"}
+                or decision["old_issue"] != before):
+            raise ValueError(f"旧判定编号或引文已变化 · {label}")
+        _check_quote(before, "record_id", {"summary": {"text": summary}})
+        verdict = _validate_decision(decision, patients, chart, label)
+        after = None if verdict == "supported" else {**before, "kind": verdict}
+        differences.append({"number": number, "old": before, "new": after, "decision": decision})
+    return signature, differences
+
+
+def merge_reviews(summary, review, pending, pending_sha, score, reconciliation=None):
     summary_signature = _review_summary(summary, pending, pending_sha)
     entry_signature = _same_scope(review, pending_sha, list(ENTRY_IDS))
     if (review.get("schema") != SCHEMA or type(review.get("repeat")) is not int or review["repeat"] != TARGET[2]
@@ -189,31 +260,22 @@ def merge_reviews(summary, review, pending, pending_sha, score):
     patients = _indexed([turn for turn in pending["patient_dialogue"] if turn["role"] == "patient"], "turn_id", "患者")
     chart = _indexed(pending["applicable_chart"], "chart_id", "适用病历")
     original = score["verified_unsupported_claims"]
-    if any(item["record_id"] == "summary" for item in original):
-        raise ValueError("摘要零问题结论与旧有效摘要问题存在冲突，须先人工核对。")
-    preserved = [item for item in original if item not in prior.values()]
+    legacy_signature, legacy_differences = _reconcile_summary(reconciliation, pending, pending_sha, score, patients, chart)
+    preserved = [item for item in original if item["record_id"] != "summary" and item not in prior.values()]
     merged = list(preserved)
+    for item in legacy_differences:
+        if item["new"] is not None and item["new"] not in merged:
+            merged.append(item["new"])
     differences = []
     for key in ENTRY_IDS:
         decision, before = by_id[key], prior[key]
         if (set(decision) != {"record_id", "record_quote", "verdict", "sources", "reason"}
-                or decision["record_quote"] != before["quote"] or not isinstance(decision["verdict"], str)
-                or decision["verdict"] not in {"supported", "unsupported", "contradiction"}
-                or not isinstance(decision["reason"], str) or not decision["reason"].strip()
-                or not isinstance(decision["sources"], list) or len(decision["sources"]) > 3):
+                or decision["record_quote"] != before["quote"]):
             raise ValueError(f"审核结论不完整，或变更了待核引文 · {key}")
         allowed_chart = {code: chart[code] for code in entries[key].get("chart_refs", [])
                          if chart[code].get("field") == entries[key].get("field")}
-        for ref in decision["sources"]:
-            if isinstance(ref, dict) and set(ref) == {"turn_id", "quote"}:
-                _check_quote(ref, "turn_id", patients)
-            elif isinstance(ref, dict) and set(ref) == {"chart_id", "quote"}:
-                _check_quote(ref, "chart_id", allowed_chart)
-            else:
-                raise ValueError(f"证据须为带逐字引文的患者话轮或适用病历 · {key}")
-        if decision["verdict"] != "unsupported" and not decision["sources"]:
-            raise ValueError(f"有依据或矛盾结论须附直接来源 · {key}")
-        after = None if decision["verdict"] == "supported" else {**before, "kind": decision["verdict"]}
+        verdict = _validate_decision(decision, patients, allowed_chart, key)
+        after = None if verdict == "supported" else {**before, "kind": verdict}
         if after is not None and after not in merged:
             merged.append(after)
         differences.append({"record_id": key, "old": before, "new": after, "decision": decision})
@@ -221,11 +283,15 @@ def merge_reviews(summary, review, pending, pending_sha, score):
               "unsupported_claims": merged, "verified_unsupported_claims": merged,
               "errors": {**score["errors"], "claims": []},
               "record_claim_adjudication": {"status": "complete", "method": "manual_summary_and_entries",
-                                            "summary": summary_signature, "entries": entry_signature}}
+                                            "summary": summary_signature, "entries": entry_signature,
+                                            **({"summary_reconciliation": legacy_signature} if legacy_signature else {})}}
     if _core_score(result) != _core_score(score):
         raise ValueError("导入不应改变冻结事实评分。")
+    summary_outcomes = {kind: sum(item["record_id"] == "summary" and item["kind"] == kind for item in merged)
+                        for kind in ("unsupported", "contradiction")}
     return result, {"summary": {"legacy_indices": sorted(SUMMARY_INDICES), "legacy_items_recoverable": False,
-                                "status": "manual_full_summary_complete", "unsupported": 0, "contradiction": 0},
+                                "status": "manual_full_summary_complete", **summary_outcomes,
+                                "reconciled_legacy_issues": legacy_differences},
                     "entries": differences, "preserved": preserved}
 
 
@@ -263,6 +329,10 @@ def publish(out, report, items, score, updated, delta, identity):
                "method": "manual_summary_and_entries", "added_cost": {"calls": 0, "tokens": 0, "call_seconds": 0},
                "complete_before": before_count, "complete_after": after_count, "total": len(rows),
                "preserved_count": len(delta["preserved"]),
+               "summary": {kind: delta["summary"][kind] for kind in ("unsupported", "contradiction")},
+               "summary_reconciliation": [{"number": item["number"], "old": item["old"]["kind"],
+                                           "new": item["decision"]["verdict"]}
+                                          for item in delta["summary"]["reconciled_legacy_issues"]],
                "entries": [{"record_id": item["record_id"], "old": item["old"]["kind"],
                             "new": item["decision"]["verdict"]} for item in delta["entries"]]}
     acceptance = {"scenes_verified": len(verification), "core_fields_checked": list(CORE),
@@ -308,15 +378,21 @@ def main():
             return
         summary, summary_sha = read_frozen(args.summary)
         review, entry_sha = read_frozen(args.entries)
-        result, delta = merge_reviews(summary, review, pending, pending_sha, score)
+        reconciliation_path = _reconciliation_path(args.entries)
+        reconciliation, reconciliation_sha = (read_frozen(reconciliation_path)
+                                               if reconciliation_path.is_file() else (None, None))
+        result, delta = merge_reviews(summary, review, pending, pending_sha, score, reconciliation)
         stamp = {**lineage, "signed_summary_sha256": summary_sha, "signed_entry_review_sha256": entry_sha}
+        if reconciliation_sha:
+            stamp["signed_summary_reconciliation_sha256"] = reconciliation_sha
         path = out / "manual_review_plan.json"
         with session_write_lock(path):
             if not path.exists() and any(file != path.with_suffix(".lock") for file in out.iterdir()):
                 raise ValueError("v2 报告须使用空目录。")
             _write_or_verify(path, stamp)
             _write_or_verify(out / "private" / "manual_claim_review.json",
-                             {"lineage": stamp, "summary_review": summary, "entry_review": review, "merged_score": result})
+                             {"lineage": stamp, "summary_review": summary, "entry_review": review, "merged_score": result,
+                              **({"summary_reconciliation": reconciliation} if reconciliation is not None else {})})
             _write_or_verify(out / "private" / "claim_review_diff.json",
                              {"old_verified_issues": score["verified_unsupported_claims"], "old_errors": score["errors"]["claims"],
                               "new_verified_issues": result["verified_unsupported_claims"], **delta})

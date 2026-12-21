@@ -78,9 +78,43 @@ class ManualClaimReviewTest(unittest.TestCase):
             with self.subTest(left=left, right=right), self.assertRaises(ValueError):
                 manual.merge_reviews(left, right, pending, "pending-sha", score)
 
+    def test_legacy_summary_requires_explicit_reconciliation_and_preserves_existing_entry_signoff(self):
+        pending, score, summary, review, existing = fixture()
+        issue = {"record_id": "summary", "kind": "contradiction", "quote": "出现疼痛", "fact_id": "old"}
+        score["verified_unsupported_claims"].append(issue)
+        review["source_record_score_sha256"] = _digest(score)
+        with self.assertRaisesRegex(ValueError, "旧有效判定"):
+            manual.merge_reviews(summary, review, pending, "pending-sha", score)
+        with TemporaryDirectory() as folder:
+            entries = Path(folder) / "entries.json"
+            write_json(entries, review)
+            entry_sha = digest_file(entries)
+            manual.prepare(entries, pending, "pending-sha", score)
+            self.assertEqual(digest_file(entries), entry_sha)
+            reconciliation, _ = read_frozen(manual._reconciliation_path(entries))
+            self.assertEqual(reconciliation["decisions"][0]["old_issue"], issue)
+            self.assertEqual(reconciliation["summary"], pending["terminal_record"]["summary"])
+        reconciliation.update(reviewer=review["reviewer"], reviewed_at=review["reviewed_at"])
+        decision = reconciliation["decisions"][0]
+        decision.update(verdict="supported", reason="逐项核对摘要", sources=[{"turn_id": "T003", "quote": "疼"}])
+        updated, delta = manual.merge_reviews(summary, review, pending, "pending-sha", score, reconciliation)
+        self.assertEqual(delta["summary"]["contradiction"], 0)
+        self.assertIn(existing, updated["verified_unsupported_claims"])
+        self.assertNotIn(issue, updated["verified_unsupported_claims"])
+        self.assertEqual(updated["fact_ratings"], score["fact_ratings"])
+        decision["verdict"] = "contradiction"
+        updated, delta = manual.merge_reviews(summary, review, pending, "pending-sha", score, reconciliation)
+        self.assertIn(issue, updated["verified_unsupported_claims"])
+        self.assertEqual(delta["summary"]["contradiction"], 1)
+        decision["old_issue"] = {**issue, "quote": "另一句"}
+        with self.assertRaisesRegex(ValueError, "引文已变化"):
+            manual.merge_reviews(summary, review, pending, "pending-sha", score, reconciliation)
+
     def test_handoff_from_v1_to_v2_verifies_all_scenes_and_preserves_na(self):
         pending, score, summary, review, _ = fixture()
-        updated, _ = manual.merge_reviews(summary, review, pending, "pending-sha", score)
+        issue = {"record_id": "summary", "kind": "contradiction", "quote": "出现疼痛", "fact_id": "old"}
+        score["verified_unsupported_claims"].append(issue)
+        review["source_record_score_sha256"] = _digest(score)
         evidence = {"turns": pending["patient_dialogue"]}
         dialogue_sha = _digest(evidence)
         scene_items, archived_rows = [], []
@@ -138,6 +172,12 @@ class ManualClaimReviewTest(unittest.TestCase):
                 self.assertEqual(template["source_sha256"], digest_file(evidence_path))
                 write_json(entries, {**template, "reviewer": review["reviewer"], "reviewed_at": review["reviewed_at"],
                                      "decisions": review["decisions"]})
+                reconciliation_path = manual._reconciliation_path(entries)
+                reconciliation, _ = read_frozen(reconciliation_path)
+                reconciliation.update(reviewer=review["reviewer"], reviewed_at=review["reviewed_at"])
+                reconciliation["decisions"][0].update(verdict="supported", reason="已核对患者原话",
+                    sources=[{"turn_id": "T003", "quote": "疼"}])
+                write_json(reconciliation_path, reconciliation)
                 write_json(signed_summary, {**summary, "source_sha256": template["source_sha256"]})
                 with patch("sys.argv", [*args, "import", "--summary", str(signed_summary), "--out", str(v2)]):
                     manual.main()
@@ -146,8 +186,11 @@ class ManualClaimReviewTest(unittest.TestCase):
             self.assertEqual(acceptance["record_claim_review"]["complete_before"], 65)
             self.assertEqual(acceptance["record_claim_review"]["complete_after"], 66)
             self.assertEqual(acceptance["record_claim_review"]["added_cost"]["calls"], 0)
+            self.assertEqual(acceptance["record_claim_review"]["summary_reconciliation"], [
+                {"number": 1, "old": "contradiction", "new": "supported"}])
             _, rows, checkpoints, _ = writer.call_args.args
             self.assertEqual(sum(row["evidence_retention"] is None for row in rows), 4)
             self.assertTrue(all(row["cqcr"] == 0.5 for row in rows))
-            self.assertEqual(checkpoints["6"]["record_score"], updated)
+            self.assertNotIn(issue, checkpoints["6"]["record_score"]["verified_unsupported_claims"])
+            self.assertEqual(checkpoints["6"]["record_score"]["fact_ratings"], score["fact_ratings"])
             self.assertEqual(digest_file(v1 / "report.json"), old_report_sha)
