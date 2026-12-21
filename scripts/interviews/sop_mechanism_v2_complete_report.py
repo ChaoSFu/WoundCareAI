@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from statistics import mean
 
 from scripts.interviews.sop_mechanism_v2_report import CONTRASTS, _csv
@@ -13,7 +13,8 @@ LABELS = {
     "useful_question_rate": "有效提问", "necessary_followup_recall": "必要追问召回",
     "literal_repeat_rate": "字面重复", "semantic_repeat_rate": "语义重复",
     "questions": "实际提问数", "coverage_gain_per_question": "每问新增目标分",
-    "capture_rate": "正确事实采集", "record_rate": "正确终稿记录", "evidence_retention": "正确采集留存",
+    "capture_rate": "正确事实采集", "record_rate": "正确终稿覆盖", "evidence_retention": "条件事实留存",
+    "end_to_end_retention": "端到端事实留存",
     "documentation_loss": "正确采集但终稿未正确记录", "unsupported_record": "终稿无据陈述",
     "unsupported_patient": "患者无据陈述", "patient_wrong_time": "患者时段错误",
     "patient_wrong_subject": "患者对象错误", "question_wrong_time": "问句属性时段错配",
@@ -43,17 +44,72 @@ DENOMINATORS = {
     "literal_repeat_rate": "实际发出问句", "semantic_repeat_rate": "有明确独立判定的问句",
     "coverage_gain_per_question": "实际发出问句", "capture_rate": "纳入评分的参考事实",
     "record_rate": "纳入评分的参考事实", "evidence_retention": "正确采集事实",
+    "end_to_end_retention": "全部适用参照事实",
     "patient_wrong_time": "经独立核验的患者话轮", "patient_wrong_subject": "经独立核验的患者话轮",
     "appropriate_termination": "有明确合理性判定的场次", "information_sufficient": "有明确信息充分性判定的场次",
 }
 DENOMINATORS.update({f"cqcr_at_{budget}": "在相应问数有可评等预算终点的冻结目标" for budget in BUDGETS})
 
 
-def measure(value, denominator=1, *, numerator=None, pending=0, planned=None):
-    if not denominator or value is None:
-        return {"value": None, "numerator": None, "denominator": None, "pending": pending, "planned": planned}
+CORE = ("cqcr", "capture_rate", "record_rate", "evidence_retention", "end_to_end_retention")
+STATUS_LABELS = {
+    "valid": "有效数值", "not_applicable": "已完成 · N/A", "generation_failed": "生成失败",
+    "evaluation_failed": "评分失败", "pending_human_review": "待人工审核",
+}
+COMPLETE = {"valid", "not_applicable"}
+
+
+def measure(value, denominator=1, *, numerator=None, pending=0, planned=None, status=None):
+    status = status or ("valid" if denominator and value is not None else "evaluation_failed")
+    if status != "valid":
+        return {"value": None, "numerator": None, "denominator": 0 if status == "not_applicable" else None,
+                "pending": pending, "planned": planned, "status": status}
     return {"value": value, "numerator": value * denominator if numerator is None else numerator,
-            "denominator": denominator, "pending": pending, "planned": denominator if planned is None else planned}
+            "denominator": denominator, "pending": pending, "planned": denominator if planned is None else planned,
+            "status": status}
+
+
+def outcome_measures(row: dict, saved: dict) -> dict:
+    capture, record = saved.get("capture") or {}, saved.get("record_score") or {}
+    capture_rows = capture.get("fact_ratings", [])
+    record_rows = record.get("fact_ratings", [])
+    captured = {item["fact_id"] for item in capture_rows if item.get("rating_status") == "complete"
+                and item.get("dialogue", {}).get("status") == "correct"}
+    recorded = {item["fact_id"] for item in record_rows if item.get("rating_status") == "complete"
+                and item.get("supported_record_status") == "correct"}
+    eligible = row["eligible_facts"]
+    capture_valid = sum(item.get("rating_status") == "complete" for item in capture_rows)
+    record_valid = sum(item.get("rating_status") == "complete" and item.get("supported_record_status") is not None
+                       for item in record_rows)
+    record_missing = ("generation_failed" if saved.get("doctor_record") is None else "evaluation_failed")
+    both_valid = (eligible > 0 and row["capture_rate"] is not None and row["record_rate"] is not None
+                  and capture_valid == eligible and record_valid == eligible
+                  and len(captured) == row["correct_capture"] and len(recorded) == row["correct_record"])
+    both = len(captured & recorded) if both_valid else None
+    retained = record.get("retained_fact_ids")
+    correct_capture = row["correct_capture"]
+    applicable = eligible > 0 and correct_capture != 0
+    no_facts = "not_applicable" if eligible == 0 else None
+    audit = record.get("unsupported_claims")
+    audit_status = (record.get("record_claim_adjudication") or {}).get("status")
+    return {
+        "capture_rate": measure(row["capture_rate"], eligible, numerator=correct_capture, planned=eligible,
+                                pending=eligible - capture_valid, status=no_facts),
+        "record_rate": measure(row["record_rate"], eligible, numerator=row["correct_record"], planned=eligible,
+                               pending=eligible - record_valid, status=no_facts or (
+                                   record_missing if row["record_rate"] is None else None)),
+        "evidence_retention": measure(row["evidence_retention"], correct_capture,
+                                      numerator=len(retained) if retained is not None else None, planned=correct_capture,
+                                      status=("not_applicable" if not applicable else
+                                              record_missing if row["evidence_retention"] is None else None)),
+        "end_to_end_retention": measure(both / eligible if both is not None else None, eligible, numerator=both,
+                                        planned=eligible,
+                                        status=no_facts or (record_missing if both is None else None)),
+        "unsupported_record": measure(sum(item["kind"] == "unsupported" for item in audit) if audit is not None else None,
+                                      status="pending_human_review" if audit_status == "pending_human_review" else
+                                      record_missing if audit is None else None,
+                                      pending=len(record.get("errors", {}).get("claims", []))),
+    }
 
 
 def scene_metrics(row: dict, saved: dict) -> dict:
@@ -65,9 +121,6 @@ def scene_metrics(row: dict, saved: dict) -> dict:
     n = row["questions"]
     qjudged = behavior.get("effective_denominators", {}).get("doctor_questions", 0)
     followup = row["followup_counts"]
-    capture_valid = sum(item.get("rating_status") == "complete" for item in capture.get("fact_ratings", []))
-    record_valid = sum(item.get("rating_status") == "complete" and item.get("supported_record_status") is not None
-                       for item in record.get("fact_ratings", []))
     metrics = {
         "cqcr": measure(row["cqcr"], row["target_count"], numerator=row["coverage_points"],
                         pending=len(coverage["unknown_components"]), planned=row["target_count"]),
@@ -84,12 +137,7 @@ def scene_metrics(row: dict, saved: dict) -> dict:
         "semantic_repeat_rate": measure(row["semantic_repeat_rate"], qjudged, pending=(n or 0) - qjudged, planned=n),
         "questions": measure(n),
         "coverage_gain_per_question": measure(row["coverage_gain_per_question"], n, numerator=row["coverage_points"]),
-        "capture_rate": measure(row["capture_rate"], row["eligible_facts"], numerator=row["correct_capture"],
-                                planned=row["eligible_facts"], pending=row["eligible_facts"] - capture_valid),
-        "record_rate": measure(row["record_rate"], row["eligible_facts"], numerator=row["correct_record"],
-                               planned=row["eligible_facts"], pending=row["eligible_facts"] - record_valid),
-        "evidence_retention": measure(row["evidence_retention"], row["correct_capture"],
-                                      numerator=len(record.get("retained_fact_ids") or []), planned=row["correct_capture"]),
+        **outcome_measures(row, saved),
         "documentation_loss": measure(len(record["documentation_loss"]) if record.get("documentation_loss") is not None else None),
         "program_success_rate": measure(row["program_success_rate"]),
         "cqcr_available": measure(int(row["cqcr"] is not None)),
@@ -103,9 +151,9 @@ def scene_metrics(row: dict, saved: dict) -> dict:
         "internal_handoff": measure(int((row["internal_handoff_fields"] or 0) > 0) if n is not None else None),
         "visible_finish": measure(int(row["patient_visible_finish"]) if n is not None else None),
     }
-    for key, verdict, field in (("unsupported_record", record, "unsupported_claims"), ("unsupported_patient", capture, "patient_claim_issues")):
-        items = verdict.get(field)
-        metrics[key] = measure(sum(item["kind"] == "unsupported" for item in items) if items is not None else None)
+    issues = capture.get("patient_claim_issues")
+    metrics["unsupported_patient"] = measure(sum(item["kind"] == "unsupported" for item in issues)
+                                             if issues is not None else None)
     for key in ("wrong_time", "wrong_subject"):
         audited = patient.get("validated_turns", 0)
         planned = patient.get("planned_turns", 0)
@@ -134,6 +182,27 @@ def scene_metrics(row: dict, saved: dict) -> dict:
     return metrics
 
 
+def _summarize(entries, measures, metric):
+    by_case = defaultdict(list)
+    numerator, denominator = 0, 0
+    gathered = [measures[row["scene_key"]][metric] for row in entries]
+    counts = dict.fromkeys(STATUS_LABELS, 0)
+    counts.update(Counter(item["status"] for item in gathered))
+    for row, item in zip(entries, gathered):
+        if item["status"] == "valid":
+            by_case[row["case_id"]].append(item["value"])
+            numerator += item["numerator"]
+            denominator += item["denominator"]
+    return {"denominator_unit": DENOMINATORS.get(metric, "该指标可评价场次"),
+            "macro": mean(mean(values) for values in by_case.values()) if by_case else None,
+            "macro_cases": len(by_case), "micro": numerator / denominator if denominator else None,
+            "numerator": numerator if denominator else None, "denominator": denominator,
+            "valid_cases": counts["valid"], "completed_scenes": sum(counts[key] for key in COMPLETE),
+            "planned_scenes": len(entries),
+            "missing_cases": sum(count for key, count in counts.items() if key not in COMPLETE),
+            "pending_items": sum(item["pending"] for item in gathered), **counts}
+
+
 def complete_report(out, rows, checkpoints, plan):
     scopes = {"all": rows}
     for name in plan["cohorts"]:
@@ -145,20 +214,13 @@ def complete_report(out, rows, checkpoints, plan):
         for row in subset:
             by_arm[row["arm"]].append(row)
             if cohort != "all":
-                scene_rows.extend({"cohort": cohort, "case_id": row["case_id"], "arm": row["arm"], "metric": key, **value}
+                scene_rows.extend({"cohort": cohort, "case_id": row["case_id"], "arm": row["arm"], "repeat": row["repeat"],
+                                   "scene_key": row["scene_key"], "metric": key, **value}
                                   for key, value in measures[row["scene_key"]].items())
         for arm, entries in by_arm.items():
             for metric in LABELS:
-                gathered = [measures[row["scene_key"]][metric] for row in entries]
-                valid = [item for item in gathered if item["value"] is not None]
-                denom = sum(item["denominator"] for item in valid)
-                numerator = sum(item["numerator"] for item in valid)
                 summary.append({"cohort": cohort, "arm": arm, "metric": metric,
-                                "denominator_unit": DENOMINATORS.get(metric, "该指标可评价场次"),
-                                "macro": mean(item["value"] for item in valid) if valid else None,
-                                "micro": numerator / denom if denom else None, "numerator": numerator if denom else None,
-                                "denominator": denom, "valid_cases": len(valid), "missing_cases": len(gathered) - len(valid),
-                                "pending_items": sum(item["pending"] for item in gathered)})
+                                **_summarize(entries, measures, metric)})
         for left, right in CONTRASTS:
             rhs = {row["case_id"]: row for row in by_arm[right]}
             pairs = [(row, rhs[row["case_id"]]) for row in by_arm[left] if row["case_id"] in rhs]
@@ -187,7 +249,7 @@ def complete_report(out, rows, checkpoints, plan):
              + "临床审核状态 pending_clinical_review。以下各组单元为宏平均 / 微平均 · 有效病例数。",
              "CQCR 的目标内属性按冻结权重归一。宏平均每病例等权，微平均按表中分母汇总。"
              "例如两个病例分别覆盖 1/2、1/4 个目标分，宏平均为 37.5%，微平均为 2/6 或 33.3%。",
-             "必要追问使用已成立机会为分母，并单列待核机会。终稿留存以正确采集事实为分母。"
+             "必要追问使用已成立机会为分母，并单列待核机会。"
              "计数类指标默认以可评价场次为分母。未评价和待核单列 CSV。",
              "字面重复以实际问句中超出唯一问句的次数为分子。语义重复和有效提问按明确的独立判定计数。"
              "例如 10 个有效判定中有 2 个语义重复，语义重复率为 20%。每问新增为属性加权目标分除以实际发问数。",
@@ -198,7 +260,8 @@ def complete_report(out, rows, checkpoints, plan):
         ("六组核心指标", ("cqcr", "complete_coverage", "key_question_coverage", "useful_question_rate", "necessary_followup_recall")),
         ("问诊效率和模型成本", ("literal_repeat_rate", "semantic_repeat_rate", "questions", "coverage_gain_per_question",
                           "model_calls", "total_tokens", "elapsed_question_phase", "evaluation_model_calls")),
-        ("事实采集和记录质量", ("capture_rate", "record_rate", "evidence_retention", "documentation_loss", "unsupported_record",
+        ("事实采集和记录质量", ("capture_rate", "record_rate", "evidence_retention", "end_to_end_retention",
+                         "documentation_loss", "unsupported_record",
                          "record_metadata_conflict")),
         ("技术异常及评价完整性", ("program_success_rate", "cqcr_available", "natural_finish", "budget_exhaustion", "deterministic_finish",
                             "technical_failure", "appropriate_termination", "information_sufficient", "internal_handoff", "visible_finish")),
@@ -209,6 +272,23 @@ def complete_report(out, rows, checkpoints, plan):
     def fmt(value, metric):
         return "—" if value is None else (f"{value:.2f}" if metric in COUNTS else f"{value:.1%}")
 
+    overall = {metric: _summarize(rows, measures, metric) for metric in (*CORE, "unsupported_record")}
+    complete = sum(all(measures[row["scene_key"]][metric]["status"] in COMPLETE for metric in CORE) for row in rows)
+    lines.extend(["", "### 全部场次评价状态", "",
+                  f"核心指标评价完成 **{complete}/{len(rows)} 场**。终稿无据陈述审核单独统计。",
+                  "条件事实留存沿用原评分分子，以正确采集事实为分母。分母为零的场次评价已完成，数值为 N/A。",
+                  "端到端事实留存以同时正确采集、正确记录的事实为分子，以全部适用参照事实为分母。"
+                  "正确采集为零且参照事实非空的已评分场次，端到端留存为 0%。"
+                  "正确终稿覆盖使用所有证据支持且正确记录的事实，可包括未在本次问诊采集的适用病历事实。",
+                  "合计宏平均先在同一病例内平均有数值的实验组，再按病例等权平均。微平均汇总各可评场次的分子和分母。",
+                  "",
+                  "| 指标 | 完成 / 计划 | 有效数值 | 已完成 · N/A | 生成失败 | 评分失败 | 待人工审核 | 宏平均 · 病例数 | 微平均 · 有效分母 |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"])
+    for metric, stats in overall.items():
+        lines.append(f"| {LABELS[metric]} | {stats['completed_scenes']}/{stats['planned_scenes']} | "
+                     + " | ".join(str(stats[key]) for key in STATUS_LABELS)
+                     + f" | {fmt(stats['macro'], metric)} · {stats['macro_cases']} | "
+                     f"{fmt(stats['micro'], metric)} · {stats['denominator']} |")
     for cohort in scopes:
         lines.extend(["", f"### {cohort} · {len(scopes[cohort])} 场"])
         for title, metrics in layout:
@@ -216,7 +296,10 @@ def complete_report(out, rows, checkpoints, plan):
                           "| --- |" + " ---: |" * len(metrics)])
             for arm in plan["arms"]:
                 group = [indexed[cohort, arm, key] for key in metrics]
-                cells = [f"{fmt(item['macro'], item['metric'])} / {fmt(item['micro'], item['metric'])} · {item['valid_cases']}"
+                cells = [f"{fmt(item['macro'], item['metric'])} / {fmt(item['micro'], item['metric'])} · "
+                         f"{item['valid_cases']}" + (f" + {item['not_applicable']} N/A" if item["not_applicable"] else "")
+                         + (f" · 分母 {item['denominator']}" if item["metric"] in
+                            ("record_rate", "evidence_retention", "end_to_end_retention") else "")
                          for item in group]
                 lines.append(f"| {arm} | " + " | ".join(cells) + " |")
         lines.extend(["", "#### 病例配对 CQCR", "", "| 比较 | 平均差（百分点） | 左高 / 持平 / 左低 | 有效 / 计划 |",
@@ -230,4 +313,14 @@ def complete_report(out, rows, checkpoints, plan):
                          f"{item['paired_cases']} / {item['paired_cases'] + item['missing_pairs']} |")
     lines.extend(["", "逐病例 CQCR 与剩余异常见上方逐场表。所有指标的描述性病例差与有效分母见 paired_metrics.csv、"
                   "scene_metrics.csv 和 cohort_metrics.csv。等预算曲线仅对正常提前结束且有分的场次沿用终点。"])
-    return {"summary": summary, "paired": paired, "denominators": DENOMINATORS}, lines
+    if plan.get("evaluation_finalization"):
+        review = plan["evaluation_finalization"]
+        lines.extend(["", "### demo_006 M0 终稿无据陈述复核", "",
+                      f"状态 {review['status']} · 新增调用 {review['added_cost']['calls']} 次。"])
+        for item in review["items"]:
+            lines.append(f"- 第 {item.get('item_index', '—')} 项 · {item.get('record_id', '原编号不可定位')} · "
+                         f"{item.get('verdict') or item.get('reason')}")
+        if review["status"] == "pending_human_review":
+            lines.append("待核证据及校验原因保存在服务器 private/pending_claim_review.json。")
+    return {"summary": summary, "paired": paired, "denominators": DENOMINATORS, "overall": overall,
+            "core_evaluation": {"completed_scenes": complete, "planned_scenes": len(rows)}}, lines

@@ -274,6 +274,14 @@ def _write_tables(out, rows: list[dict], checkpoints: dict, comparisons: dict) -
     _csv(out / "patient_diagnostics.csv", patients, (*identity, "turn_id", "doctor_turn_id", "codes", "disclosure_rule_flags"))
     _csv(out / "old_vs_new_scores.csv", rows, (*identity, "old_capture_rate", "capture_rate", "record_rate",
                                                "prior_cqcr", "cqcr", "complete_coverage", "prefix_cqcr", "stop_reason"))
+    if rows and all("evaluation_status" in row for row in rows):
+        completion = [
+            {**{key: row[key] for key in (*identity, "scene_key", "eligible_facts", "correct_capture", "correct_record",
+                                          "retention_numerator", "cqcr", "capture_rate", "record_rate",
+                                          "evidence_retention", "end_to_end_retention")},
+             **{f"{metric}_status": status for metric, status in row["evaluation_status"].items()}}
+            for row in rows]
+        _csv(out / "evaluation_completion.csv", completion, tuple(completion[0]))
     _csv(out / "case_comparison.csv", [
         {"contrast": pair, "metric": metric, "case_id": case, "difference": delta}
         for pair, measures in comparisons.items() for metric, result in measures.items()
@@ -409,6 +417,13 @@ def write_report(out, rows: list[dict], checkpoints: dict, plan: dict) -> dict:
                   "controlled-v2.6-intent", "controlled-v2.6.1-integrated"}
               else "医生问句评分使用仅含医生问题的输入，患者披露另行审核。缺分保留为空。"), "",
              ""]
+    if plan.get("evaluation_finalization") and "cohort_analysis" in report:
+        completion = report["cohort_analysis"]["core_evaluation"]
+        conditional = report["cohort_analysis"]["overall"]["evidence_retention"]
+        end_to_end = report["cohort_analysis"]["overall"]["end_to_end_retention"]
+        lines.extend([f"**核心指标评价完成 {completion['completed_scenes']}/{completion['planned_scenes']} 场。** "
+                      f"条件留存率 {conditional['valid']} 场有数值、{conditional['not_applicable']} 场为 N/A。"
+                      f"端到端事实留存率 {end_to_end['valid']}/{end_to_end['planned_scenes']} 场有数值。", ""])
     metrics = (
         ("关键问题覆盖", "key_question_coverage"), ("必要追问召回", "necessary_followup_recall"),
         ("字面重复率", "literal_repeat_rate"), ("语义重复率", "semantic_repeat_rate"),
